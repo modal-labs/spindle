@@ -31,6 +31,7 @@ from spindle.usage import label_keys_from_env, meter_sample, usage_window
 from spindle.version import COMMIT_ENV, deployment_tag, source_commit
 
 from .app_tags import app_tags
+from .capture_store import ModalDictCaptureStore
 from .checkpoint_storage import (
     CHECKPOINT_ROOT,
     ModalCheckpointStorage,
@@ -280,8 +281,13 @@ async def ensure_fft_pool(spec: dict) -> str:
 
 @app.function(image=image, max_containers=1, timeout=20 * 60, retries=2)
 async def ensure_lora_pool(spec: dict) -> str:
+    try:
+        frontend_app_id = current_app_id()
+    except RuntimeError:
+        frontend_app_id = None
     pool = LoraPoolSpec.from_dict(spec)
-    gateway = await asyncio.to_thread(deploy_lora_pool, pool)
+    deploy_kwargs = {"frontend_app_id": frontend_app_id} if frontend_app_id else {}
+    gateway = await asyncio.to_thread(deploy_lora_pool, pool, **deploy_kwargs)
     await shared_kv().put(
         f"lora_pool:{pool.app_name}",
         {**pool.as_dict(), "touched_at": time.time()},
@@ -741,9 +747,21 @@ async def clear_deployment_failure(definition_id: str) -> None:
     await kick_trainer_reconciler(definition_id)
 
 
+def _capture_store() -> ModalDictCaptureStore | None:
+    try:
+        app_id = current_app_id()
+    except RuntimeError:
+        return None
+    return ModalDictCaptureStore(
+        app_id=app_id,
+        environment_name=PLATFORM["modal"]["environment"],
+    )
+
+
 def _plane():
     kv = shared_kv()
     task_stores = ModalSessionKeyValueStores()
+    capture_cleanup = _capture_store()
     engines = ModalEnginePlatform(kv, _spawn_engine)
 
     async def spawn_sampling(task: SamplingTask) -> str:
@@ -823,6 +841,7 @@ def _plane():
         downloading_weights=_weights_download,
         creation_error=deployment_error,
         sampling_task_stores=task_stores,
+        capture_store=capture_cleanup,
         read_checkpoint_metadata=_read_checkpoint_metadata,
         read_sampler_artifact=sampler_storage.read,
         write_sampler_artifact=sampler_storage.write,
@@ -1146,6 +1165,13 @@ def cleaner():
         await _lose_undefined_models()
         await _cleanup_fft_pools()
         await _cleanup_lora_pools()
+        # Run capture TTL sweep after idle GPU sweeps with a bounded time budget.
+        if plane.capture_store is not None:
+            try:
+                async with asyncio.timeout(60.0):
+                    await plane.capture_store.expire_before(plane.clock())
+            except Exception:
+                logging.getLogger(__name__).exception("expire stability captures")
 
     try:
         asyncio.run(run())
