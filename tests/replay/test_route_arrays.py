@@ -12,21 +12,26 @@ from spindle.backends.miles_runtime.replay_data import (
 )
 
 
-def test_array_routes_are_owned_int32_snapshots():
+def test_array_routes_are_owned_compact_snapshots():
     source = np.array([0, 287, -1, -1], dtype=np.int64).reshape(2, 1, 2)
     tensor = types.TensorData(data=source, dtype="int64", shape=[2, 1, 2])
     row = replay_row({"routed_experts": tensor}, np.array([1, 2]))
     values = row["routed_experts"]["values"]
-    assert values.dtype == np.int32
+    assert values.dtype == np.int16
     assert values.tolist() == [0, 287, -1, -1]
     source[:] = 5
     assert values.tolist() == [0, 287, -1, -1]
-    batch = {}
-    add_replay_to_train_data(batch, [row])
-    routes = batch["rollout_routed_experts"][0]
-    assert routes.dtype == np.int32
-    assert routes.tolist() == [[[0, 287]], [[-1, -1]]]
-    assert np.shares_memory(routes, values)
+    batch_i16 = {}
+    add_replay_to_train_data(batch_i16, [row], route_dtype=np.int16)
+    routes_i16 = batch_i16["rollout_routed_experts"][0]
+    assert routes_i16.dtype == np.int16
+    assert routes_i16.tolist() == [[[0, 287]], [[-1, -1]]]
+    assert np.shares_memory(routes_i16, values)
+    batch_i32 = {}
+    add_replay_to_train_data(batch_i32, [row])
+    routes_i32 = batch_i32["rollout_routed_experts"][0]
+    assert routes_i32.dtype == np.int32
+    assert routes_i32.tolist() == [[[0, 287]], [[-1, -1]]]
 
 
 @pytest.mark.parametrize("value", [-2, 2**31, 2**63 - 1])
