@@ -29,6 +29,7 @@ from spindle.providers.contracts import (
     SamplingTaskStatus,
     SessionKeyValueStores,
 )
+from spindle.stability import CaptureCleanup
 from spindle.telemetry.metadata import experiment_tags
 
 from .keys import (
@@ -183,6 +184,12 @@ class FutureResolution:
     queue_state: str = "starting"
 
 
+def _model_spec_with_session(model: ModelRecord) -> object:
+    if isinstance(model.spec, Mapping):
+        return {**model.spec, "session_id": model.session_id}
+    return model.spec
+
+
 @dataclass(frozen=True)
 class ModelCreation:
     model: ModelRecord
@@ -220,6 +227,7 @@ class ControlPlane:
         trainer_gpu_wait: Callable[[str], Awaitable[str | None]] | None = None,
         trainer_slots: Callable[[str], int | None] = lambda _: None,
         usage: SessionUsageWriter | None = None,
+        capture_store: CaptureCleanup | None = None,
     ) -> None:
         self.kv = kv
         self.engines = engines
@@ -243,6 +251,7 @@ class ControlPlane:
         self.trainer_gpu_wait = trainer_gpu_wait
         self.trainer_slots = trainer_slots
         self.usage = usage
+        self.capture_store = capture_store
         self._queue = SharedSnapshot(
             lambda _: read_queues(self.kv, self.engines),
             lambda: self.clock(),
@@ -814,7 +823,9 @@ class ControlPlane:
         if self.ensure_sampling_pool is not None:
             await self.ensure_sampling_pool(session)
 
-    async def submit_sample(self, request: dict) -> str:
+    async def submit_sample(
+        self, request: dict, *, capture_plan: dict | None = None
+    ) -> str:
         if self.sampling_tasks is None:
             raise RecordUnavailable("sampling", "tasks", "unconfigured")
         sampling_session_id = str(request["sampling_session_id"])
@@ -856,6 +867,7 @@ class ControlPlane:
                 latest=session.latest,
                 accepted_at=stored.created_at,
                 telemetry_tags=session.telemetry_tags,
+                capture_plan=capture_plan,
             )
         )
         await task_store.put(
@@ -1557,7 +1569,7 @@ class ControlPlane:
         for instance in [] if held_back else instances:
             try:
                 accepted = await self.engines.client(instance.instance_id).accept_model(
-                    model.model_id, model.spec
+                    model.model_id, _model_spec_with_session(model)
                 )
             except ValueError:
                 raise
@@ -1592,7 +1604,7 @@ class ControlPlane:
                 try:
                     accepted = await self.engines.client(
                         instance.instance_id
-                    ).accept_model(model.model_id, model.spec)
+                    ).accept_model(model.model_id, _model_spec_with_session(model))
                 except ValueError:
                     raise
                 except Exception:
@@ -1783,6 +1795,8 @@ class ControlPlane:
                 continue
             if self.sampling_task_stores is not None:
                 await self.sampling_task_stores.delete_session(session_id)
+            if self.capture_store is not None:
+                await self.capture_store.delete_session(session_id)
             for model in models:
                 await self.kv.delete(model_key(model.model_id))
                 await self._forget_demand(model.model_id)
