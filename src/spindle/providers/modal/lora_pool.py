@@ -57,7 +57,13 @@ async def pool_gateway(spec: LoraPoolSpec) -> str:
     return await ModalFlashPool(spec.app_name, "Server").gateway_url_async()
 
 
-def deploy_pool(spec: LoraPoolSpec, *, config=None, platform=None) -> str:
+def deploy_pool(
+    spec: LoraPoolSpec,
+    *,
+    config=None,
+    platform=None,
+    frontend_app_id: str | None = None,
+) -> str:
     pool = ModalFlashPool(spec.app_name, "Server")
     try:
         return pool.gateway_url()
@@ -68,6 +74,16 @@ def deploy_pool(spec: LoraPoolSpec, *, config=None, platform=None) -> str:
         saved = pool_config(spec.definition_id)
         if saved is None:
             raise ValueError(f"missing deployment config: {spec.definition_id}")
+        resolved_frontend_app_id = frontend_app_id or os.environ.get(
+            "SPINDLE_FRONTEND_APP_ID"
+        )
+        if resolved_frontend_app_id:
+            return provision_pool(
+                saved,
+                spec,
+                platform or platform_from_env(),
+                frontend_app_id=resolved_frontend_app_id,
+            )
         return provision_pool(saved, spec, platform or platform_from_env())
     modal_cli = shutil.which("modal")
     if modal_cli is None:
@@ -78,6 +94,8 @@ def deploy_pool(spec: LoraPoolSpec, *, config=None, platform=None) -> str:
         POOL_CONFIG_ENV: config.model_dump_json(),
         PLATFORM_ENV: json.dumps(platform),
     }
+    if frontend_app_id:
+        recipe_env["SPINDLE_FRONTEND_APP_ID"] = frontend_app_id
     command = [
         modal_cli,
         "deploy",

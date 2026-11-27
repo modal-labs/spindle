@@ -462,7 +462,11 @@ def test_pool_launch_uses_only_generic_deployment_app(monkeypatch, kind):
         "run",
         lambda command, **kwargs: calls.append((command, kwargs)),
     )
-    assert module.deploy_pool(spec, config=row) == "https://pool"
+    monkeypatch.delenv("SPINDLE_FRONTEND_APP_ID", raising=False)
+    deploy_kwargs = {"config": row}
+    if kind == "lora":
+        deploy_kwargs["frontend_app_id"] = "ap-frontend"
+    assert module.deploy_pool(spec, **deploy_kwargs) == "https://pool"
     command, kwargs = calls[0]
     assert (
         command[command.index("-m") + 1]
@@ -472,6 +476,9 @@ def test_pool_launch_uses_only_generic_deployment_app(monkeypatch, kind):
         json.loads(kwargs["env"][deployment_configs.POOL_CONFIG_ENV])["recipe"]["name"]
         == row.name
     )
+    if kind == "lora":
+        assert kwargs["env"]["SPINDLE_FRONTEND_APP_ID"] == "ap-frontend"
+        assert "SPINDLE_FRONTEND_APP_ID" not in os.environ
 
 
 @pytest.mark.parametrize("kind", ["lora", "full"])
@@ -523,16 +530,24 @@ def test_provisioner_rejects_wrong_settings_and_uses_saved_config(
     assert app.tags["spindle_role"] == "inference-provisioner"
 
     calls = []
+    monkeypatch.delenv("SPINDLE_FRONTEND_APP_ID", raising=False)
     monkeypatch.setattr(
         deployment_apps,
         "deploy_lora",
-        lambda pool, *, config, platform=None: (
-            calls.append((pool, config)) or "https://pool"
+        lambda pool, *, config, platform=None, frontend_app_id=None: (
+            calls.append((pool, config, frontend_app_id)) or "https://pool"
         ),
     )
     pool = LoraPoolSpec(row.definition_id)
     assert provision(row.model_dump_json(), pool.as_dict()) == "https://pool"
     assert calls[0][1].name == row.name
+    assert calls[0][2] is None
+    assert (
+        provision(row.model_dump_json(), pool.as_dict(), "ap-frontend")
+        == "https://pool"
+    )
+    assert calls[1][2] == "ap-frontend"
+    assert "SPINDLE_FRONTEND_APP_ID" not in os.environ
     changed = row.model_copy(deep=True)
     changed.recipe.name = "other-model"
     with pytest.raises(ValueError, match="inference settings"):
