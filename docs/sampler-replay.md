@@ -1,128 +1,127 @@
-# Sampler replay
+# Sampler stability info & replay
 
-The Miles LoRA backend can train using the expert routes and token sampling
-supports captured by SGLang. Capture is opt-in per sampling request:
+Spindle captures sampler-side stability info (MoE expert routes, sampling masks,
+and normalized support log probabilities) on the rollout replica sidecar and
+stores it server-side keyed by `sequence_id`. Training requests reference those
+sequences by provenance (`Datum.with_provenance`) without passing replay tensors
+through the client RPC hot path.
 
-- `return_routed_experts=True` captures the selected MoE expert IDs. Training
-  reuses those selections while computing routing weights from its own logits.
-- `return_sampling_mask=True` captures the allowed token IDs after top-k,
-  top-p, and min-p filtering, with the sampled token’s log probability.
-- `return_sampling_probabilities=True` also captures normalized log probabilities
-  for every support token. Request this for `score_centered` and
-  `score_centered_mis`; it implies `return_sampling_mask`.
+## Stock Tinker SDK vs. `spindle.tinker`
 
-Ordinary Tinker sampling discards additional response fields. Use
-`spindle.sample_with_replay()` to receive them, then pass its replay tensors through
-`Datum.loss_fn_inputs`. Miles LoRA and Megatron full-parameter training accept
-sampling replay for `mis`, `score_centered`, and `score_centered_mis`.
-Routed-expert replay requires Miles LoRA.
+- **Stock Tinker SDK (`tinker`)**: anything in the upstream Tinker SDK works out
+  of the box. Pass `record_stability_info=True` when creating a `SamplingClient`
+  (or via `TrainingClient.save_weights_and_get_sampling_client`) to record the
+  deployment recipe's `"default"` fields. If the recipe has no `"default"`
+  fields enabled, the sample call fails fast with HTTP 400 (listing any
+  `"allowed"` fields).
+- **Spindle-exclusive captures (`spindle.tinker`)**: pass
+  `record_stability_info=StabilityInfo(...)` (or a `dict`) to strictly opt into
+  only the fields you request (`routed_experts`, `sampling_mask`,
+  `sampling_probabilities`) using `spindle.tinker` (`ServiceClient`,
+  `TrainingClient`, `SamplingClient`, or the standalone
+  `create_sampling_client` / `save_weights_and_get_sampling_client` builders).
+  Omitted or `None` fields are not recorded and never piggyback on other
+  `"default"` fields in the recipe.
 
-## Server configuration
+## Recipe configuration
 
-Sampling-mask capture needs no additional server flag. For router capture,
-use a MoE model and set `ROLLOUT_RETURN_ROUTED_EXPERTS = True` in its rollout
-pool definition. This adds SGLang's `--enable-return-routed-experts` flag.
-Also append `--use-rollout-routing-replay` to the trainer's
-`backend_config["miles"]["extra_args"]` before deployment.
+Deployments control which fields may be captured via `BaseConfig.stability_info`:
 
-Router capture increases the rollout server's memory use, and captured supports
-can make responses large when top-p retains much of the vocabulary. Neither
-capture is requested by default.
+```python
+stability_info = {
+    "routed_experts": "allowed",          # "off" | "allowed" | "default"
+    "sampling_mask": "default",           # "off" | "allowed" | "default"
+    "sampling_probabilities": "allowed",  # implies sampling_mask
+    "sampling_mask_top_k": 64,            # optional implicit top_k cap
+    "ttl_seconds": 86400,                 # retention inside a live session (24h default)
+}
+```
 
-Start with `top_k=64` to bound each captured support, then choose the response
-length and training batch size for the total number of support entries. This
-changes the sampler's distribution; set it before sampling and never truncate
-recorded supports afterward. For example, 8,192 generated tokens with `top_k=64`
-have at most 524,288 entries per trajectory. IDs and float32 log probabilities
-alone occupy about 6 MiB before JSON encoding and training intermediates.
+| Recipe policy | Bare `record_stability_info=True` | `StabilityInfo(field=True)` | `StabilityInfo` field omitted (`None`) or `False` |
+| --- | --- | --- | --- |
+| `off` | Not recorded (HTTP 400 if no field is `default`) | Sample call fails (HTTP 400) | Not recorded |
+| `allowed` | Not recorded (HTTP 400 if no field is `default`) | Recorded | Not recorded |
+| `default` | Recorded | Recorded | Not recorded |
 
-The pinned SGLang sampler defaults to
-[`sampling_mask_max_tokens=4096`](https://github.com/modal-projects/sglang/blob/90785332b8e3e1202ae280d85ecec197473bd5a8/python/sglang/srt/arg_groups/fields/exec_.py#L182)
-per position, with
-[overflow detection](https://github.com/modal-projects/sglang/blob/90785332b8e3e1202ae280d85ecec197473bd5a8/python/sglang/srt/layers/sampler.py#L581).
-That bounds one support, not the total request or training microbatch. Full
-vocabulary capture (`top_k=-1`, `top_p=1`) can still create large requests, and
-the loss allocates several arrays proportional to the total support entries.
+For MoE router replay, also set `sglang_cfg["enable_return_routed_experts"] = True`
+on the sampler and `miles_cfg["cli_options"]["use_rollout_routing_replay"] = True`
+on the trainer.
 
 ## Sample and train
 
-This example assumes `training` is an existing Miles LoRA or Megatron
-full-parameter training client.
-It uses a constant advantage to demonstrate the handoff; replace that with
-advantages computed from your task's rewards.
-
 ```python
-import spindle
+import tinker
 from tinker import types
 
-sampler = training.save_weights_and_get_sampling_client(name="replay-step")
+from spindle.tinker import StabilityInfo, save_weights_and_get_sampling_client
+
+sampler = save_weights_and_get_sampling_client(
+    training,
+    name="replay-step",
+    record_stability_info=StabilityInfo(sampling_probabilities=True),
+)
 tokenizer = training.get_tokenizer()
 prompt_tokens = tokenizer.encode("The capital of France is", add_special_tokens=True)
-prompt = types.ModelInput.from_ints(prompt_tokens)
-sequence = spindle.sample_with_replay(
-    sampler,
-    prompt,
-    sampling_params=types.SamplingParams(max_tokens=32, temperature=0.8, top_p=0.9, top_k=64),
-    return_sampling_probabilities=True,
-).result().sequences[0]
+sequence = (
+    sampler.sample(
+        types.ModelInput.from_ints(prompt_tokens),
+        1,
+        types.SamplingParams(max_tokens=32, temperature=0.8, top_p=0.9, top_k=64),
+    )
+    .result()
+    .sequences[0]
+)
 
-if not sequence.tokens:
-    raise RuntimeError("No generated tokens to train on")
-tokens = prompt_tokens + sequence.tokens
-replay_inputs = sequence.replay.training_inputs(len(sequence.tokens))
+tokens = prompt_tokens + list(sequence.tokens)
 datum = types.Datum(
     model_input=types.ModelInput.from_ints(tokens[:-1]),
     loss_fn_inputs={
         "target_tokens": tokens[1:],
         "advantages": [0.0] * (len(prompt_tokens) - 1) + [1.0] * len(sequence.tokens),
-        **replay_inputs,
     },
+).with_provenance(
+    model_input=[
+        tinker.PromptProvenanceSpan(
+            sequence_id=sequence.sequence_id, offset=0, length=len(prompt_tokens)
+        ),
+        *(
+            [
+                tinker.SampledProvenanceSpan(
+                    sequence_id=sequence.sequence_id,
+                    offset=0,
+                    length=len(sequence.tokens) - 1,
+                )
+            ]
+            if len(sequence.tokens) > 1
+            else []
+        ),
+    ],
+    loss_fn_inputs=[
+        *(
+            [
+                tinker.PromptProvenanceSpan(
+                    sequence_id=sequence.sequence_id,
+                    offset=1,
+                    length=len(prompt_tokens) - 1,
+                )
+            ]
+            if len(prompt_tokens) > 1
+            else []
+        ),
+        tinker.SampledProvenanceSpan(
+            sequence_id=sequence.sequence_id, offset=0, length=len(sequence.tokens)
+        ),
+    ],
 )
-forward = training.forward_backward(
-    [datum],
-    loss_fn="score_centered_mis",
-    loss_fn_config=sequence.replay.loss_fn_config(),
-)
+forward = training.forward_backward([datum], loss_fn="score_centered_mis")
 optimizer = training.optim_step(types.AdamParams(learning_rate=1e-5))
 print(forward.result().metrics)
 print(optimizer.result().metrics)
 ```
 
-`loss_fn` can also be `score_centered` or `mis`. Pass
-`sequence.replay.loss_fn_config()` to reuse the sampling temperature. For
-`mis` and `score_centered_mis`, set `mis_low` and `mis_high` in that config to
-override the default ratio bounds of 0.2 and 5.
-
-For MoE router replay, additionally request `return_routed_experts=True` and
-supply the model's **total transformer layer count** and routed experts per token:
-
-```python
-replay_inputs = sequence.replay.training_inputs(
-    len(sequence.tokens),
-    num_layers=model_config.num_hidden_layers,
-    experts_per_token=model_config.num_experts_per_tok,
-)
-```
-
-SGLang returns an unshaped base64 int32 routing buffer, so these dimensions must
-match the deployed model. Every datum in a router-replayed request must provide
-routes. The scheduler separates these requests from ordinary requests.
-
-## Alignment and probability semantics
-
-`training_inputs()` assumes one sampled continuation and an input of
-`(prompt_tokens + sequence.tokens)[:-1]`. Expert routes cover those input
-positions; sampling supports cover the generated targets. The helper inserts
-empty, unrestricted support rows for prompt targets. Set prompt advantages or
-cross-entropy weights to zero.
-
-The helper supplies `logprobs` from the **masked sampling distribution**.
-Spread its result after any other loss inputs so ordinary model log probabilities
-do not overwrite them. `sequence.logprobs` retains the existing API meaning.
-Always pass `replay.loss_fn_config()` to preserve the sampling temperature.
-
-The mask is frozen from rollout: training does not recompute top-p from its
-updated logits. Replay does not guarantee bitwise parity between SGLang and
-Megatron kernels. For multi-turn trajectories or truncated sequences, callers
-must realign replay tensors to their actual training inputs; the convenience
-helper does not stitch turns.
+At training time, the trainer engine fetches captured sequences asynchronously
+off the GPU lane, verifies session ownership and token alignment against the
+provenance spans, populates `sampling_temperature` automatically, and injects
+the replay tensors into `loss_fn_inputs`. Captures are session-scoped (a trainer
+can only resolve sequences sampled in the same Tinker session) and expire after
+their configured TTL or when the session closes.
