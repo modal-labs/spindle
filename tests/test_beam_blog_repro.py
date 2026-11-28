@@ -3,7 +3,6 @@ import os
 import runpy
 import signal
 import subprocess
-import base64
 import shutil
 import time
 import json
@@ -307,19 +306,15 @@ def test_checkpoint_resume_preserves_cached_behavior_and_update_sequence(
         replay: bool,
         **kwargs: object,
     ) -> tuple[list, list[float]]:
-        calls.append((sampler, replay))
+        calls.append((getattr(sampler, "_client", sampler), replay))
         sequences = [
-            beam.ReplaySequence(
-                tokens=[2, 3],
-                logprobs=[-1.0, -1.0],
+            beam.types.SampledSequence(
+                _tokens_list=[2, 3],
+                _logprobs_list=[-1.0, -1.0],
                 stop_reason="stop",
-                replay=beam.spindle.replay.SamplingReplay(
-                    prompt_tokens=2,
-                    temperature=1.0,
-                    routed_experts=base64.b64encode(bytes(3 * 52 * 8 * 4)).decode(),
-                ),
+                sequence_id=f"seq-{i}",
             )
-            for _ in range(2)
+            for i in range(2)
         ]
         return sequences, [1.0, 0.0]
 
@@ -385,7 +380,7 @@ def test_checkpoint_resume_preserves_cached_behavior_and_update_sequence(
     async def restore(path: str) -> Training:
         return Training(states[path])
 
-    async def create_sampler(model_path: str) -> int:
+    async def create_sampler(model_path: str, **kwargs: object) -> int:
         if failure_phase == "publish" and sampler_states[model_path] == 1 and failures:
             failures.pop()
             raise RuntimeError("simulated publish failure")

@@ -3,7 +3,7 @@
 ## Spindle-specific SDK notes
 
 - FFT client: `spindle.create_full_training_client(service, model)` (+ `_async` variant). `rollout`/`user_metadata` semantics: the `spindle` skill's engines.md.
-- Replay: `spindle.sample_with_replay` returns replay tensors for `loss_fn_inputs` (Miles LoRA only; Megatron rejects replay fields).
+- Stability capture / replay: configure `BaseConfig.stability_info`, pass `record_stability_info=True` via stock Tinker SDK or `StabilityInfo(...)` via `spindle.tinker`, and attach provenance via `Datum.with_provenance(...)`. Captures stay server-side keyed by `sequence_id`.
 - `target_tokens` accepts `[seq, choices]` on Miles only; weights/advantages/logprobs must match that shape.
 - Megatron derives missing `weights` from positions with nonzero logprob or advantage.
 - Loss support: `LossFn` in `spindle/backends/contract.py` (all names), `SUPPORTED_LOSSES` in `spindle/backends/miles_runtime/data.py` (Miles subset), `loss_fn_config` defaults in `spindle/backends/megatron_runtime/common/forward_backward.py`. Miles and Megatron support different sets; check both before choosing.

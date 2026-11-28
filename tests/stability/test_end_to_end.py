@@ -27,14 +27,19 @@ from spindle.providers.local import (
     LocalSamplingTaskPlatform,
 )
 from spindle.stability import InMemoryCaptureStore, StabilityInfo
-from spindle.tinker import StabilitySamplingClient, create_sampling_client
+from spindle.tinker import (
+    ServiceClient as SpindleServiceClient,
+    StabilitySamplingClient,
+    create_sampling_client,
+)
 from tests.support import TinkerStubExecutor, serve
 
 pytestmark = pytest.mark.usefixtures("sdk_garbage_collected_off_loop")
 
 
+@pytest.mark.parametrize("sdk_style", ["helper", "drop_in"])
 def test_full_sdk_to_sidecar_to_capture_store_to_engine_roundtrip(
-    tmp_path: Path,
+    tmp_path: Path, sdk_style: str
 ) -> None:
     store = InMemoryCaptureStore()
     seen_commands: list[ForwardBackwardInput] = []
@@ -144,16 +149,19 @@ def test_full_sdk_to_sidecar_to_capture_store_to_engine_roundtrip(
     )
 
     with serve(app) as url:
-        service = tinker.ServiceClient(base_url=url, api_key="tml-test")
-        training = service.create_lora_training_client(base_model="Qwen/Qwen3-8B")
-        sampler = create_sampling_client(
-            service,
-            base_model="Qwen/Qwen3-8B",
-            record_stability_info=StabilityInfo(
-                routed_experts=True,
-                sampling_probabilities=True,
-            ),
-        )
+        requested = StabilityInfo(routed_experts=True, sampling_probabilities=True)
+        if sdk_style == "drop_in":
+            service = SpindleServiceClient(base_url=url, api_key="tml-test")
+            training = service.create_lora_training_client(base_model="Qwen/Qwen3-8B")
+            sampler = service.create_sampling_client(
+                base_model="Qwen/Qwen3-8B", record_stability_info=requested
+            )
+        else:
+            service = tinker.ServiceClient(base_url=url, api_key="tml-test")
+            training = service.create_lora_training_client(base_model="Qwen/Qwen3-8B")
+            sampler = create_sampling_client(
+                service, base_model="Qwen/Qwen3-8B", record_stability_info=requested
+            )
         prompt_tokens = [10, 11, 12]
         sample_resp = sampler.sample(
             prompt=types.ModelInput.from_ints(prompt_tokens),
@@ -354,7 +362,7 @@ def test_forged_capture_plan_is_stripped_and_fft_is_rejected() -> None:
         assert fft_resp.status_code == 400
         assert "full-parameter" in fft_resp.text
 
-        # Combining record_stability_info with legacy by-value replay flags is rejected.
+        # Legacy by-value replay flags are rejected with a migration message.
         mixed_resp = httpx.post(
             f"{url}/api/v1/asample",
             headers=headers,
@@ -363,12 +371,11 @@ def test_forged_capture_plan_is_stripped_and_fft_is_rejected() -> None:
                 "seq_id": 1,
                 "prompt": {"chunks": [{"type": "encoded_text", "tokens": [1, 2]}]},
                 "sampling_params": {"max_tokens": 2},
-                "record_stability_info": True,
                 "return_routed_experts": True,
             },
         )
         assert mixed_resp.status_code == 400
-        assert "cannot be combined" in mixed_resp.text
+        assert "has been removed" in mixed_resp.text
 
 
 def test_stability_sampling_client_unwraps_future_subclass_and_delegates_sample_async() -> (
