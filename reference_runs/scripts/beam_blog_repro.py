@@ -61,8 +61,11 @@ from huggingface_hub import hf_hub_download
 from tinker import types
 from transformers import PreTrainedTokenizerFast
 
-import spindle
-from spindle.replay import ReplaySequence
+from spindle.tinker import (
+    StabilityInfo,
+    StabilitySamplingClient,
+    create_sampling_client_async,
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -86,7 +89,7 @@ class Config:
 Row = dict[str, Any]
 # A dataset row and its encoded prompt tokens.
 Item = tuple[Row, list[int]]
-Sequences = list[types.SampledSequence] | list[ReplaySequence]
+Sequences = list[types.SampledSequence]
 
 PUBLISHED_RUN = Path(__file__).parents[1] / "outputs" / "beam-blog-digitized.jsonl"
 
@@ -266,7 +269,7 @@ def load_data(
 
 
 def sample_group(
-    sampler: tinker.SamplingClient,
+    sampler: tinker.SamplingClient | StabilitySamplingClient,
     item: Item,
     config: Config,
     tokenizer: PreTrainedTokenizerFast,
@@ -281,18 +284,16 @@ def sample_group(
         seed=config.seed,
         stop=[tokenizer.eos_token_id],
     )
-    if replay:
-        future = spindle.sample_with_replay(
-            sampler,
-            types.ModelInput.from_ints(prompt),
-            sampling_params=params,
-            num_samples=config.samples_per_prompt,
-            return_routed_experts=True,
+    active = (
+        StabilitySamplingClient(
+            sampler, record_stability_info=StabilityInfo(routed_experts=True)
         )
-    else:
-        future = sampler.sample(
-            types.ModelInput.from_ints(prompt), config.samples_per_prompt, params
-        )
+        if replay and not isinstance(sampler, StabilitySamplingClient)
+        else sampler
+    )
+    future = active.sample(
+        types.ModelInput.from_ints(prompt), config.samples_per_prompt, params
+    )
     sequences = future.result(timeout=timeout).sequences
     if len(sequences) != config.samples_per_prompt:
         raise ValueError("Incomplete sampling group")
@@ -302,7 +303,7 @@ def sample_group(
 
 
 def evaluate(
-    sampler: tinker.SamplingClient,
+    sampler: tinker.SamplingClient | StabilitySamplingClient,
     rows: list[Item],
     step: int,
     config: Config,
@@ -366,7 +367,7 @@ def evaluate(
 
 
 def capture(
-    sampler: tinker.SamplingClient,
+    sampler: tinker.SamplingClient | StabilitySamplingClient,
     rows: list[Item],
     step: int,
     policy: int,
@@ -406,7 +407,15 @@ def capture(
             policy=policy,
             prompt=item[1],
             rewards=rewards,
-            sequences=[s.model_dump() for s in sequences],
+            sequences=[
+                {
+                    "tokens": list(s.tokens),
+                    "logprobs": None if s.logprobs is None else list(s.logprobs),
+                    "stop_reason": str(s.stop_reason),
+                    "sequence_id": s.sequence_id,
+                }
+                for s in sequences
+            ],
         )
         atomic_json(path, saved)
         journal.event(
@@ -449,25 +458,53 @@ def build_datums(
     total = sum(len(s["tokens"]) for g in groups for s in g["sequences"])
     datums = []
     for group in groups:
-        sequences = [ReplaySequence.model_validate(s) for s in group["sequences"]]
+        sequences = group["sequences"]
         scores = np.array(
             [
-                2 * r - 1 + min(-(len(s.tokens) - 3277) / 819, 0.0)
+                2 * r - 1 + min(-(len(s["tokens"]) - 3277) / 819, 0.0)
                 for s, r in zip(sequences, group["rewards"], strict=True)
             ]
         )
         advantages = (scores - scores.mean()) / (scores.std(ddof=1) + 1e-6)
         for sequence, advantage in zip(sequences, advantages, strict=True):
-            if (
-                not sequence.tokens
-                or sequence.logprobs is None
-                or not all(map(math.isfinite, sequence.logprobs))
-            ):
+            tokens = sequence["tokens"]
+            logprobs = sequence.get("logprobs")
+            sequence_id = sequence.get("sequence_id")
+            if not tokens or logprobs is None or not all(map(math.isfinite, logprobs)):
                 raise ValueError("Invalid rollout logprobs/tokens")
-            if sequence.replay.routed_experts is None:
-                raise ValueError("Beam training requires captured expert routes")
-            full = group["prompt"] + sequence.tokens
+            if not sequence_id:
+                raise ValueError(
+                    "Beam training requires sequence_id provenance for expert routes"
+                )
+            full = group["prompt"] + tokens
             padding = len(group["prompt"]) - 1
+            model_spans: list[
+                tinker.PromptProvenanceSpan | tinker.SampledProvenanceSpan
+            ] = [
+                tinker.PromptProvenanceSpan(
+                    sequence_id=sequence_id, offset=0, length=len(group["prompt"])
+                )
+            ]
+            if len(tokens) > 1:
+                model_spans.append(
+                    tinker.SampledProvenanceSpan(
+                        sequence_id=sequence_id, offset=0, length=len(tokens) - 1
+                    )
+                )
+            loss_spans: list[
+                tinker.PromptProvenanceSpan | tinker.SampledProvenanceSpan
+            ] = []
+            if padding > 0:
+                loss_spans.append(
+                    tinker.PromptProvenanceSpan(
+                        sequence_id=sequence_id, offset=1, length=padding
+                    )
+                )
+            loss_spans.append(
+                tinker.SampledProvenanceSpan(
+                    sequence_id=sequence_id, offset=0, length=len(tokens)
+                )
+            )
             datums.append(
                 types.Datum(
                     model_input=types.ModelInput.from_ints(full[:-1]),
@@ -476,20 +513,20 @@ def build_datums(
                             data=full[1:], dtype="int64", shape=[len(full) - 1]
                         ),
                         "logprobs": types.TensorData(
-                            data=[0.0] * padding + sequence.logprobs,
+                            data=[0.0] * padding + logprobs,
                             dtype="float32",
                             shape=[len(full) - 1],
                         ),
                         "advantages": types.TensorData(
                             data=[0.0] * padding
-                            + [float(advantage) / total] * len(sequence.tokens),
+                            + [float(advantage) / total] * len(tokens),
                             dtype="float32",
                             shape=[len(full) - 1],
                         ),
-                        **sequence.replay.training_inputs(
-                            len(sequence.tokens), num_layers=52, experts_per_token=8
-                        ),
                     },
+                ).with_provenance(
+                    model_input=model_spans,
+                    loss_fn_inputs=loss_spans,
                 )
             )
     lengths = [len(s["tokens"]) for g in groups for s in g["sequences"]]
@@ -718,10 +755,14 @@ def run(args: argparse.Namespace, config: Config) -> None:
             plot(args.output, journal=journal)
             return result.path
 
-        def sampling_client(path: str) -> tinker.SamplingClient:
-            async def create_sampling() -> tinker.SamplingClient:
+        def sampling_client(path: str) -> StabilitySamplingClient:
+            async def create_sampling() -> StabilitySamplingClient:
                 return await asyncio.wait_for(
-                    service.create_sampling_client_async(model_path=path),
+                    create_sampling_client_async(
+                        service,
+                        model_path=path,
+                        record_stability_info=StabilityInfo(routed_experts=True),
+                    ),
                     timeout=journal.timeout(1800),
                 )
 
@@ -760,7 +801,9 @@ def run(args: argparse.Namespace, config: Config) -> None:
             return
 
         def capture_step(
-            sampling: tinker.SamplingClient, step: int, policy: int
+            sampling: tinker.SamplingClient | StabilitySamplingClient,
+            step: int,
+            policy: int,
         ) -> dict[str, Any]:
             journal.timeout(1)
             offset = (step - 1) * config.groups

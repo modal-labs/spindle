@@ -17,7 +17,6 @@ if TYPE_CHECKING:
 
 from spindle.telemetry.sample_stats import SampleAttempt, event_sink, timing_metadata
 from spindle.telemetry.http_trace import HTTPTrace
-from spindle.replay import capture_replay
 from spindle.stability import (
     CapturePlan,
     parse_stability_request,
@@ -37,7 +36,7 @@ TCP_KEEPALIVE_OPTIONS = (
     (socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 5),
 )
 GatewayResolver = Callable[[], Awaitable[tuple[str, ...]]]
-REPLAY_FLAGS = (
+REMOVED_REPLAY_FLAGS = (
     "return_routed_experts",
     "return_sampling_mask",
     "return_sampling_probabilities",
@@ -82,23 +81,23 @@ async def sample_task(
         stop_token_ids_only=stop_token_ids_only,
     )
     validate_sample_request(request)
-    replay_flags = {key: request.get(key, False) for key in REPLAY_FLAGS}
-    if replay_flags["return_sampling_probabilities"]:
-        replay_flags["return_sampling_mask"] = True
     capture_plan = _capture_plan(task)
-    sglang_replay_flags = dict(replay_flags)
-    if capture_plan is not None:
-        if capture_plan.routed_experts:
-            sglang_replay_flags["return_routed_experts"] = True
-        if capture_plan.sampling_mask:
-            sglang_replay_flags["return_sampling_mask"] = True
-        if capture_plan.sampling_probabilities:
-            sglang_replay_flags["return_sampling_mask"] = True
-            sglang_replay_flags["return_sampling_probabilities"] = True
-        if capture_plan.sampling_mask_top_k is not None and (
-            params.get("top_k") is None or int(params["top_k"]) <= 0
-        ):
-            params["top_k"] = capture_plan.sampling_mask_top_k
+    sglang_capture_flags = {
+        "return_routed_experts": bool(capture_plan and capture_plan.routed_experts),
+        "return_sampling_mask": bool(
+            capture_plan
+            and (capture_plan.sampling_mask or capture_plan.sampling_probabilities)
+        ),
+        "return_sampling_probabilities": bool(
+            capture_plan and capture_plan.sampling_probabilities
+        ),
+    }
+    if (
+        capture_plan is not None
+        and capture_plan.sampling_mask_top_k is not None
+        and (params.get("top_k") is None or int(params["top_k"]) <= 0)
+    ):
+        params["top_k"] = capture_plan.sampling_mask_top_k
     capture_session_id = task.get("session_id") or session_id
     model_id = task.get("model_id")
     version = task.get("publish_version")
@@ -168,7 +167,7 @@ async def sample_task(
                     routing_session_id=routing_session_id,
                     cache_affinity_id=cache_affinity_id,
                     routed_dp_rank=routed_dp_rank,
-                    replay_flags=sglang_replay_flags,
+                    replay_flags=sglang_capture_flags,
                     capture_spec=(
                         {
                             "session_id": capture_session_id,
@@ -197,17 +196,6 @@ async def sample_task(
         )
 
     sequences = [_sequence(output) for output in outputs]
-    if any(replay_flags.values()):
-        for sequence, output in zip(sequences, outputs, strict=True):
-            sequence["replay"] = capture_replay(
-                output.get("meta_info") or {},
-                sequence["tokens"],
-                prompt_tokens=len(prompt),
-                temperature=params.get("temperature", 1.0),
-                routes=replay_flags["return_routed_experts"],
-                mask=replay_flags["return_sampling_mask"],
-                probabilities=replay_flags["return_sampling_probabilities"],
-            )
     if stats is not None:
         meta = outputs[0].get("meta_info") or {}
         stats.update(sequence_stats[0])
@@ -541,19 +529,14 @@ def _capture_plan(task: dict[str, Any]) -> CapturePlan | None:
 
 
 def validate_sample_request(request: dict[str, Any]) -> None:
-    for key in REPLAY_FLAGS:
-        if type(request.get(key, False)) is not bool:
-            raise ValueError(f"{key} must be a boolean")
-    stability_enabled = False
+    for key in REMOVED_REPLAY_FLAGS:
+        if request.get(key):
+            raise ValueError(
+                f"{key} has been removed; pass record_stability_info via "
+                "Tinker SDK or spindle.tinker instead"
+            )
     if "record_stability_info" in request:
-        stability_enabled = (
-            parse_stability_request(request.get("record_stability_info")) is not None
-        )
-    if stability_enabled and any(request.get(key, False) for key in REPLAY_FLAGS):
-        raise ValueError(
-            "record_stability_info cannot be combined with by-value replay flags "
-            "(return_routed_experts, return_sampling_mask, return_sampling_probabilities)"
-        )
+        parse_stability_request(request.get("record_stability_info"))
     if int(request.get("num_samples", 1)) < 1:
         raise ValueError("num_samples must be positive")
     if int(request.get("topk_prompt_logprobs") or 0) < 0:
