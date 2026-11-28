@@ -1,4 +1,8 @@
 import asyncio
+import importlib.util
+import sys
+import types
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -536,3 +540,153 @@ def test_seed_failure_invalidates_runtime_before_optimizer_creation():
         runtime.load_slot(0, 8, 32, seed=42)
     with pytest.raises(BackendFailed, match="unavailable"):
         runtime.load_slot(0, 8, 32)
+
+
+def _stub_module(monkeypatch, name: str) -> types.ModuleType:
+    module = types.ModuleType(name)
+    monkeypatch.setitem(sys.modules, name, module)
+    parent_name, _, child_name = name.rpartition(".")
+    if parent_name:
+        parent = sys.modules.get(parent_name) or _stub_module(monkeypatch, parent_name)
+        setattr(parent, child_name, module)
+    return module
+
+
+def test_v020_publish_sampler_targets_rank_zero_only_and_fences_unreachable(
+    monkeypatch,
+):
+    _stub_module(
+        monkeypatch, "miles.backends.training_utils.checkpoint.adapter.parametrization"
+    ).base_model_fingerprint = lambda config: "fp"
+    _stub_module(monkeypatch, "miles.ray.placement_group").create_trainer_handles = None
+    specs = _stub_module(monkeypatch, "miles.ray.specs.train")
+    specs.ACTOR_ROLE = "actor"
+    specs.TrainerSpec = type(
+        "TrainerSpec", (), {"create": classmethod(lambda cls, c: c)}
+    )
+    specs.compute_trainer_configs = lambda args: []
+    _stub_module(
+        monkeypatch, "miles.ray.train.init_request"
+    ).TrainerControllerInitRequest = None
+    _stub_module(monkeypatch, "miles.ray.wiring").compute_backend_capability = None
+    _stub_module(monkeypatch, "miles.utils.hf_utils.config").load_hf_config = (
+        lambda path: SimpleNamespace(to_dict=dict)
+    )
+    _stub_module(
+        monkeypatch, "miles.utils.lora.hf_lora_targets"
+    ).get_hf_lora_targets = lambda config: ()
+
+    v020_path = Path(__file__).parents[2] / "src/spindle/backends/miles_runtime/v020.py"
+    spec = importlib.util.spec_from_file_location(
+        "spindle.backends.miles_runtime._test_v020", v020_path
+    )
+    v020 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(v020)
+
+    rank0_calls: list[tuple[str, dict]] = []
+    persist_calls: list[tuple[str, str, dict]] = []
+
+    class FakeRayWorkerHandle:
+        """Mirrors RayWorkerHandle.__getattr__: any unknown attr returns an async callable."""
+
+        def __getattr__(self, name: str):
+            async def rpc_call(*args, **kwargs):
+                if name == "execute_slot_rank0":
+                    rank0_calls.append((args[0], kwargs))
+                    return None
+                raise AssertionError(f"unexpected RPC {name!r}")
+
+            return rpc_call
+
+    async def fake_bridge_persist(snapshot_id: str, directory: str, **kwargs):
+        persist_calls.append((snapshot_id, directory, kwargs))
+        return directory
+
+    trainer_handle = FakeRayWorkerHandle()
+    bridge = v020.AdapterBridge(
+        SimpleNamespace(
+            trainer=trainer_handle,
+            persist_slot_checkpoint=fake_bridge_persist,
+        ),
+        SimpleNamespace(
+            hf_checkpoint="base",
+            lora_type="canonical_lora",
+            experts_shared_outer_loras=False,
+        ),
+    )
+
+    asyncio.run(
+        bridge.publish_sampler_snapshot(
+            "cap-1", "tenant-a", 3, "/bulletin", "bulletin-vol", timeout=30.0
+        )
+    )
+    assert rank0_calls == [
+        (
+            "publish_sampler_snapshot",
+            {
+                "timeout": 30.0,
+                "capture_id": "cap-1",
+                "model_id": "tenant-a",
+                "publish_version": 3,
+                "bulletin_root": "/bulletin",
+                "bulletin_volume": "bulletin-vol",
+            },
+        )
+    ]
+
+    result = asyncio.run(
+        bridge.persist_slot_checkpoint(
+            "snap-1", "/checkpoints/s1", cross_node=True, timeout=60.0
+        )
+    )
+    assert result == "/checkpoints/s1"
+    assert persist_calls == [
+        ("snap-1", "/checkpoints/s1", {"timeout": 60.0, "cross_node": True})
+    ]
+
+    # MilesRuntime.persist_slot_checkpoint and publish_sampler_snapshot fence on unreachable/timeout errors.
+    class FakeUnreachableError(Exception):
+        pass
+
+    monkeypatch.setattr(
+        miles_runtime, "_ACTOR_UNREACHABLE_ERRORS", (FakeUnreachableError,)
+    )
+    runtime = MilesRuntime.__new__(MilesRuntime)
+    runtime._closed = False
+    runtime._failure = None
+    runtime._call = asyncio.run
+
+    async def fail_persist(*args, **kwargs):
+        raise FakeUnreachableError("worker died")
+
+    async def timeout_publish(*args, **kwargs):
+        raise TimeoutError("sampler publish timed out")
+
+    runtime._bridge = SimpleNamespace(
+        persist_slot_checkpoint=fail_persist,
+        publish_sampler_snapshot=fail_persist,
+    )
+    with pytest.raises(BackendFailed, match="worker died"):
+        runtime.persist_slot_checkpoint("snap-1", "/checkpoints/s1")
+    assert isinstance(runtime._failure, FakeUnreachableError)
+
+    runtime._failure = None
+    with pytest.raises(BackendFailed, match="worker died"):
+        runtime.publish_sampler_snapshot(
+            capture_id="cap-1",
+            model_id="tenant-a",
+            publish_version=1,
+            bulletin_root="/bulletin",
+        )
+    assert isinstance(runtime._failure, FakeUnreachableError)
+
+    runtime._failure = None
+    runtime._bridge = SimpleNamespace(publish_sampler_snapshot=timeout_publish)
+    with pytest.raises(BackendFailed, match="timed out"):
+        runtime.publish_sampler_snapshot(
+            capture_id="cap-1",
+            model_id="tenant-a",
+            publish_version=1,
+            bulletin_root="/bulletin",
+        )
+    assert isinstance(runtime._failure, TimeoutError)

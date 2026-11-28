@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import math
 import os
 import shutil
@@ -19,6 +20,7 @@ from tinker import AdamParams, ForwardBackwardOutput, OptimStepResponse
 from spindle.engine.spmd import DistributedExecutor
 from spindle.errors import BackendFailed
 from spindle.inference.bulletin import SnapshotBulletin
+from spindle.providers.modal.checkpoint_storage import RETIRING_PREFIX, STAGING_PREFIX
 from spindle.startup_timing import BACKEND_COMPONENT, timeline
 
 from .contract import (
@@ -35,6 +37,7 @@ from .miles_config import (
     parse_backend_config,
 )
 from .miles_runtime.data import build_outputs, pad_slot_rows, prepare_batch
+from .miles_runtime.native_checkpoint import validate_adapter
 from .miles_runtime.profiling import StepPhaseTimer, TorchProfileConfig
 from .miles_runtime.runtime import MilesRuntime
 from .miles_runtime.volumes import checkpoint_volume_path
@@ -78,6 +81,8 @@ class MilesCommandBackend(Backend):
         self._checkpoint_io_lock = threading.RLock()
         self._captures_on_volume = checkpoint_volume_path(capture_dir) is not None
         self._native = self.runtime.checkpoint_format == "miles_adapter_state"
+        self._async_checkpoint = self.runtime.supports_async_checkpoint
+        self._remote_sampler_publish = self._async_checkpoint
         self._checkpoint_captures: dict[str, dict[str, Any]] = {}
         self._sampler_captures: dict[str, dict[str, Any]] = {}
         self._timer = StepPhaseTimer()
@@ -299,8 +304,6 @@ class MilesCommandBackend(Backend):
         self._require_jobs((model_id,))
         if snapshot_id in self._checkpoint_captures:
             raise ValueError(f"checkpoint snapshot already exists: {snapshot_id}")
-        capture_path = self.capture_dir / "checkpoints" / snapshot_id
-        capture_path.parent.mkdir(parents=True, exist_ok=True)
         state = self.jobs[model_id]
         metadata = {
             "schema_version": 1,
@@ -334,6 +337,24 @@ class MilesCommandBackend(Backend):
                 "pipeline_model_parallel_size": 1,
             },
         }
+        if self._async_checkpoint:
+            with self._timer.phase(
+                "save_checkpoint", state.optimizer_step, model_id=model_id
+            ):
+                self.runtime.capture_slot_checkpoint(
+                    self.job_to_slot[model_id],
+                    snapshot_id,
+                    include_optimizer=include_optimizer,
+                )
+            self._checkpoint_captures[snapshot_id] = {
+                "model_id": model_id,
+                "destination": destination,
+                "metadata": metadata,
+            }
+            return
+
+        capture_path = self.capture_dir / "checkpoints" / snapshot_id
+        capture_path.parent.mkdir(parents=True, exist_ok=True)
         with (
             self._timer.phase(
                 "save_checkpoint", state.optimizer_step, model_id=model_id
@@ -362,6 +383,10 @@ class MilesCommandBackend(Backend):
         *,
         overwrite: bool = False,
     ) -> str:
+        if self._async_checkpoint:
+            return self._persist_async_checkpoint(
+                snapshot_id, destination, overwrite=overwrite
+            )
         with self._checkpoint_io_lock:
             try:
                 capture = self._checkpoint_captures[snapshot_id]
@@ -390,6 +415,97 @@ class MilesCommandBackend(Backend):
                 if capture is not None:
                     shutil.rmtree(capture["path"], ignore_errors=True)
 
+    def _persist_async_checkpoint(
+        self,
+        snapshot_id: str,
+        destination: str,
+        *,
+        overwrite: bool = False,
+    ) -> str:
+        with self._checkpoint_io_lock:
+            capture = self._checkpoint_captures.pop(snapshot_id, None)
+            if capture is None:
+                raise KeyError(f"unknown checkpoint snapshot: {snapshot_id}")
+            model_id = capture["model_id"]
+            target = self.checkpoint_dir / destination / model_id
+            volume_name = os.environ.get("SPINDLE_CHECKPOINT_VOLUME")
+            cross_node = self.config.actor_num_nodes > 1 and volume_name is not None
+            staging = target.parent / f"{STAGING_PREFIX}{model_id}.{snapshot_id}"
+            backup = target.parent / f"{RETIRING_PREFIX}{model_id}.{snapshot_id}"
+            job = self.jobs.get(model_id)
+            persist_step = job.optimizer_step if job is not None else -1
+
+            persist_entered = False
+            worker_committed = False
+            moved_target = False
+            installed = False
+            with self._timer.phase(
+                "persist_checkpoint", persist_step, model_id=model_id
+            ):
+                try:
+                    if capture["destination"] != destination:
+                        raise ValueError(
+                            "snapshot destination does not match its capture"
+                        )
+                    _reload_volume(volume_name)
+                    _recover_retiring_backup(target, volume_name)
+                    if not overwrite and os.path.lexists(target):
+                        raise FileExistsError(f"checkpoint already exists: {target}")
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    persist_entered = True
+                    self.runtime.persist_slot_checkpoint(
+                        snapshot_id,
+                        str(staging / "miles"),
+                        cross_node=cross_node,
+                    )
+                    if cross_node:
+                        worker_committed = True
+                        _reload_volume(volume_name)
+                    validate_adapter(staging / "miles", checkpoint=True)
+                    (staging / "metadata.json").write_text(
+                        json.dumps(capture["metadata"], sort_keys=True),
+                        encoding="utf-8",
+                    )
+                    if os.path.lexists(target):
+                        if not overwrite:
+                            raise FileExistsError(
+                                f"checkpoint already exists: {target}"
+                            )
+                        os.rename(target, backup)
+                        moved_target = True
+                    try:
+                        os.rename(staging, target)
+                        installed = True
+                    except BaseException:
+                        if moved_target:
+                            try:
+                                os.rename(backup, target)
+                                moved_target = False
+                            except BaseException:
+                                logging.getLogger(__name__).exception(
+                                    "failed to restore checkpoint backup %s -> %s",
+                                    backup,
+                                    target,
+                                )
+                        raise
+                    _commit_volume(volume_name)
+                except BaseException:
+                    if not persist_entered:
+                        with contextlib.suppress(Exception):
+                            self.runtime.drop_slot_checkpoint(snapshot_id)
+                    if not installed and staging.exists():
+                        shutil.rmtree(staging, ignore_errors=True)
+                        if worker_committed:
+                            with contextlib.suppress(Exception):
+                                _commit_volume(volume_name)
+                    raise
+                if moved_target:
+                    shutil.rmtree(backup, ignore_errors=True)
+                    with contextlib.suppress(Exception):
+                        _commit_volume(volume_name)
+                _prune_stale_staging_dirs(target, volume_name)
+            return str(target)
+
     def load_checkpoint(
         self,
         model_id: str,
@@ -399,8 +515,10 @@ class MilesCommandBackend(Backend):
     ) -> None:
         self._require_jobs((model_id,))
         with self._checkpoint_io_lock:
-            _reload_volume(os.environ.get("SPINDLE_CHECKPOINT_VOLUME"))
+            volume_name = os.environ.get("SPINDLE_CHECKPOINT_VOLUME")
+            _reload_volume(volume_name)
             checkpoint = Path(uri)
+            _recover_retiring_backup(checkpoint, volume_name)
             try:
                 metadata = json.loads(
                     (checkpoint / "metadata.json").read_text(encoding="utf-8")
@@ -431,6 +549,26 @@ class MilesCommandBackend(Backend):
         if capture_id in self._sampler_captures:
             raise ValueError(f"sampler capture already exists: {capture_id}")
         state = self.jobs[model_id]
+        if self._remote_sampler_publish:
+            with self._timer.phase(
+                "save_sampler_weights", state.optimizer_step, model_id=model_id
+            ):
+                self.runtime.capture_sampler_snapshot(
+                    slot=self.job_to_slot[model_id],
+                    capture_id=capture_id,
+                    rank=state.rank,
+                    alpha=state.alpha,
+                )
+            self._first("first_sampler_export_done", step=state.optimizer_step)
+            self._sampler_captures[capture_id] = {
+                "model_id": model_id,
+                "publish_version": requested_version,
+            }
+            return SamplerPublication(
+                publish_version=requested_version,
+                base_model=self.base_model,
+                optimizer_step=state.optimizer_step,
+            )
         path = self.capture_dir / "sampler" / capture_id
         path.parent.mkdir(parents=True, exist_ok=True)
         with (
@@ -461,6 +599,29 @@ class MilesCommandBackend(Backend):
         )
 
     def publish_sampler_snapshot(self, capture_id: str) -> None:
+        if self._remote_sampler_publish:
+            capture = self._sampler_captures.pop(capture_id, None)
+            if capture is None:
+                raise KeyError(f"unknown sampler capture: {capture_id}")
+            job = self.jobs.get(capture["model_id"])
+            publish_step = job.optimizer_step if job is not None else -1
+            with self._timer.phase(
+                "publish_weights", publish_step, model_id=capture["model_id"]
+            ):
+                self.runtime.publish_sampler_snapshot(
+                    capture_id=capture_id,
+                    model_id=capture["model_id"],
+                    publish_version=int(capture["publish_version"]),
+                    bulletin_root=os.environ["SPINDLE_BULLETIN_ROOT"],
+                    bulletin_volume=os.environ.get("SPINDLE_BULLETIN_VOLUME"),
+                )
+            if (
+                self._profiling_active
+                and self._profile.step is not None
+                and publish_step > self._profile.step
+            ):
+                self._stop_profiling()
+            return
         try:
             capture = self._sampler_captures[capture_id]
             volume_name = os.environ.get("SPINDLE_BULLETIN_VOLUME")
@@ -790,6 +951,49 @@ def _install_directory(source: Path, target: Path, *, overwrite: bool) -> None:
         os.replace(temporary, target)
     finally:
         shutil.rmtree(temporary, ignore_errors=True)
+
+
+_ORPHAN_STAGING_TTL_S = 24 * 3600
+
+
+def _recover_retiring_backup(target: Path, volume_name: str | None) -> bool:
+    """Restore an interrupted overwrite's backup if ``target`` went missing before install."""
+    if os.path.lexists(target) or not target.parent.is_dir():
+        return False
+    prefix = f"{RETIRING_PREFIX}{target.name}."
+    backups = [
+        entry
+        for entry in target.parent.iterdir()
+        if entry.is_dir() and entry.name.startswith(prefix)
+    ]
+    if not backups:
+        return False
+    newest = max(backups, key=lambda entry: entry.stat().st_mtime)
+    os.rename(newest, target)
+    with contextlib.suppress(Exception):
+        _commit_volume(volume_name)
+    return True
+
+
+def _prune_stale_staging_dirs(target: Path, volume_name: str | None) -> None:
+    if not target.parent.is_dir() or not os.path.lexists(target):
+        return
+    cutoff = time.time() - _ORPHAN_STAGING_TTL_S
+    prefixes = (
+        f"{STAGING_PREFIX}{target.name}.",
+        f"{RETIRING_PREFIX}{target.name}.",
+    )
+    removed = False
+    for entry in target.parent.iterdir():
+        if not entry.is_dir() or not entry.name.startswith(prefixes):
+            continue
+        with contextlib.suppress(OSError):
+            if entry.stat().st_mtime < cutoff:
+                shutil.rmtree(entry, ignore_errors=True)
+                removed = True
+    if removed:
+        with contextlib.suppress(Exception):
+            _commit_volume(volume_name)
 
 
 def _commit_volume(name: str | None) -> None:

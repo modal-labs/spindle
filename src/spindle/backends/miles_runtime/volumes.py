@@ -125,7 +125,7 @@ def _node_identity() -> str:
     return os.environ.get("MODAL_TASK_ID") or socket.gethostname()
 
 
-def sync_checkpoint_volume(action: str) -> None:
+def sync_checkpoint_volume(action: str, *, group=None) -> None:
     """Commit or reload the checkpoint volume once per node."""
     name = os.environ.get("SPINDLE_CHECKPOINT_VOLUME")
     if name is None:
@@ -139,11 +139,12 @@ def sync_checkpoint_volume(action: str) -> None:
         _volume_action(name, action)
         return
 
-    dist.barrier()
-    hosts: list[str] = [""] * dist.get_world_size()
-    dist.all_gather_object(hosts, _node_identity())
-    representative = hosts.index(hosts[dist.get_rank()]) == dist.get_rank()
-    _volume_action_on_representatives(name, action, representative)
+    dist.barrier(group=group)
+    hosts: list[str] = [""] * dist.get_world_size(group=group)
+    dist.all_gather_object(hosts, _node_identity(), group=group)
+    rank = dist.get_rank(group=group)
+    representative = hosts.index(hosts[rank]) == rank
+    _volume_action_on_representatives(name, action, representative, group=group)
 
 
 def _written_shard_names(tmp: Path) -> set[str]:
@@ -191,7 +192,7 @@ def _on_rank_zero(work) -> None:
 
 
 def _volume_action_on_representatives(
-    name: str, action: str, representative: bool
+    name: str, action: str, representative: bool, *, group=None
 ) -> None:
     """Run ``action`` on one rank per node and fail on every rank or none."""
     failure: str | None = None
@@ -199,10 +200,10 @@ def _volume_action_on_representatives(
         try:
             _volume_action(name, action)
         except Exception as exc:  # re-raised on every rank below
-            failure = f"rank {dist.get_rank()}: {type(exc).__name__}: {exc}"
+            failure = f"rank {dist.get_rank(group=group)}: {type(exc).__name__}: {exc}"
 
-    failures: list[str | None] = [None] * dist.get_world_size()
-    dist.all_gather_object(failures, failure)
+    failures: list[str | None] = [None] * dist.get_world_size(group=group)
+    dist.all_gather_object(failures, failure, group=group)
     reported = [f for f in failures if f is not None]
     if reported:
         raise RuntimeError(

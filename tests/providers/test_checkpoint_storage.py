@@ -79,3 +79,34 @@ def test_same_checkpoint_name_isolated_by_model(tmp_path, monkeypatch) -> None:
         asyncio.run(app._delete_checkpoint(str(tmp_path / "final/run-a")))
     assert scan("run-a") == []
     assert len(scan("run-b")) == 1
+
+
+def test_scan_checkpoints_hides_internal_entries_but_keeps_user_dot_names(
+    tmp_path: Path,
+) -> None:
+    for relative in (
+        ".baseline/tenant-a",
+        ".spindle-staging.notes/tenant-a",
+        "step-1/tenant-a",
+        "step-1/.spindle-staging.tenant-a.snap1",
+        "step-1/.spindle-retiring.tenant-a.snap0",
+        ".spindle-captures/tenant-a",
+    ):
+        directory = tmp_path / relative
+        directory.mkdir(parents=True)
+        (directory / "metadata.json").write_text("{}")
+
+    entries = _scan_checkpoints(str(tmp_path), None)
+    assert {(entry["name"], entry["model_id"]) for entry in entries} == {
+        (".baseline", "tenant-a"),
+        (".spindle-staging.notes", "tenant-a"),
+        ("step-1", "tenant-a"),
+    }
+    assert {
+        (entry["name"], entry["model_id"])
+        for entry in _scan_checkpoints(str(tmp_path), "tenant-a")
+    } == {
+        (".baseline", "tenant-a"),
+        (".spindle-staging.notes", "tenant-a"),
+        ("step-1", "tenant-a"),
+    }
