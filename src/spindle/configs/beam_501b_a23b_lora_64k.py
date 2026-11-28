@@ -60,6 +60,7 @@ class Config(BaseConfig):
             "use_rollout_routing_replay": True,
         },
     }
+    stability_info = {"routed_experts": "allowed"}
     inference_image = "sglang-v0.5.23-e003cf9"
     inference_gpu = "B300"
     inference_gpus_per_node = 8

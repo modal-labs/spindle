@@ -8,7 +8,7 @@ from math import prod
 import numpy as np
 
 from spindle.backends.score_centering import has_duplicate_tokens
-from spindle.replay import REPLAY_FIELDS
+from spindle.stability.codec import REPLAY_FIELDS
 
 _replay_builder = None
 _sharded_package = None

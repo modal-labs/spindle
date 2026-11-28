@@ -17,7 +17,7 @@ from spindle.backends.score_centering import (
     validate_loss_config,
     validate_support,
 )
-from spindle.replay import REPLAY_FIELDS
+from spindle.stability.codec import REPLAY_FIELDS
 from spindle.telemetry import backend as telemetry
 
 from ...contract import ForwardBatch

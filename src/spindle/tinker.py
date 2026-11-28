@@ -10,8 +10,8 @@ import time
 import tinker
 from tinker import (
     SamplingClient as TinkerSamplingClient,
-    ServiceClient,
-    TrainingClient,
+    ServiceClient as TinkerServiceClient,
+    TrainingClient as TinkerTrainingClient,
     types,
 )
 from tinker.lib.api_future_impl import _APIFuture
@@ -229,8 +229,137 @@ class StabilitySamplingClient:
         ).result_async()
 
 
+SamplingClient = StabilitySamplingClient
+
+
+class TrainingClient:
+    """Drop-in TrainingClient wrapper supporting Spindle-exclusive StabilityInfo capture."""
+
+    def __init__(self, client: TinkerTrainingClient) -> None:
+        self._client = client
+
+    def __getattr__(self, name: str) -> object:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(self._client, name)
+
+    def save_weights_and_get_sampling_client(
+        self,
+        name: str | None = None,
+        retry_config: RetryConfig | None = None,
+        record_stability_info: StabilityRequest = False,
+    ) -> StabilitySamplingClient:
+        return save_weights_and_get_sampling_client(
+            self._client,
+            name=name,
+            retry_config=retry_config,
+            record_stability_info=record_stability_info,
+        )
+
+    async def save_weights_and_get_sampling_client_async(
+        self,
+        name: str | None = None,
+        retry_config: RetryConfig | None = None,
+        record_stability_info: StabilityRequest = False,
+    ) -> StabilitySamplingClient:
+        return await save_weights_and_get_sampling_client_async(
+            self._client,
+            name=name,
+            retry_config=retry_config,
+            record_stability_info=record_stability_info,
+        )
+
+
+class ServiceClient:
+    """Drop-in ServiceClient wrapper supporting Spindle-exclusive StabilityInfo capture.
+
+    Stock Tinker SDK clients already support ``record_stability_info=True`` out of the
+    box; use ``spindle.tinker`` when requesting Spindle-exclusive stability fields
+    (``routed_experts``, ``sampling_mask``, ``sampling_probabilities``).
+    """
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        self._client = TinkerServiceClient(*args, **kwargs)  # ty: ignore[invalid-argument-type]
+
+    def __getattr__(self, name: str) -> object:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(self._client, name)
+
+    def create_sampling_client(
+        self,
+        model_path: str | None = None,
+        base_model: str | None = None,
+        retry_config: RetryConfig | None = None,
+        record_stability_info: StabilityRequest = False,
+    ) -> StabilitySamplingClient:
+        return create_sampling_client(
+            self._client,
+            model_path=model_path,
+            base_model=base_model,
+            retry_config=retry_config,
+            record_stability_info=record_stability_info,
+        )
+
+    async def create_sampling_client_async(
+        self,
+        model_path: str | None = None,
+        base_model: str | None = None,
+        retry_config: RetryConfig | None = None,
+        record_stability_info: StabilityRequest = False,
+    ) -> StabilitySamplingClient:
+        return await create_sampling_client_async(
+            self._client,
+            model_path=model_path,
+            base_model=base_model,
+            retry_config=retry_config,
+            record_stability_info=record_stability_info,
+        )
+
+    def create_lora_training_client(
+        self, *args: object, **kwargs: object
+    ) -> TrainingClient:
+        return TrainingClient(self._client.create_lora_training_client(*args, **kwargs))
+
+    async def create_lora_training_client_async(
+        self, *args: object, **kwargs: object
+    ) -> TrainingClient:
+        return TrainingClient(
+            await self._client.create_lora_training_client_async(*args, **kwargs)  # ty: ignore[invalid-argument-type]
+        )
+
+    def create_training_client_from_state(
+        self, *args: object, **kwargs: object
+    ) -> TrainingClient:
+        return TrainingClient(
+            self._client.create_training_client_from_state(*args, **kwargs)
+        )
+
+    async def create_training_client_from_state_async(
+        self, *args: object, **kwargs: object
+    ) -> TrainingClient:
+        return TrainingClient(
+            await self._client.create_training_client_from_state_async(*args, **kwargs)  # ty: ignore[invalid-argument-type]
+        )
+
+    def create_training_client_from_state_with_optimizer(
+        self, *args: object, **kwargs: object
+    ) -> TrainingClient:
+        return TrainingClient(
+            self._client.create_training_client_from_state_with_optimizer(
+                *args, **kwargs
+            )
+        )
+
+    async def create_training_client_from_state_with_optimizer_async(
+        self, *args: object, **kwargs: object
+    ) -> TrainingClient:
+        fn = self._client.create_training_client_from_state_with_optimizer_async
+        return TrainingClient(await fn(*args, **kwargs))  # ty: ignore[invalid-argument-type]
+
+
 def create_sampling_client(
-    service: ServiceClient,
+    service: TinkerServiceClient | ServiceClient,
     *,
     model_path: str | None = None,
     base_model: str | None = None,
@@ -239,8 +368,9 @@ def create_sampling_client(
 ) -> StabilitySamplingClient:
     """Create a SamplingClient accepting bool | dict | StabilityInfo."""
     parse_stability_request(record_stability_info)
+    raw = service._client if isinstance(service, ServiceClient) else service
     client = _unwrap_client(
-        service.create_sampling_client(
+        raw.create_sampling_client(
             model_path=model_path,
             base_model=base_model,
             retry_config=retry_config,
@@ -250,7 +380,7 @@ def create_sampling_client(
 
 
 async def create_sampling_client_async(
-    service: ServiceClient,
+    service: TinkerServiceClient | ServiceClient,
     *,
     model_path: str | None = None,
     base_model: str | None = None,
@@ -259,8 +389,9 @@ async def create_sampling_client_async(
 ) -> StabilitySamplingClient:
     """Async variant of create_sampling_client accepting bool | dict | StabilityInfo."""
     parse_stability_request(record_stability_info)
+    raw = service._client if isinstance(service, ServiceClient) else service
     client = await _unwrap_client_async(
-        await service.create_sampling_client_async(
+        await raw.create_sampling_client_async(
             model_path=model_path,
             base_model=base_model,
             retry_config=retry_config,
@@ -270,7 +401,7 @@ async def create_sampling_client_async(
 
 
 def save_weights_and_get_sampling_client(
-    training: TrainingClient,
+    training: TinkerTrainingClient | TrainingClient,
     *,
     name: str | None = None,
     retry_config: RetryConfig | None = None,
@@ -278,8 +409,9 @@ def save_weights_and_get_sampling_client(
 ) -> StabilitySamplingClient:
     """Save weights and return a SamplingClient accepting bool | dict | StabilityInfo."""
     parse_stability_request(record_stability_info)
+    raw = training._client if isinstance(training, TrainingClient) else training
     client = _unwrap_client(
-        training.save_weights_and_get_sampling_client(
+        raw.save_weights_and_get_sampling_client(
             name=name,
             retry_config=retry_config,
         )
@@ -288,7 +420,7 @@ def save_weights_and_get_sampling_client(
 
 
 async def save_weights_and_get_sampling_client_async(
-    training: TrainingClient,
+    training: TinkerTrainingClient | TrainingClient,
     *,
     name: str | None = None,
     retry_config: RetryConfig | None = None,
@@ -296,8 +428,9 @@ async def save_weights_and_get_sampling_client_async(
 ) -> StabilitySamplingClient:
     """Async variant of save_weights_and_get_sampling_client."""
     parse_stability_request(record_stability_info)
+    raw = training._client if isinstance(training, TrainingClient) else training
     client = await _unwrap_client_async(
-        await training.save_weights_and_get_sampling_client_async(
+        await raw.save_weights_and_get_sampling_client_async(
             name=name,
             retry_config=retry_config,
         )
@@ -306,8 +439,11 @@ async def save_weights_and_get_sampling_client_async(
 
 
 __all__ = [
+    "SamplingClient",
+    "ServiceClient",
     "StabilityInfo",
     "StabilitySamplingClient",
+    "TrainingClient",
     "create_sampling_client",
     "create_sampling_client_async",
     "save_weights_and_get_sampling_client",
