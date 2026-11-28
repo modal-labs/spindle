@@ -12,17 +12,24 @@ from spindle.backends.miles_runtime.data import prepare_batch
 from spindle.engine import OperationKind
 from spindle.engine.server import Engine
 from tests.backends.test_miles import _backend, _spec
-from tests.replay.test_roundtrip import sample_response
 
 
 def replay_datum():
-    replay = sample_response().sequences[0].replay
     return types.Datum(
         model_input=types.ModelInput.from_ints([1, 2, 3, 5]),
         loss_fn_inputs={
             "target_tokens": [2, 3, 5, 6],
             "advantages": [0.0, 0.0, 1.0, 1.0],
-            **replay.training_inputs(2, num_layers=2, experts_per_token=1),
+            "logprobs": [0.0, 0.0, -0.2, -0.3],
+            "routed_experts": types.TensorData(
+                data=list(range(8)), dtype="int64", shape=[4, 2, 1]
+            ),
+            "sampling_mask_ids": types.TensorData(
+                data=[5, 7, 6, 8, 9], dtype="int64", shape=[5]
+            ),
+            "sampling_mask_offsets": types.TensorData(
+                data=[0, 0, 0, 2, 5], dtype="int64", shape=[5]
+            ),
         },
     )
 

@@ -1,10 +1,12 @@
 """Experimental single-node rank-16 GLM Flash with sampler expert replay.
 
-Use sample_with_replay(return_routed_experts=True), include its replay tensors
-in every training datum, and request train_unembed=True for lm_head. Clients
-own the loss and optimizer schedule: e.g. importance_sampling over four calls
-of 32 sequences, followed by one optim_step. The 65,536-token GPU budget keeps
-40–48K prompts to one sequence per DP rank, regardless of that request size.
+Request server-side route capture with `spindle.tinker`
+(`record_stability_info=StabilityInfo(routed_experts=True)`), attach provenance
+spans via `Datum.with_provenance(...)`, and request `train_unembed=True` for
+`lm_head`. Clients own the loss and optimizer schedule: e.g. importance_sampling
+over four calls of 32 sequences, followed by one optim_step. The 65,536-token
+GPU budget keeps 40–48K prompts to one sequence per DP rank, regardless of that
+request size.
 """
 
 from spindle.configs.glm53_flash_lora_48k_b300 import Config as SingleNodeConfig
@@ -31,6 +33,7 @@ class Config(SingleNodeConfig):
         "miles_cfg.cli_options.global_batch_size": 32,
         "miles_cfg.cli_options.micro_batch_size": 1,
         "sglang_cfg.enable_return_routed_experts": True,
+        "stability_info.routed_experts": "allowed",
         "sglang_cfg.disable_radix_cache": True,
         "sglang_cfg.max_running_requests": 4,
         "sglang_cfg.max_total_tokens": 262144,
