@@ -46,8 +46,10 @@ def task(*, latest: bool = False) -> dict:
 
 def test_weight_version_headers_satisfy_validation_and_stats() -> None:
     stats: dict = {}
+    seen_headers: dict[str, str] = {}
 
-    def handle(_: httpx.Request) -> httpx.Response:
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen_headers.update(request.headers)
         return httpx.Response(
             200,
             json={
@@ -72,6 +74,7 @@ def test_weight_version_headers_satisfy_validation_and_stats() -> None:
         )
     )
 
+    assert seen_headers["x-spindle-accept-version-headers"] == "1"
     assert result["sequences"][0]["tokens"] == [5]
     assert stats["version_served_start"] == 7
     assert stats["version_served_end"] == 7

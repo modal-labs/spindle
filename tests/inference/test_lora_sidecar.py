@@ -8,8 +8,12 @@ from starlette.requests import ClientDisconnect
 from stitch.types import VersionRef
 
 from spindle.inference.bulletin import SnapshotBulletin
-from spindle.inference.lora_sidecar import MAX_INLINE_STAMP_BYTES, create_app
-from spindle.stability import InMemoryCaptureStore
+from spindle.inference.lora_sidecar import (
+    ACCEPT_VERSION_HEADERS_HEADER,
+    MAX_INLINE_STAMP_BYTES,
+    create_app,
+)
+from spindle.stability import SGLANG_CAPTURE_META_KEYS, InMemoryCaptureStore
 
 
 def test_generation_concurrency_does_not_block_health_or_metrics(tmp_path):
@@ -833,11 +837,24 @@ def test_openai_stream_left_before_it_starts_aborts_the_generation(tmp_path) -> 
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("oversized, status", [(False, 200), (True, 200), (True, 500)])
-def test_sidecar_weight_version_at_inline_limit(tmp_path, oversized, status) -> None:
+@pytest.mark.parametrize(
+    "oversized, accept_headers, status",
+    [
+        (False, False, 200),
+        (False, True, 200),
+        (True, False, 200),
+        (True, True, 200),
+        (True, False, 500),
+        (True, True, 500),
+    ],
+)
+def test_sidecar_weight_version_at_inline_limit(
+    tmp_path, oversized, accept_headers, status
+) -> None:
     bulletin = _publish(tmp_path, 5)
     size = MAX_INLINE_STAMP_BYTES + int(oversized)
     raw_body = b'{ "meta_info": {} }'.ljust(size)
+    expect_passthrough = status != 200 or (oversized and accept_headers)
 
     def upstream(request):
         if request.url.path == "/load_lora_adapter":
@@ -845,8 +862,10 @@ def test_sidecar_weight_version_at_inline_limit(tmp_path, oversized, status) -> 
         response = httpx.Response(
             status, content=raw_body, headers={"content-type": "application/json"}
         )
-        if oversized:
-            response.json = lambda: pytest.fail("sidecar parsed an oversized response")
+        if expect_passthrough:
+            response.json = lambda: pytest.fail(
+                "sidecar parsed a pass-through response"
+            )
         return response
 
     app = create_app(
@@ -854,9 +873,11 @@ def test_sidecar_weight_version_at_inline_limit(tmp_path, oversized, status) -> 
         "http://sglang",
         transport=httpx.MockTransport(upstream),
     )
+    headers = {ACCEPT_VERSION_HEADERS_HEADER: "1"} if accept_headers else {}
     with TestClient(app) as client:
         response = client.post(
             "/generate",
+            headers=headers,
             json={
                 "input_ids": [1],
                 "weight_run_id": "model-a",
@@ -872,7 +893,7 @@ def test_sidecar_weight_version_at_inline_limit(tmp_path, oversized, status) -> 
         return
     assert response.headers["x-spindle-weight-version-start"] == "5"
     assert response.headers["x-spindle-weight-version-end"] == "5"
-    if oversized:
+    if expect_passthrough:
         assert response.content == raw_body
     else:
         assert response.json()["meta_info"]["weight_version_start"] == 5
@@ -947,6 +968,12 @@ def test_sidecar_skips_capture_on_aborted_generation(tmp_path, finish_reason) ->
                 "meta_info": {
                     "finish_reason": finish_reason,
                     "output_token_logprobs": [[-0.1, 42]],
+                    "routed_experts": "not-base64!" * 1024,
+                    "routed_experts_dtype": "uint8",
+                    "routed_experts_num_layers": 2,
+                    "routed_experts_per_token": 4,
+                    "output_token_sampling_mask": [[42, 43]],
+                    "output_token_sampling_logprobs": [[-0.1, -2.3]],
                 },
                 "text": "",
             },
@@ -968,12 +995,20 @@ def test_sidecar_skips_capture_on_aborted_generation(tmp_path, finish_reason) ->
                 "_spindle_capture": {
                     "session_id": "sess-1",
                     "sequence_id": "req-abort:0",
-                    "plan": {"routed_experts": True},
+                    "plan": {
+                        "routed_experts": True,
+                        "sampling_mask": True,
+                        "sampling_probabilities": True,
+                    },
                     "temperature": 1.0,
                 },
             },
         )
 
     assert response.status_code == 200
-    assert response.json()["meta_info"]["finish_reason"] == finish_reason
+    meta = response.json()["meta_info"]
+    assert meta["finish_reason"] == finish_reason
+    assert meta["output_token_logprobs"] == [[-0.1, 42]]
+    for key in SGLANG_CAPTURE_META_KEYS:
+        assert key not in meta
     assert asyncio.run(store.read_sequence("sess-1", "req-abort:0")) is None
