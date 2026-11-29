@@ -24,16 +24,21 @@ def test_replay_admission_owns_routes_and_sampling_arrays():
     }
     for value in inputs.values():
         value.to_numpy()[:] = 0
-    assert row["routed_experts"]["values"].dtype == np.int32
+    assert row["routed_experts"]["values"].dtype == np.int16
     assert row["routed_experts"]["values"].tolist() == [0, 287, -1, -1]
     for name, values in saved.items():
         np.testing.assert_array_equal(row[name], values)
     row["target_len"] = 2
-    data = {}
-    add_replay_to_train_data(data, [row])
+    data_i16 = {}
+    add_replay_to_train_data(data_i16, [row], route_dtype=np.int16)
+    assert data_i16["rollout_routed_experts"][0].dtype == np.int16
     assert np.shares_memory(
-        data["rollout_routed_experts"][0], row["routed_experts"]["values"]
+        data_i16["rollout_routed_experts"][0], row["routed_experts"]["values"]
     )
+    data_i32 = {}
+    add_replay_to_train_data(data_i32, [row])
+    assert data_i32["rollout_routed_experts"][0].dtype == np.int32
+    assert data_i32["rollout_routed_experts"][0].tolist() == [[[0, 287]], [[-1, -1]]]
 
 
 @pytest.mark.parametrize("value", [-2, 2**31, 2**63 - 1])
