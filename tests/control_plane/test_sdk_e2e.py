@@ -13,6 +13,7 @@ from tinker import types
 
 from spindle.client import create_full_training_client
 from spindle.control_plane import ControlPlane, create_control_plane_app
+from spindle.control_plane.keys import model_key
 from spindle.engine import OperationKind
 from spindle.providers import SamplingTask
 from spindle.providers.local import (
@@ -381,6 +382,8 @@ def volume_plane(tmp_path, monkeypatch) -> tuple[ControlPlane, object, list[str]
             target = root / payload.destination / model_id
             target.mkdir(parents=True)
             (target / "checkpoint_rank0.pt").write_bytes(b"\0" * 64)
+            (target / "adapter_config.json").write_text('{"peft_type": "LORA"}')
+            (target / "adapter_model.safetensors").write_bytes(b"adapter")
             (target / "metadata.json").write_text(json.dumps(LORA_METADATA))
             stamp = next(clock)
             os.utime(target, (stamp, stamp))
@@ -440,18 +443,13 @@ def test_real_sdk_lists_and_deletes_checkpoints(tmp_path, monkeypatch) -> None:
         training.load_state(newest.tinker_path).result(timeout=30)
         assert loaded[-1] == str(second)
 
+        asyncio.run(plane.kv.delete(model_key(training.model_id)))
         # Tinker 0.36 removed checkpoint archive URLs from the SDK.
         if hasattr(rest, "get_checkpoint_archive_url_from_tinker_path"):
-            with pytest.raises(tinker.APIStatusError) as archive:
-                rest.get_checkpoint_archive_url_from_tinker_path(
-                    newest.tinker_path
-                ).result(timeout=30)
-            assert archive.value.status_code == 405
-            assert archive.value.body["error"] == "unsupported"
-            assert (
-                f"modal volume get spindle-checkpoints /{second.relative_to(root)}"
-                in archive.value.body["message"]
-            )
+            archive = rest.get_checkpoint_archive_url_from_tinker_path(
+                newest.tinker_path
+            ).result(timeout=30)
+            assert httpx.head(archive.url).status_code == 200
             with pytest.raises(tinker.NotFoundError):
                 rest.get_checkpoint_archive_url_from_tinker_path(
                     f"tinker://{training.model_id}/weights/missing"

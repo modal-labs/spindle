@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterable, Mapping
+from pathlib import Path
 from typing import Any, TypedDict, cast
 
 import modal
@@ -34,6 +35,7 @@ from spindle.startup_timing import SAMPLER_COMPONENT, TRAINER_COMPONENT, timelin
 from spindle.usage import ContainerUsage, poll_busy
 
 from .app_tags import app_tags
+from .checkpoint_exports import register_export_worker
 from . import (
     deepseek_v41_image,
     glm53_image,
@@ -260,14 +262,22 @@ def build_trainer_app(
     rdma = recipe.trainer_nodes > 1 or recipe.trainer_rdma
     if rdma:
         trainer = modal.clustered(size=recipe.trainer_nodes, rdma=True)(trainer)
+    trainer_image = (
+        image if image is not None else image_for(recipe.backend, recipe.trainer_image)
+    )
+    volumes = volumes_for(platform)
+    if recipe.backend == "miles":
+        register_export_worker(
+            app,
+            trainer_image,
+            {key: volumes[key] for key in ("/assets", "/checkpoints", "/bulletin")},
+            hf_config=Path(deployment.asset_path) / "config.json",
+            dropout=deployment.trainer_settings["miles"]["lora_dropout"],
+        )
     trainer = app.function(
         name="trainer",
         serialized=True,
-        image=(
-            image
-            if image is not None
-            else image_for(recipe.backend, recipe.trainer_image)
-        ),
+        image=trainer_image,
         gpu=gpu_request(recipe.trainer_gpu, recipe.trainer_gpus_per_node),
         region=platform["modal"]["region"],
         cpu=recipe.trainer_cpu,
@@ -277,7 +287,7 @@ def build_trainer_app(
         max_containers=None,
         min_containers=0,
         single_use_containers=True,
-        volumes={**volumes_for(platform)},
+        volumes={**volumes},
         secrets=secrets_for(platform, training=True),
         env={**env},
         experimental_options=trainer_experimental_options(rdma, platform),

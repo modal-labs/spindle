@@ -42,6 +42,8 @@ KEY_STORES = {
     "session_last_seen": "sessions",
     "session_closed": "sessions",
     "model_creation": "models",
+    "checkpoint_owner": "artifacts",
+    "checkpoint_archive": "artifacts",
     "model": "models",
     "placement": "models",
     "placement_claim": "models",

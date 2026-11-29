@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from dataclasses import asdict
+from pathlib import Path
 
 import httpx
 import modal
@@ -20,6 +21,8 @@ from spindle.control_plane.deployments import DeploymentRoutes, RegistryUnavaila
 from spindle.control_plane.keys import model_key, placement_key, trainer_demand_key
 from spindle.control_plane.queues import RECENT_WINDOW_S, prune_queue_events
 from spindle.control_plane.records import ModelRecord
+from spindle.errors import RecordUnavailable
+from spindle.inference.bulletin import PEFT_FILES
 from spindle.inference.sampling import keepalive_transport, sample_task
 from spindle.providers.contracts import (
     Parameterization,
@@ -31,6 +34,11 @@ from spindle.usage import label_keys_from_env, meter_sample, usage_window
 from spindle.version import COMMIT_ENV, deployment_tag, source_commit
 
 from .app_tags import app_tags
+from .checkpoint_exports import (
+    export_with,
+    register_download_endpoint,
+    register_export_worker,
+)
 from .checkpoint_storage import (
     CHECKPOINT_ROOT,
     ModalCheckpointStorage,
@@ -161,6 +169,27 @@ def _frontend_image(base):
 
 image = _frontend_image(base_image)
 sample_image = _frontend_image(with_router(base_image))
+archive_volumes = {CHECKPOINT_ROOT: checkpoint_volume, BULLETIN_ROOT: sampler_volume}
+archive_worker = register_export_worker(app, image, archive_volumes)
+archive_downloads = register_download_endpoint(app, image, archive_volumes)
+
+
+async def _export_archive(source):
+    worker = archive_worker
+    if source.definition_id is not None and not await asyncio.to_thread(
+        lambda: all((Path(source.directory) / name).is_file() for name in PEFT_FILES)
+    ):
+        deployment = await DEPLOYMENTS.get(source.definition_id)
+        if deployment is None:
+            raise RecordUnavailable(
+                "checkpoint converter", source.definition_id, "not deployed"
+            )
+        worker = modal.Function.from_name(
+            deployment.trainer_app_name,
+            "export_checkpoint_archive",
+            environment_name=PLATFORM["modal"]["environment"],
+        )
+    return await export_with(worker, source)
 
 
 @app.function(image=image)
@@ -826,6 +855,7 @@ def _plane():
         read_checkpoint_metadata=_read_checkpoint_metadata,
         read_sampler_artifact=sampler_storage.read,
         write_sampler_artifact=sampler_storage.write,
+        export_archive=_export_archive,
         list_checkpoints=_list_checkpoints,
         delete_checkpoint=_delete_checkpoint,
         checkpoint_root=CHECKPOINT_ROOT,
@@ -862,7 +892,7 @@ def server():
         _plane(),
         DEPLOYMENTS,
         api_key=os.environ["TINKER_API_KEY"],
-        checkpoint_volume=CHECKPOINT_VOLUME_NAME,
+        archive_base_url=archive_downloads.get_web_url.aio,
         apps_status=_apps_status,
         deploy_apps=_start_app_deploy,
         stop_apps=_stop_apps,

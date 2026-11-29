@@ -1,22 +1,34 @@
 import asyncio
+import shutil
 import threading
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
+import numpy as np
 import pytest
+import tinker
 import zstandard
+from safetensors.numpy import save
+from stitch.types import VersionRef
+from tinker.cli.commands import checkpoint as tinker_checkpoint
 from tinker.proto.response_conv import deserialize_forward_backward_output
 
 import spindle
 from spindle.control_plane import ControlPlane, create_control_plane_app
 from spindle.control_plane import http as control_http
+from spindle.control_plane.records import SamplerArtifactRecord
 from spindle.control_plane.service import FutureResolution, FutureResolutionStatus
+from spindle.inference.bulletin import SnapshotBulletin
 from spindle.proto import tinker_public_pb2
 from spindle.providers.local import (
     InMemoryKeyValueStore,
     LocalEnginePlatform,
 )
-from tests.support import EchoExecutor
+from spindle.providers.modal.checkpoint_storage import ModalCheckpointStorage
+from spindle.providers.modal.sampler_storage import ModalSamplerStorage
+from tests.support import EchoExecutor, serve
 
 BASE_MODEL = "Qwen/Qwen3-8B"
 DEFINITION = "qwen3_8b"
@@ -1053,3 +1065,146 @@ def test_error_responses_are_not_compressed_by_the_proxy(
     assert response.status_code == status
     assert response.headers["content-encoding"] == "identity"
     assert int(response.headers["content-length"]) == len(response.content)
+
+
+@pytest.mark.parametrize("sampler", [False, True], ids=["training", "named-sampler"])
+def test_stock_sdk_checkpoint_archive(tmp_path: Path, sampler: bool) -> None:
+    checkpoints = ModalCheckpointStorage(Mock(), str(tmp_path / "checkpoints"))
+    bulletin = tmp_path / "bulletin"
+    snapshots = ModalSamplerStorage(Mock(), str(bulletin))
+    now = 1_800_000_000
+    plane = ControlPlane(
+        InMemoryKeyValueStore(),
+        LocalEnginePlatform(DEFINITION, EchoExecutor),
+        clock=lambda: now,
+        checkpoint_root=checkpoints.root,
+        bulletin_root=str(bulletin),
+        read_checkpoint_metadata=checkpoints.read_metadata,
+        read_sampler_artifact=snapshots.read,
+        list_checkpoints=checkpoints.list,
+        delete_checkpoint=checkpoints.delete,
+    )
+    key = "tml-archive-test"
+    session = asyncio.run(plane.create_session())
+    model = asyncio.run(
+        plane.create_model(
+            session_id=session.session_id,
+            model_seq_id=0,
+            definition_id=DEFINITION,
+            spec={"base_model": BASE_MODEL},
+        )
+    ).model.model_id
+    source = tmp_path / "checkpoints" / "save" / model
+    source.mkdir(parents=True)
+    (source / "metadata.json").write_text("{}")
+    config = b'{"peft_type":"LORA","r":1}'
+    weights = save({"layer.lora_A.weight": np.array([[1]], dtype=np.float32)})
+    (source / "adapter_config.json").write_bytes(config)
+    (source / "adapter_model.safetensors").write_bytes(weights)
+    (source / "optimizer.pt").write_bytes(b"training state")
+
+    run, kind = model, "weights"
+    if sampler:
+        run, kind = f"{model}:train:0", "sampler_weights"
+        board = SnapshotBulletin(bulletin)
+        board.publish(VersionRef(model, 3), source)
+        (source / "adapter_model.safetensors").write_bytes(b"new version")
+        board.publish(VersionRef(model, 4), source)
+        asyncio.run(
+            snapshots.write(
+                SamplerArtifactRecord(
+                    model_path=f"tinker://{run}/{kind}/save",
+                    model_id=model,
+                    base_model=BASE_MODEL,
+                    export_seq_id=1,
+                    publish_version=3,
+                    created_at=now,
+                    expires_at=now + 60,
+                )
+            )
+        )
+    endpoint = f"/api/v1/training_runs/{run}/checkpoints/{kind}/save/archive"
+    with serve(create_control_plane_app(plane, DEFINITIONS)) as unsigned:
+        assert httpx.get(unsigned + endpoint).status_code == 403
+    app = create_control_plane_app(plane, DEFINITIONS, api_key=key)
+    with serve(app) as base:
+        assert (
+            httpx.get(base + endpoint, headers={"X-API-Key": "wrong"}).status_code
+            == 401
+        )
+        sdk = tinker.ServiceClient(base_url=base, api_key=key).create_rest_client()
+        if not hasattr(sdk, "get_checkpoint_archive_url_from_tinker_path"):
+            pytest.skip("This SDK release does not expose archive downloads")
+        ticket = sdk.get_checkpoint_archive_url_from_tinker_path(
+            f"tinker://{run}/{kind}/save"
+        ).result(timeout=30)
+        assert ticket.expires.timestamp() == now + (60 if sampler else 900)
+        assert httpx.get(ticket.url + "0").status_code == 403
+        archive = tmp_path / "checkpoint.tar"
+        tinker_checkpoint._download_checkpoint_archive(
+            ticket.url, archive_path=archive, show_progress=False, format="json"
+        )
+        extracted = tmp_path / "extracted"
+        tinker_checkpoint._safe_extract_tar(
+            archive, extracted, show_progress=False, format="json"
+        )
+        assert {p.name: p.read_bytes() for p in extracted.iterdir()} == {
+            "adapter_config.json": config,
+            "adapter_model.safetensors": weights,
+            "checkpoint_complete": b"",
+        }
+        head = httpx.head(ticket.url)
+        assert head.status_code == 200 and not head.content
+        assert int(head.headers["content-length"]) == archive.stat().st_size
+        partial = httpx.get(ticket.url, headers={"Range": "bytes=501-520"})
+        assert partial.status_code == 206
+        assert (
+            partial.headers["content-range"]
+            == f"bytes 501-520/{archive.stat().st_size}"
+        )
+        assert partial.content == archive.read_bytes()[501:521]
+        assert (
+            httpx.get(ticket.url, headers={"Range": "bytes=999999-"}).status_code == 416
+        )
+        # A valid API key for another frontend cannot export from their shared volumes.
+        other = ControlPlane(
+            InMemoryKeyValueStore(),
+            plane.engines,
+            clock=lambda: now,
+            checkpoint_root=checkpoints.root,
+            read_checkpoint_metadata=checkpoints.read_metadata,
+            read_sampler_artifact=snapshots.read,
+            bulletin_root=str(bulletin),
+        )
+        with serve(
+            create_control_plane_app(other, DEFINITIONS, api_key="tml-other")
+        ) as other_base:
+            assert (
+                httpx.get(
+                    other_base + endpoint, headers={"X-API-Key": "tml-other"}
+                ).status_code
+                == 404
+            )
+
+        if not sampler:
+            shutil.rmtree(source)
+            source.mkdir()
+            (source / "metadata.json").write_text("{}")
+            (source / "adapter_config.json").write_bytes(config)
+            (source / "adapter_model.safetensors").write_bytes(b"replacement")
+            replacement = sdk.get_checkpoint_archive_url_from_tinker_path(
+                f"tinker://{run}/{kind}/save"
+            ).result(timeout=30)
+            assert replacement.url != ticket.url
+            assert httpx.get(ticket.url).status_code == 404
+            assert b"replacement" in httpx.get(replacement.url).content
+            sdk.delete_checkpoint_from_tinker_path(
+                f"tinker://{run}/{kind}/save"
+            ).result(timeout=30)
+            assert httpx.get(replacement.url).status_code == 404
+            assert (
+                httpx.get(base + endpoint, headers={"X-API-Key": key}).status_code
+                == 404
+            )
+        now = int(ticket.expires.timestamp())
+        assert httpx.get(ticket.url).status_code == 410

@@ -7,6 +7,7 @@ import shutil
 
 import modal
 
+from spindle.checkpoint_archives import ARCHIVE_DIRECTORY
 from spindle.errors import RecordNotFound
 
 CHECKPOINT_VOLUME_NAME = "spindle-checkpoints"
@@ -27,14 +28,20 @@ def _checkpoint_path(root: str, uri: str) -> Path:
 
 
 def _checkpoint_entry(checkpoint: Path) -> dict[str, object]:
-    files = [file for file in checkpoint.rglob("*") if file.is_file()]
+    size = 0
+    for root, directories, names in checkpoint.walk():
+        if ARCHIVE_DIRECTORY in directories:
+            directories.remove(ARCHIVE_DIRECTORY)
+        size += sum(
+            (root / name).stat().st_size for name in names if (root / name).is_file()
+        )
     metadata_file = checkpoint / "metadata.json"
     return {
         "model_id": checkpoint.name,
         "name": checkpoint.parent.name,
         "path": str(checkpoint),
-        "time": checkpoint.stat().st_mtime,
-        "size_bytes": sum(file.stat().st_size for file in files),
+        "time": metadata_file.stat().st_mtime,
+        "size_bytes": size,
         "metadata": (
             json.loads(metadata_file.read_text(encoding="utf-8"))
             if metadata_file.is_file()

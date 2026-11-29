@@ -35,6 +35,10 @@ def model_key(model_id: str) -> str:
     return f"model:{_model_part(model_id)}"
 
 
+def checkpoint_owner_key(model_id: str) -> str:
+    return f"checkpoint_owner:{_model_part(model_id)}"
+
+
 def placement_key(model_id: str) -> str:
     return f"placement:{_model_part(model_id)}"
 

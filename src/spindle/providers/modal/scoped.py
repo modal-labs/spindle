@@ -31,6 +31,11 @@ from spindle.providers.modal.scoped_pool import set_minimum
 from spindle.telemetry.otlp import sample_trace
 
 from .app_tags import app_tags
+from .checkpoint_exports import (
+    export_with,
+    register_download_endpoint,
+    register_export_worker,
+)
 from .checkpoint_storage import ModalCheckpointStorage
 from .engines import ModalEnginePlatform
 from .fft_pool import proxy_auth_headers
@@ -174,6 +179,9 @@ def build_app(
     checkpoints = modal.Volume.from_name(
         checkpoint_volume_name, create_if_missing=True, version=2
     )
+    archive_volumes = {"/checkpoints": checkpoints, "/bulletin": bulletin}
+    archive_worker = register_export_worker(app, image, archive_volumes)
+    archive_downloads = register_download_endpoint(app, image, archive_volumes)
     telemetry_secrets = [telemetry_secret] if telemetry_secret is not None else []
     api_secret = modal.Secret.from_dict({"TINKER_API_KEY": api_key})
 
@@ -451,6 +459,7 @@ def build_app(
             read_checkpoint_metadata=storage.read_metadata,
             read_sampler_artifact=sampler_storage.read,
             write_sampler_artifact=sampler_storage.write,
+            export_archive=lambda source: export_with(archive_worker, source),
             list_checkpoints=storage.list,
             delete_checkpoint=storage.delete,
             checkpoint_root=storage.root,
@@ -467,7 +476,7 @@ def build_app(
             plane,
             (definition,),
             api_key=os.environ["TINKER_API_KEY"],
-            checkpoint_volume=checkpoint_volume_name,
+            archive_base_url=archive_downloads.get_web_url.aio,
         )
 
     return app, api, manage, servers, prepare_assets, sampler_image

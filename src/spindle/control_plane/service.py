@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import time
 import uuid
@@ -10,8 +11,11 @@ from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
+from stitch.types import VersionRef
+
+from spindle.checkpoint_archives import ArchiveSource, materialize_archive
 from spindle.encoding import fingerprint
 from spindle.engine.api import EngineApi, FutureStatus
 from spindle.errors import (
@@ -20,6 +24,7 @@ from spindle.errors import (
     RecordUnavailable,
     SequenceConflict,
 )
+from spindle.inference.bulletin import SnapshotBulletin
 from spindle.providers.contracts import (
     EngineInstance,
     EnginePlatform,
@@ -32,6 +37,7 @@ from spindle.providers.contracts import (
 from spindle.telemetry.metadata import experiment_tags
 
 from .keys import (
+    checkpoint_owner_key,
     model_creation_key,
     model_key,
     placement_claim_key,
@@ -216,6 +222,8 @@ class ControlPlane:
         list_checkpoints: CheckpointListing | None = None,
         delete_checkpoint: Callable[[str], Awaitable[None]] | None = None,
         checkpoint_root: str = "/checkpoints",
+        bulletin_root: str = "/bulletin",
+        export_archive: Callable[[ArchiveSource], Awaitable[Path]] | None = None,
         creation_error: Callable[[str], Awaitable[str | None]] | None = None,
         trainer_gpu_wait: Callable[[str], Awaitable[str | None]] | None = None,
         trainer_slots: Callable[[str], int | None] = lambda _: None,
@@ -239,6 +247,8 @@ class ControlPlane:
         self.list_checkpoints = list_checkpoints
         self.delete_checkpoint = delete_checkpoint
         self.checkpoint_root = checkpoint_root
+        self.bulletin_root = bulletin_root
+        self.export_archive = export_archive
         self.creation_error = creation_error
         self.trainer_gpu_wait = trainer_gpu_wait
         self.trainer_slots = trainer_slots
@@ -399,6 +409,87 @@ class ControlPlane:
                 return entry
         raise RecordNotFound(
             "checkpoint", checkpoint_tinker_path(training_run_id, name)
+        )
+
+    async def _authorize_archive(self, model_id: str) -> None:
+        # Volumes can be shared by frontends with different API keys.
+        if await self.kv.get(model_key(model_id)) is not None:
+            return
+        if await self.kv.get(checkpoint_owner_key(model_id)):
+            return
+        if self.usage is not None and await asyncio.to_thread(
+            self.usage.sink.has_model, model_id
+        ):
+            return
+        raise RecordNotFound("training run", model_id)
+
+    async def checkpoint_archive(
+        self, run: str, checkpoint_id: str
+    ) -> tuple[Path, int]:
+        path_component(run, "training_run_id")
+        kind, separator, name = checkpoint_id.partition("/")
+        if not separator:
+            kind, name = "weights", checkpoint_id
+        path_component(name, "checkpoint name")
+        expires_at = None
+        if kind == "sampler_weights" and name != "latest":
+            model_path = f"tinker://{run}/{kind}/{name}"
+            artifact = await self._find_sampler_artifact(model_path)
+            canonical = self._sampler_model_path(run, name)
+            if artifact is None and canonical != model_path:
+                artifact = await self._find_sampler_artifact(canonical)
+            if artifact is None or run not in (
+                artifact.model_id,
+                f"{artifact.model_id}:train:0",
+            ):
+                raise RecordNotFound("checkpoint", checkpoint_id)
+            model_id = path_component(artifact.model_id, "model_id")
+            await self._authorize_archive(model_id)
+            expires_at = artifact.expires_at
+            self._check_expiry("checkpoint", checkpoint_id, expires_at)
+            ref = VersionRef(model_id, artifact.publish_version)
+            source = ArchiveSource(
+                str(SnapshotBulletin(self.bulletin_root).snapshot_dir(ref)),
+                ref.identity,
+                sampler=True,
+            )
+        elif kind == "weights":
+            await self._authorize_archive(run)
+            directory = self.resolve_checkpoint_path(checkpoint_tinker_path(run, name))
+            try:
+                if self.read_checkpoint_metadata is None:
+                    metadata = json.loads(
+                        await asyncio.to_thread(
+                            (Path(directory) / "metadata.json").read_bytes
+                        )
+                    )
+                else:
+                    metadata = await self.read_checkpoint_metadata(directory)
+            except FileNotFoundError:
+                raise RecordNotFound("checkpoint", checkpoint_id) from None
+            if not isinstance(metadata, Mapping):
+                raise ValueError("Missing checkpoint metadata")
+            definition = metadata.get("engine_definition_id")
+            source = ArchiveSource(
+                directory,
+                fingerprint("metadata", metadata),
+                definition_id=definition
+                if metadata.get("backend") == "miles" and isinstance(definition, str)
+                else None,
+            )
+        else:
+            raise ValueError("Expected weights/<name> or sampler_weights/<name>")
+        try:
+            if self.export_archive is None:
+                path = await asyncio.to_thread(materialize_archive, source)
+            else:
+                path = await self.export_archive(source)
+        except FileNotFoundError:
+            raise RecordNotFound("checkpoint", checkpoint_id) from None
+        self._check_expiry("checkpoint", checkpoint_id, expires_at)
+        expires = self.clock() + 900
+        return path, int(
+            min(expires, expires_at) if expires_at is not None else expires
         )
 
     def checkpoint_record(self, entry: Mapping[str, object]) -> dict[str, object]:
@@ -574,6 +665,8 @@ class ControlPlane:
             raise ValueError("ttl_seconds must be a positive integer")
         model = await self.get_model(model_id)
         await self._open_session(model.session_id)
+        if name is not None:
+            await self.kv.put(checkpoint_owner_key(model_id), True)
         payload = {
             "path": name,
             "sampling_session_seq_id": sampling_session_seq_id,
