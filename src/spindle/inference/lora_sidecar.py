@@ -31,6 +31,9 @@ from .request_replay import RequestReplay
 ABORT_TIMEOUT_SECONDS = 2.0
 ROUTING_CATALOG_PATH = Path("/tmp/spindle-routing-work.json")
 ROUTING_CATALOG_REFRESH_SECONDS = 0.5
+WEIGHT_VERSION_START_HEADER = "x-spindle-weight-version-start"
+WEIGHT_VERSION_END_HEADER = "x-spindle-weight-version-end"
+MAX_INLINE_STAMP_BYTES = 1 << 20
 
 
 def _routing_adapter(payload: dict) -> str:
@@ -234,6 +237,26 @@ def create_app(
 
         remember_request(payload, payload.get("lora_path", "base"))
         response = await _post_generate(app.state.client, payload)
+        version_headers = (
+            {
+                WEIGHT_VERSION_START_HEADER: str(served_version),
+                WEIGHT_VERSION_END_HEADER: str(served_version),
+            }
+            if served_version is not None and response.is_success
+            else None
+        )
+        needs_capture = capture_spec is not None and response.is_success
+        needs_inline_stamp = (
+            version_headers is not None
+            and len(response.content) <= MAX_INLINE_STAMP_BYTES
+        )
+        if not needs_capture and not needs_inline_stamp:
+            return Response(
+                content=response.content,
+                status_code=response.status_code,
+                media_type=response.headers.get("content-type"),
+                headers=version_headers,
+            )
         try:
             body = response.json()
         except ValueError:
@@ -241,15 +264,16 @@ def create_app(
                 content=response.content,
                 status_code=response.status_code,
                 media_type=response.headers.get("content-type"),
+                headers=version_headers,
             )
-        if served_version is not None and isinstance(body, dict):
+        if version_headers is not None and isinstance(body, dict):
             metadata = body.setdefault("meta_info", {})
             metadata["weight_version_start"] = served_version
             metadata["weight_version_end"] = served_version
         if (
-            capture_spec is not None
-            and response.status_code < 400
+            needs_capture
             and isinstance(body, dict)
+            and not _is_aborted_generation(body)
         ):
             if capture_store is None:
                 return JSONResponse(
@@ -269,7 +293,9 @@ def create_app(
                 )
             except ValueError as exc:
                 return JSONResponse({"error": str(exc)}, status_code=400)
-        return JSONResponse(body, status_code=response.status_code)
+        return JSONResponse(
+            body, status_code=response.status_code, headers=version_headers
+        )
 
     return app
 
@@ -395,6 +421,16 @@ async def _abort(client: httpx.AsyncClient, rid) -> None:
             )
     except TimeoutError:
         pass
+
+
+def _is_aborted_generation(body: dict) -> bool:
+    meta = body.get("meta_info")
+    if not isinstance(meta, dict):
+        return False
+    finish = meta.get("finish_reason")
+    if isinstance(finish, dict):
+        finish = finish.get("type")
+    return finish == "abort"
 
 
 def _response_tokens(body: dict) -> list[int]:
