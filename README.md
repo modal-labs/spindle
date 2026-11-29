@@ -281,6 +281,32 @@ updated = (
 print("After update:", tokenizer.decode(updated.tokens, skip_special_tokens=True))
 ```
 
+## Use an OpenAI client
+
+A Spindle server also serves Tinker's [OpenAI-compatible API](https://tinker-docs.thinkingmachines.ai/inference/openai/overview/). Point any OpenAI SDK at `/oai/api/v1` on your server and use your Spindle API key:
+
+```python
+import os
+
+from openai import OpenAI
+
+client = OpenAI(
+    base_url=os.environ["TINKER_BASE_URL"] + "/oai/api/v1",
+    api_key=os.environ["TINKER_API_KEY"],
+)
+response = client.chat.completions.create(
+    model="tinker://<run>/sampler_weights/<name>",
+    messages=[{"role": "user", "content": "What is 17 * 23?"}],
+)
+print(response.choices[0].message.content)
+```
+
+Set `model` to a base model name such as `Qwen/Qwen3.5-9B`, to a checkpoint saved for sampling, or to `<base model>;<checkpoint path>`. Both `/chat/completions` and `/completions` work, with or without `stream`. To send and receive token IDs, pass token IDs as the `/completions` prompt and set `return_token_ids`.
+
+Chat replies put reasoning in `reasoning_content` and tool calls in `tool_calls` only when the sampler runs a reasoning parser and a tool-call parser. Without them, both come back as text in `content`. Set them in your config's `overrides`, for example `"sglang_cfg.reasoning_parser": "qwen3"` and `"sglang_cfg.tool_call_parser": "qwen3_coder"` for Qwen3.5. See [Customize the Spindle server](#customize-the-spindle-server).
+
+The API serves LoRA configs. Full-parameter configs and scoped runs do not support it yet, and neither do image inputs or `prompt_chunks`.
+
 ## Full-parameter training
 
 For a dedicated full-parameter fine-tuning (FFT) run, use a scoped run, which brings up a single-tenant
