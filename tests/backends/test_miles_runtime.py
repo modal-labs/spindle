@@ -690,3 +690,25 @@ def test_v020_publish_sampler_targets_rank_zero_only_and_fences_unreachable(
             bulletin_root="/bulletin",
         )
     assert isinstance(runtime._failure, TimeoutError)
+
+    # Agreed persist errors (direct or wrapped via RayTaskError.cause) must not fence the shared runtime.
+    class FakeAgreedPersistError(Exception):
+        pass
+
+    class FakeRayTaskError(Exception):
+        def __init__(self, cause: Exception) -> None:
+            super().__init__(str(cause))
+            self.cause = cause
+
+    monkeypatch.setattr(
+        miles_runtime, "_AGREED_PERSIST_ERRORS", (FakeAgreedPersistError,)
+    )
+    runtime._failure = None
+
+    async def fail_agreed(*args, **kwargs):
+        raise FakeRayTaskError(FakeAgreedPersistError("target exists"))
+
+    runtime._bridge = SimpleNamespace(persist_slot_checkpoint=fail_agreed)
+    with pytest.raises(FakeRayTaskError, match="target exists"):
+        runtime.persist_slot_checkpoint("snap-1", "/checkpoints/s1")
+    assert runtime._failure is None

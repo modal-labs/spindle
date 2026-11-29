@@ -33,6 +33,7 @@ from .volumes import checkpoint_volume_path, sync_checkpoint_volume
 # CPU-side data helpers can be imported without the optional GPU runtime.
 _runtime_import_error = None
 _ACTOR_UNREACHABLE_ERRORS: tuple[type[BaseException], ...] = ()
+_AGREED_PERSIST_ERRORS: tuple[type[BaseException], ...] = ()
 try:
     import ray
     from miles.ray.specs import train as train_specs
@@ -48,10 +49,38 @@ try:
     from miles.utils.workers.worker_handle import WorkerUnreachableError
 
     _ACTOR_UNREACHABLE_ERRORS = (WorkerUnreachableError, ray.exceptions.RayActorError)
+    try:
+        from miles.backends.training_utils.checkpoint.adapter.adapter_state import (
+            RanksFailedError,
+            SnapshotIdMismatchError,
+        )
+
+        _AGREED_PERSIST_ERRORS = (RanksFailedError, SnapshotIdMismatchError)
+    except ImportError:
+        pass
 except ModuleNotFoundError as exc:
     if exc.name not in {"ray", "miles"}:
         raise
     _runtime_import_error = exc
+
+
+def _is_agreed_persist_error(exc: BaseException) -> bool:
+    if not _AGREED_PERSIST_ERRORS:
+        return False
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, _AGREED_PERSIST_ERRORS):
+            return True
+        cause = getattr(cur, "cause", None)
+        if isinstance(cause, BaseException) and isinstance(
+            cause, _AGREED_PERSIST_ERRORS
+        ):
+            return True
+        cur = cur.__cause__
+    return False
+
 
 PERSIST_CHECKPOINT_TIMEOUT_S = 1800.0
 
@@ -221,11 +250,24 @@ class MilesRuntime:
         cross_node: bool = False,
         timeout: float = PERSIST_CHECKPOINT_TIMEOUT_S,
     ) -> str:
-        return self._run(
-            self._bridge.persist_slot_checkpoint(
-                snapshot_id, directory, cross_node=cross_node, timeout=timeout
+        if self._closed:
+            raise BackendFailed("Miles runtime is closed")
+        if self._failure is not None:
+            raise BackendFailed("Miles trainer is unavailable") from self._failure
+        try:
+            result = self._call(
+                self._bridge.persist_slot_checkpoint(
+                    snapshot_id, directory, cross_node=cross_node, timeout=timeout
+                )
             )
-        )
+            _check_result(result)
+            return result
+        except Exception as exc:
+            # Agreed errors leave the trainer cell healthy; only fatal failures fence the runtime.
+            if _is_agreed_persist_error(exc):
+                raise
+            self._failure = exc
+            raise BackendFailed(f"Miles trainer failed: {exc}") from exc
 
     def drop_slot_checkpoint(self, snapshot_id: str) -> None:
         self._run_best_effort(self._bridge.drop_slot_checkpoint(snapshot_id))
