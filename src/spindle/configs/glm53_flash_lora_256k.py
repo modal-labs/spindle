@@ -1,5 +1,6 @@
-"""256K single-node GLM Flash. Create clients with train_unembed=True; routes from
-sample_with_replay(return_routed_experts=True) are optional per request.
+"""256K single-node GLM Flash. Create clients with train_unembed=True; server-side
+route capture via `spindle.tinker` (`record_stability_info=StabilityInfo(routed_experts=True)`)
+is optional per request.
 """
 
 from spindle.configs.glm53_flash_lora_64k_b300 import Config as Parent
