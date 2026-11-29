@@ -44,6 +44,42 @@ def task(*, latest: bool = False) -> dict:
     }
 
 
+def test_weight_version_headers_satisfy_validation_and_stats() -> None:
+    stats: dict = {}
+    seen_headers: dict[str, str] = {}
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen_headers.update(request.headers)
+        return httpx.Response(
+            200,
+            json={
+                "meta_info": {
+                    "finish_reason": "stop",
+                    "output_token_logprobs": [[-0.1, 5]],
+                }
+            },
+            headers={
+                "x-spindle-weight-version-start": "7",
+                "x-spindle-weight-version-end": "7",
+            },
+        )
+
+    result = asyncio.run(
+        sample_task(
+            task(),
+            "http://rollout",
+            transport=httpx.MockTransport(handle),
+            stats=stats,
+            retry_timeout=0,
+        )
+    )
+
+    assert seen_headers["x-spindle-accept-version-headers"] == "1"
+    assert result["sequences"][0]["tokens"] == [5]
+    assert stats["version_served_start"] == 7
+    assert stats["version_served_end"] == 7
+
+
 def test_exact_sampling_pins_version() -> None:
     body = {}
 

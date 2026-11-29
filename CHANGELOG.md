@@ -22,6 +22,8 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ### Fixed
 
+- Large sampling responses carry the served LoRA weight version in HTTP headers. Stability capture still records oversized responses and skips aborted generations.
+
 - Named sampling checkpoints persist their metadata only on the configured bulletin volume, rather than duplicating it in the artifacts Dict. A fresh deployment using that volume can open their Tinker paths without the original artifacts Dict or trainer session.
 
 ## 0.1.9 - 2026-11-19

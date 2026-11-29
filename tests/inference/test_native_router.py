@@ -29,7 +29,15 @@ def worker():
                 return "worker" if self.headers.get("Modal-Session-ID") else "idle"
             return self.headers.get("Modal-Flash-Upstream", "worker:8000").split(":")[0]
 
-        def reply(self, value, status=200, *, replica="worker", replay_state=None):
+        def reply(
+            self,
+            value,
+            status=200,
+            *,
+            replica="worker",
+            replay_state=None,
+            extra_headers=None,
+        ):
             data = json.dumps(value).encode()
             self.send_response(status)
             self.send_header("content-type", "application/json")
@@ -38,6 +46,8 @@ def worker():
                 self.send_header("x-spindle-replica", replica)
             if replay_state is not None:
                 self.send_header("x-spindle-replay-state", replay_state)
+            for key, header_value in (extra_headers or {}).items():
+                self.send_header(key, header_value)
             self.end_headers()
             try:
                 self.wfile.write(data)
@@ -109,6 +119,7 @@ def worker():
                 },
                 status,
                 replica=self.replica(),
+                extra_headers=state.get("response_headers"),
             )
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -362,6 +373,39 @@ def test_an_unset_prefill_rate_is_measured_from_completed_requests(
         assert second.routing["prefill_tokens_per_second"] == measured
 
     with_router(worker, test, prefill_tokens_per_second=configured)
+
+
+def test_oversized_response_skips_prefill_rate_measurement(worker):
+    worker["meta_info"] = dict(
+        prompt_tokens=5120,
+        cached_tokens=1024,
+        forward_entry_time=100.0,
+        prefill_finished_time=100.5,
+        routed_experts="A" * (1 << 20),
+    )
+    worker["response_headers"] = {
+        "x-spindle-weight-version-start": "7",
+        "x-spindle-weight-version-end": "7",
+    }
+
+    async def test(router):
+        first = await dispatch(
+            router,
+            worker,
+            request_id="first",
+            headers={"x-spindle-accept-version-headers": "1"},
+        )
+        second = await dispatch(router, worker, request_id="second")
+        assert (
+            second.routing["prefill_tokens_per_second"]
+            == first.routing["prefill_tokens_per_second"]
+        )
+        assert first.response.headers["x-spindle-weight-version-start"] == "7"
+        assert first.response.headers["x-spindle-weight-version-end"] == "7"
+        first_headers = {k.lower(): v for k, v in worker["requests"][0][0].items()}
+        assert first_headers["x-spindle-accept-version-headers"] == "1"
+
+    with_router(worker, test, prefill_tokens_per_second=None)
 
 
 def test_full_replica_is_retried_on_another_worker(worker):
