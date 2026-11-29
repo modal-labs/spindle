@@ -435,6 +435,13 @@ _WORKER_ENV_VARS = (
 )
 
 
+def _loss_mask(row: dict[str, Any]) -> np.ndarray:
+    mask = np.zeros(row["target_len"], dtype=np.int32)
+    if not row.get("padding"):
+        mask[: row.get("unpadded_target_len", row["target_len"])] = 1
+    return mask
+
+
 def _array_bridge(trainer, *, native=False):
     """Miles's ``_execute_batch`` builds per-token Python lists and returns log
     probabilities with ``.tolist()``; this keeps rows and outputs as arrays."""
@@ -444,10 +451,7 @@ def _array_bridge(trainer, *, native=False):
             self, method, batch_id, slot_datums, loss_fn, loss_fn_config
         ):
             train_data = tinker_runtime._build_train_data(slot_datums)
-            train_data["loss_masks"] = [
-                np.full(row["target_len"], not row.get("padding"), dtype=np.int32)
-                for _, row in slot_datums
-            ]
+            train_data["loss_masks"] = [_loss_mask(row) for _, row in slot_datums]
             # Miles slices these per context-parallel rank with list ``+`` or
             # ``torch.cat``; an array would reach ``torch.cat``.
             for key in ("loss_weights", "advantages", "rollout_log_probs"):

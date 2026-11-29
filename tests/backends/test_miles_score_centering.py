@@ -20,7 +20,12 @@ from spindle.backends.miles_runtime.data import (
     prepare_batch,
 )
 from spindle.backends.miles_runtime.replay_data import add_replay_to_train_data
-from spindle.backends.miles_runtime.score_centering import install_losses, loss_function
+from spindle.backends.miles_runtime.runtime import _loss_mask
+from spindle.backends.miles_runtime.score_centering import (
+    _full_rollout_logprobs,
+    install_losses,
+    loss_function,
+)
 from tests.replay.test_hooks import miles as miles
 
 
@@ -49,9 +54,7 @@ def batch_from_rows(rows, loss="score_centered_mis"):
         "unconcat_tokens": [torch.tensor(row["tokens"]) for row in datums],
         "target_tokens": [row["target_tokens"] for row in datums],
         "loss_weights": [row["weights"] for row in datums],
-        "loss_masks": [
-            [0 if row.get("padding") else 1] * row["target_len"] for row in datums
-        ],
+        "loss_masks": [_loss_mask(row) for row in datums],
         "advantages": [row["advantages"] for row in datums],
         "rollout_log_probs": [row["sampling_logprobs"] for row in datums],
         "total_lengths": [len(row["tokens"]) for row in datums],
@@ -454,6 +457,76 @@ def test_allgather_cp_reconstructs_zigzag_rollout_logprobs(
         _allgather_cp_distributed_check,
         args=(f"file://{tmp_path}/rendezvous", pre_sliced),
         nprocs=4,
+    )
+
+
+def _malformed_rollout_metadata_check(rank: int, rendezvous: str) -> None:
+    cp_size = 2
+    dist.init_process_group(
+        "gloo", init_method=rendezvous, rank=rank, world_size=cp_size
+    )
+    try:
+        cp = SimpleNamespace(size=cp_size, rank=rank, group=dist.group.WORLD)
+        args = Namespace(qkv_format="thd")
+        device = torch.device("cpu")
+
+        # Empty batch on every rank returns cleanly.
+        empty = {"response_lengths": [], "total_lengths": [], "rollout_log_probs": []}
+        assert _full_rollout_logprobs(args, empty, cp=cp, device=device) == []
+
+        one_row = {
+            "response_lengths": [4],
+            "total_lengths": [5],
+            "rollout_log_probs": [torch.zeros(4)],
+        }
+        two_rows = {
+            "response_lengths": [4, 4],
+            "total_lengths": [5, 5],
+            "rollout_log_probs": [torch.zeros(4), torch.zeros(4)],
+        }
+        malformed_batches = [
+            # Empty on rank 0 while rank 1 has data.
+            (empty if rank == 0 else one_row, "matching rollout_log_probs metadata"),
+            # Missing rollout_log_probs entry on rank 0 (would fail strict zip).
+            (
+                {**two_rows, "rollout_log_probs": [torch.zeros(4)]}
+                if rank == 0
+                else two_rows,
+                "matching rollout_log_probs metadata",
+            ),
+            # Missing total_lengths entry on rank 0.
+            (
+                {**two_rows, "total_lengths": [5]} if rank == 0 else two_rows,
+                "matching rollout_log_probs metadata",
+            ),
+            # Different non-empty row counts across ranks.
+            (one_row if rank == 0 else two_rows, "matching rollout_log_probs metadata"),
+            # Same row count, mismatched response_lengths[0] across ranks.
+            (
+                {
+                    "response_lengths": [6],
+                    "total_lengths": [7],
+                    "rollout_log_probs": [torch.zeros(6)],
+                }
+                if rank == 0
+                else one_row,
+                r"response_lengths\[0\]",
+            ),
+        ]
+        for batch, pattern in malformed_batches:
+            with pytest.raises(ValueError, match=pattern):
+                _full_rollout_logprobs(args, batch, cp=cp, device=device)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_full_rollout_logprobs_rejects_malformed_ranks_collectively(
+    tmp_path: Path,
+) -> None:
+    mp.spawn(
+        _malformed_rollout_metadata_check,
+        args=(f"file://{tmp_path}/rendezvous",),
+        nprocs=2,
     )
 
 

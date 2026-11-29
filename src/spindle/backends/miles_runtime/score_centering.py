@@ -75,18 +75,60 @@ def _full_rollout_logprobs(
     device: torch.device,
 ) -> list[torch.Tensor]:
     """Reassemble full rollout_log_probs from Miles's zigzag CP shards."""
-    response_lengths = [int(length) for length in batch["response_lengths"]]
-    if not response_lengths:
-        return []
-    total_lengths = [int(length) for length in batch["total_lengths"]]
+    raw_response_lengths = batch.get("response_lengths")
+    raw_total_lengths = batch.get("total_lengths")
+    raw_rollout_log_probs = batch.get("rollout_log_probs")
     max_seq_lens = batch.get("max_seq_lens")
     qkv_format = getattr(args, "qkv_format", "thd")
+
+    response_lengths = (
+        [int(length) for length in raw_response_lengths]
+        if raw_response_lengths is not None
+        else []
+    )
+    total_lengths = (
+        [int(length) for length in raw_total_lengths]
+        if raw_total_lengths is not None
+        else []
+    )
+    n = len(response_lengths)
+    local_valid = (
+        raw_response_lengths is not None
+        and raw_total_lengths is not None
+        and raw_rollout_log_probs is not None
+        and len(total_lengths) == n
+        and len(raw_rollout_log_probs) == n
+        and (
+            (max_seq_lens is None and (qkv_format != "bshd" or n == 0))
+            or (max_seq_lens is not None and len(max_seq_lens) == n)
+        )
+        and all(
+            0 <= response_length <= total_length
+            for total_length, response_length in zip(
+                total_lengths, response_lengths, strict=True
+            )
+        )
+    )
+    # Agree on row counts and metadata validity before any variable-size collective.
+    header = torch.tensor([n, -n, int(local_valid)], dtype=torch.int64, device=device)
+    dist.all_reduce(header, op=dist.ReduceOp.MIN, group=cp.group)
+    min_n, neg_max_n, all_valid = header.tolist()
+    max_n = -neg_max_n
+    if not all_valid or min_n != max_n:
+        raise ValueError(
+            "all CP ranks must provide matching rollout_log_probs metadata "
+            f"(local rows={n}, cp row range=[{min_n}, {max_n}], "
+            f"local_valid={local_valid})"
+        )
+    if n == 0:
+        return []
+
     cp_rank = getattr(cp, "rank", None)
     if cp_rank is None:
         cp_rank = dist.get_rank(cp.group)
     raw = [
         torch.as_tensor(values, dtype=torch.float32, device=device).reshape(-1)
-        for values in batch["rollout_log_probs"]
+        for values in raw_rollout_log_probs
     ]
     spans_by_sample = [
         _zigzag_response_spans(
@@ -104,17 +146,27 @@ def _full_rollout_logprobs(
     # A short response can look full on one rank even when all ranks received shards.
     layouts = torch.tensor(
         [
-            (values.numel() == length, values.numel() == sum(b - a for a, b in spans))
+            (
+                int(values.numel() == length),
+                int(values.numel() == sum(b - a for a, b in spans)),
+                length,
+                -length,
+            )
             for values, length, spans in zip(
                 raw, response_lengths, spans_by_sample, strict=True
             )
         ],
-        dtype=torch.int32,
+        dtype=torch.int64,
         device=device,
     )
     dist.all_reduce(layouts, op=dist.ReduceOp.MIN, group=cp.group)
     shard_indices = []
-    for i, (full, zigzag) in enumerate(layouts.tolist()):
+    for i, (full, zigzag, min_len, neg_max_len) in enumerate(layouts.tolist()):
+        if min_len != -neg_max_len:
+            raise ValueError(
+                f"response_lengths[{i}] must match across all CP ranks "
+                f"(range=[{min_len}, {-neg_max_len}])"
+            )
         if not full:
             if not zigzag:
                 raise ValueError(

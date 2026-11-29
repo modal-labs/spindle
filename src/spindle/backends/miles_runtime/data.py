@@ -104,6 +104,7 @@ def _align_row(row: dict[str, Any], multiple: int) -> None:
     pad = -len(row["tokens"]) % multiple
     if pad == 0:
         return
+    row.setdefault("unpadded_target_len", int(row["target_len"]))
     filler = row["tokens"][-1]
     row["tokens"] = np.concatenate([row["tokens"], np.full(pad, filler)])
     targets = row["target_tokens"]
