@@ -42,6 +42,8 @@ REMOVED_REPLAY_FLAGS = (
     "return_sampling_mask",
     "return_sampling_probabilities",
 )
+WEIGHT_VERSION_START_HEADER = "x-spindle-weight-version-start"
+WEIGHT_VERSION_END_HEADER = "x-spindle-weight-version-end"
 
 
 def keepalive_transport(**kwargs: Any) -> httpx.AsyncHTTPTransport:
@@ -412,6 +414,7 @@ async def _sample_one(
                 result = response.json()
                 if not isinstance(result, dict):
                     raise ValueError("SGLang returned a non-object response")
+                _apply_weight_version_headers(result, response.headers)
                 attempt_result.update(
                     generated_tokens=len(_sequence(result)["tokens"]),
                     **timing_metadata(result.get("meta_info") or {}),
@@ -796,6 +799,25 @@ def _sampling_params(
             raise ValueError("prompt leaves no room in the context window")
         output["max_new_tokens"] = remaining_context
     return output
+
+
+def _apply_weight_version_headers(
+    result: dict[str, Any], headers: httpx.Headers
+) -> None:
+    start = headers.get(WEIGHT_VERSION_START_HEADER)
+    end = headers.get(WEIGHT_VERSION_END_HEADER)
+    if start is None or end is None:
+        return
+    try:
+        start_version, end_version = int(start), int(end)
+    except ValueError:
+        return
+    meta = result.get("meta_info")
+    if not isinstance(meta, dict):
+        meta = {}
+        result["meta_info"] = meta
+    meta["weight_version_start"] = start_version
+    meta["weight_version_end"] = end_version
 
 
 def _response_version_error(
