@@ -7,7 +7,8 @@ from fastapi.testclient import TestClient
 from stitch.types import VersionRef
 
 from spindle.inference.bulletin import SnapshotBulletin
-from spindle.inference.lora_sidecar import create_app
+from spindle.inference.lora_sidecar import MAX_INLINE_STAMP_BYTES, create_app
+from spindle.stability import InMemoryCaptureStore
 
 
 def test_generation_concurrency_does_not_block_health_or_metrics(tmp_path):
@@ -721,3 +722,149 @@ def test_exact_version_refreshes_only_when_snapshot_is_missing(tmp_path):
             assert response.status_code == 200
             assert response.json()["meta_info"]["weight_version_start"] == 21
     assert refreshes == [True]
+
+
+@pytest.mark.parametrize("oversized, status", [(False, 200), (True, 200), (True, 500)])
+def test_sidecar_weight_version_at_inline_limit(tmp_path, oversized, status) -> None:
+    bulletin = _publish(tmp_path, 5)
+    size = MAX_INLINE_STAMP_BYTES + int(oversized)
+    raw_body = b'{ "meta_info": {} }'.ljust(size)
+
+    def upstream(request):
+        if request.url.path == "/load_lora_adapter":
+            return httpx.Response(200, json={"success": True})
+        response = httpx.Response(
+            status, content=raw_body, headers={"content-type": "application/json"}
+        )
+        if oversized:
+            response.json = lambda: pytest.fail("sidecar parsed an oversized response")
+        return response
+
+    app = create_app(
+        bulletin,
+        "http://sglang",
+        transport=httpx.MockTransport(upstream),
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            "/generate",
+            json={
+                "input_ids": [1],
+                "weight_run_id": "model-a",
+                "weight_version": {"exact_version": 5, "min_version": None},
+            },
+        )
+
+    assert response.status_code == status
+    if status == 500:
+        assert response.content == raw_body
+        assert "x-spindle-weight-version-start" not in response.headers
+        assert "x-spindle-weight-version-end" not in response.headers
+        return
+    assert response.headers["x-spindle-weight-version-start"] == "5"
+    assert response.headers["x-spindle-weight-version-end"] == "5"
+    if oversized:
+        assert response.content == raw_body
+    else:
+        assert response.json()["meta_info"]["weight_version_start"] == 5
+        assert response.json()["meta_info"]["weight_version_end"] == 5
+
+
+@pytest.mark.parametrize("with_lora", [False, True])
+def test_sidecar_captures_oversized_response(tmp_path, with_lora) -> None:
+    bulletin = _publish(tmp_path, 5)
+    store = InMemoryCaptureStore()
+
+    def upstream(request):
+        if request.url.path == "/load_lora_adapter":
+            return httpx.Response(200, json={"success": True})
+        return httpx.Response(
+            200,
+            json={
+                "meta_info": {
+                    "output_token_logprobs": [[-0.1, 42], [-0.2, 43]],
+                    "routed_experts": "AQIDBA==",
+                    "routed_experts_dtype": "uint8",
+                },
+                "text": "A" * MAX_INLINE_STAMP_BYTES,
+            },
+        )
+
+    app = create_app(
+        bulletin,
+        "http://sglang",
+        transport=httpx.MockTransport(upstream),
+        capture_store=store,
+        capture_num_layers=1,
+        capture_experts_per_token=2,
+    )
+    payload = {
+        "input_ids": [1],
+        "_spindle_capture": {
+            "session_id": "sess-1",
+            "sequence_id": "req-1:0",
+            "plan": {"routed_experts": True},
+            "temperature": 1.0,
+        },
+    }
+    if with_lora:
+        payload["weight_run_id"] = "model-a"
+        payload["weight_version"] = {"exact_version": 5, "min_version": None}
+
+    with TestClient(app) as client:
+        response = client.post("/generate", json=payload)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert "routed_experts" not in body["meta_info"]
+    if with_lora:
+        assert response.headers["x-spindle-weight-version-start"] == "5"
+        assert body["meta_info"]["weight_version_start"] == 5
+    captured = asyncio.run(store.read_sequence("sess-1", "req-1:0"))
+    assert captured is not None
+    assert captured.routed_experts is not None
+    assert captured.routed_experts.tolist() == [[[1, 2]], [[3, 4]]]
+
+
+@pytest.mark.parametrize("finish_reason", ["abort", {"type": "abort"}])
+def test_sidecar_skips_capture_on_aborted_generation(tmp_path, finish_reason) -> None:
+    bulletin = _publish(tmp_path, 5)
+    store = InMemoryCaptureStore()
+
+    def upstream(_request):
+        return httpx.Response(
+            200,
+            json={
+                "meta_info": {
+                    "finish_reason": finish_reason,
+                    "output_token_logprobs": [[-0.1, 42]],
+                },
+                "text": "",
+            },
+        )
+
+    app = create_app(
+        bulletin,
+        "http://sglang",
+        transport=httpx.MockTransport(upstream),
+        capture_store=store,
+        capture_num_layers=2,
+        capture_experts_per_token=4,
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            "/generate",
+            json={
+                "input_ids": [1, 2],
+                "_spindle_capture": {
+                    "session_id": "sess-1",
+                    "sequence_id": "req-abort:0",
+                    "plan": {"routed_experts": True},
+                    "temperature": 1.0,
+                },
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.json()["meta_info"]["finish_reason"] == finish_reason
+    assert asyncio.run(store.read_sequence("sess-1", "req-abort:0")) is None
