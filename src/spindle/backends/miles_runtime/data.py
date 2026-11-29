@@ -41,6 +41,7 @@ def pad_slot_rows(
         "tokens": last["tokens"][:2],
         "target_len": 1,
         "target_tokens": last["tokens"][1:2],
+        "padding": True,
     }
     for key in ("weights", "advantages", "sampling_logprobs"):
         if key in last:

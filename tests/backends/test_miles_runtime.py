@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Sequence
 from types import SimpleNamespace
 
 import numpy as np
@@ -6,6 +7,7 @@ import pytest
 import torch
 
 from spindle.backends.miles_runtime import runtime as miles_runtime
+from spindle.backends.miles_runtime.data import pad_slot_rows
 from spindle.backends.miles_runtime.runtime import (
     MilesRuntime,
     _allow_allgather_cp_bshd_multi_lora,
@@ -414,15 +416,15 @@ def test_allgather_cp_guard_is_skipped_only_for_bshd(allgather_cp, qkv_format, s
     assert args.allgather_cp is allgather_cp
 
 
-def test_array_bridge_keeps_the_miles_contract(monkeypatch):
-    """Rows go to the workers as arrays (RL fields as tensors, which Miles
-    slices per context-parallel rank) and come back ordered by sample index."""
-
+@pytest.fixture
+def bridge_store(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     class MilesBackend:
-        def __init__(self, trainer, router_url, dp_size=1):
+        def __init__(
+            self, trainer: SimpleNamespace, router_url: str, dp_size: int = 1
+        ) -> None:
             self.trainer = trainer
 
-    def build_train_data(slot_datums):
+    def build_train_data(slot_datums: Sequence[tuple[int, dict]]) -> dict:
         rows = [row for _, row in slot_datums]
         return {
             "tokens": [row["tokens"] for row in rows],
@@ -449,6 +451,13 @@ def test_array_bridge_keeps_the_miles_contract(monkeypatch):
         SimpleNamespace(get_instance=lambda: store),
         raising=False,
     )
+
+    return store
+
+
+def test_array_bridge_keeps_the_miles_contract(bridge_store: SimpleNamespace) -> None:
+    """Rows go to the workers as arrays (RL fields as tensors, which Miles
+    slices per context-parallel rank) and come back ordered by sample index."""
 
     async def forward_backward(*, batch_id, data_ref):
         per_datum = [
@@ -488,14 +497,77 @@ def test_array_bridge_keeps_the_miles_contract(monkeypatch):
     bridge = _array_bridge(SimpleNamespace(forward_backward=forward_backward))
     outputs = asyncio.run(bridge._execute_batch("forward_backward", 1, rows, "ppo", {}))
 
-    (sent,) = store.values
+    (sent,) = bridge_store.values
     assert [mask.tolist() for mask in sent["loss_masks"]] == [[1, 1, 1], [1, 1]]
     assert all(isinstance(v, torch.Tensor) for v in sent["advantages"])
     assert all(isinstance(v, torch.Tensor) for v in sent["rollout_log_probs"])
     assert [o["loss"] for o in outputs] == [1.0, 2.0]
     assert [o["logprobs"].tolist() for o in outputs] == [[-1.0] * 3, [-2.0] * 2]
     assert outputs[0]["logprobs"].dtype == np.float32
-    assert store.removed == [0]
+    assert bridge_store.removed == [0]
+
+
+def test_array_bridge_zero_masks_dp_padding_rows_for_dro(
+    bridge_store: SimpleNamespace,
+) -> None:
+    async def forward_backward(*, batch_id: int, data_ref: int) -> list[dict]:
+        return [
+            {
+                "per_datum": [
+                    {
+                        "sample_index": idx,
+                        "loss": torch.tensor(0.0),
+                        "logprobs": torch.zeros(len(mask)),
+                    }
+                    for idx, mask in enumerate(bridge_store.values[-1]["loss_masks"])
+                ]
+            }
+        ]
+
+    real_rows = (
+        (
+            0,
+            {
+                "tokens": np.array([10, 20, 30, 40], dtype=np.int64),
+                "target_len": 3,
+                "target_tokens": np.array([20, 30, 40], dtype=np.int64),
+                "advantages": np.array([1.5, -0.5, 2.0], dtype=np.float32),
+                "sampling_logprobs": np.array([-0.4, -1.2, -0.8], dtype=np.float32),
+            },
+        ),
+    )
+    padded_rows = pad_slot_rows(real_rows, 2)
+    bridge = _array_bridge(SimpleNamespace(forward_backward=forward_backward))
+    asyncio.run(
+        bridge._execute_batch("forward_backward", 1, padded_rows, "dro", {"beta": 0.05})
+    )
+
+    (sent,) = bridge_store.values
+    assert [mask.tolist() for mask in sent["loss_masks"]] == [[1, 1, 1], [0]]
+
+    beta = 0.05
+    real_lp = torch.tensor([-0.6, -1.0, -0.9], requires_grad=True)
+    pad_lp = torch.tensor([-5.0], requires_grad=True)
+    losses = []
+    for lp, slp, adv, mask in zip(
+        (real_lp, pad_lp),
+        sent["rollout_log_probs"],
+        sent["advantages"],
+        sent["loss_masks"],
+        strict=True,
+    ):
+        div = lp - slp
+        obj = lp * adv - 0.5 * beta * div**2
+        losses.append(-(obj * torch.as_tensor(mask, dtype=lp.dtype)).sum())
+    assert losses[1].item() == 0.0
+    (losses[0] + losses[1]).backward()
+    assert pad_lp.grad.item() == 0.0
+    ref_lp = real_lp.detach().clone().requires_grad_()
+    ref_div = ref_lp - sent["rollout_log_probs"][0]
+    ref_loss = -(ref_lp * sent["advantages"][0] - 0.5 * beta * ref_div**2).sum()
+    ref_loss.backward()
+    torch.testing.assert_close(losses[0], ref_loss, rtol=0, atol=0)
+    torch.testing.assert_close(real_lp.grad, ref_lp.grad, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("seed", [None, 0, 42])

@@ -6,9 +6,12 @@ Only support logits are gathered across TP; CP gathers detached output values
 and leaves each rank's local gradient unchanged.
 """
 
+from __future__ import annotations
+
 from argparse import Namespace
 from functools import partial
 from inspect import signature
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
@@ -20,6 +23,10 @@ from spindle.backends.score_centering import (
 )
 
 
+if TYPE_CHECKING:
+    from miles.utils.ft_utils.process_group_utils import GroupInfo
+
+
 def _full_response(values, positions, length, cp):
     full = values.new_zeros(length).index_add(0, positions, values)
     if cp.size > 1:
@@ -27,6 +34,111 @@ def _full_response(values, positions, length, cp):
         dist.all_reduce(summed, group=cp.group)
         full = full + (summed - full.detach())
     return full
+
+
+def _zigzag_response_spans(
+    total_length: int,
+    response_length: int,
+    *,
+    cp_rank: int,
+    cp_size: int,
+    qkv_format: str = "thd",
+    max_seq_len: int | None = None,
+) -> tuple[tuple[int, int], ...]:
+    """Contiguous response spans extracted by Miles's slice_log_prob_with_cp."""
+    prompt_length = total_length - response_length
+    base = max_seq_len if qkv_format == "bshd" else total_length
+    if base is None:
+        raise ValueError("max_seq_lens is required for qkv_format='bshd'")
+    chunk_size = (base + 2 * cp_size - 1) // (2 * cp_size)
+    chunks = (
+        (cp_rank * chunk_size, (cp_rank + 1) * chunk_size),
+        (
+            (2 * cp_size - cp_rank - 1) * chunk_size,
+            (2 * cp_size - cp_rank) * chunk_size,
+        ),
+    )
+    spans = []
+    for chunk_start, chunk_end in chunks:
+        lo = max(chunk_start, prompt_length - 1)
+        hi = min(chunk_end, total_length - 1)
+        if lo < hi:
+            spans.append((lo - (prompt_length - 1), hi - (prompt_length - 1)))
+    return tuple(spans)
+
+
+def _full_rollout_logprobs(
+    args: Namespace,
+    batch: dict[str, Any],
+    *,
+    cp: GroupInfo,
+    device: torch.device,
+) -> list[torch.Tensor]:
+    """Reassemble full rollout_log_probs from Miles's zigzag CP shards."""
+    response_lengths = [int(length) for length in batch["response_lengths"]]
+    if not response_lengths:
+        return []
+    total_lengths = [int(length) for length in batch["total_lengths"]]
+    max_seq_lens = batch.get("max_seq_lens")
+    qkv_format = getattr(args, "qkv_format", "thd")
+    cp_rank = getattr(cp, "rank", None)
+    if cp_rank is None:
+        cp_rank = dist.get_rank(cp.group)
+    raw = [
+        torch.as_tensor(values, dtype=torch.float32, device=device).reshape(-1)
+        for values in batch["rollout_log_probs"]
+    ]
+    spans_by_sample = [
+        _zigzag_response_spans(
+            total_length,
+            response_length,
+            cp_rank=cp_rank,
+            cp_size=cp.size,
+            qkv_format=qkv_format,
+            max_seq_len=int(max_seq_lens[i]) if max_seq_lens is not None else None,
+        )
+        for i, (total_length, response_length) in enumerate(
+            zip(total_lengths, response_lengths, strict=True)
+        )
+    ]
+    # A short response can look full on one rank even when all ranks received shards.
+    layouts = torch.tensor(
+        [
+            (values.numel() == length, values.numel() == sum(b - a for a, b in spans))
+            for values, length, spans in zip(
+                raw, response_lengths, spans_by_sample, strict=True
+            )
+        ],
+        dtype=torch.int32,
+        device=device,
+    )
+    dist.all_reduce(layouts, op=dist.ReduceOp.MIN, group=cp.group)
+    shard_indices = []
+    for i, (full, zigzag) in enumerate(layouts.tolist()):
+        if not full:
+            if not zigzag:
+                raise ValueError(
+                    f"rollout_log_probs[{i}] must be full on all CP ranks or match "
+                    "each rank's zigzag shard"
+                )
+            shard_indices.append(i)
+    if not shard_indices:
+        return raw
+
+    lengths = [response_lengths[i] for i in shard_indices]
+    packed = raw[0].new_zeros(sum(lengths))
+    buffers = packed.split(lengths)
+    for i, buffer in zip(shard_indices, buffers, strict=True):
+        offset = 0
+        for start, stop in spans_by_sample[i]:
+            width = stop - start
+            buffer[start:stop] = raw[i][offset : offset + width]
+            offset += width
+
+    dist.all_reduce(packed, group=cp.group)
+    for i, buffer in zip(shard_indices, buffers, strict=True):
+        raw[i] = buffer
+    return raw
 
 
 def loss_function(args, batch, logits, sum_of_sample_mean, *, processors):
@@ -44,6 +156,12 @@ def loss_function(args, batch, logits, sum_of_sample_mean, *, processors):
         max_seq_lens=batch.get("max_seq_lens"),
         include_response_indices=True,
     )
+    # Miles slices rollout_log_probs in zigzag CP order even under allgather_cp.
+    full_rollout_logprobs = (
+        _full_rollout_logprobs(args, batch, cp=parallel.cp, device=logits.device)
+        if parallel.cp.size > 1 and getattr(args, "allgather_cp", False)
+        else None
+    )
     losses, records = [], []
     for i, (chunk, _, response_indices) in enumerate(chunks):
         positions = torch.as_tensor(
@@ -60,11 +178,14 @@ def loss_function(args, batch, logits, sum_of_sample_mean, *, processors):
         )
         if args.vocab_size is None or torch.any(ids >= args.vocab_size):
             raise ValueError("sampling support exceeds the true model vocabulary")
-        rollout_logprobs = torch.as_tensor(
-            batch["rollout_log_probs"][i], device=logits.device
-        )
-        if rollout_logprobs.numel() != positions.numel():
-            rollout_logprobs = rollout_logprobs[positions]
+        if full_rollout_logprobs is not None:
+            rollout_logprobs = full_rollout_logprobs[i][positions]
+        else:
+            rollout_logprobs = torch.as_tensor(
+                batch["rollout_log_probs"][i], device=logits.device
+            )
+            if rollout_logprobs.numel() != positions.numel():
+                rollout_logprobs = rollout_logprobs[positions]
         local = {
             "token_indices": positions,
             "labels": response("target_tokens"),

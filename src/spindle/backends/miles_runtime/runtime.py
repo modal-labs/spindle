@@ -444,9 +444,9 @@ def _array_bridge(trainer, *, native=False):
             self, method, batch_id, slot_datums, loss_fn, loss_fn_config
         ):
             train_data = tinker_runtime._build_train_data(slot_datums)
-            # Data-parallel padding rows come from pad_slot_rows with zero weights.
             train_data["loss_masks"] = [
-                np.ones(row["target_len"], np.int32) for _, row in slot_datums
+                np.full(row["target_len"], not row.get("padding"), dtype=np.int32)
+                for _, row in slot_datums
             ]
             # Miles slices these per context-parallel rank with list ``+`` or
             # ``torch.cat``; an array would reach ``torch.cat``.
