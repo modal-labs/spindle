@@ -364,6 +364,26 @@ def test_an_unset_prefill_rate_is_measured_from_completed_requests(
     with_router(worker, test, prefill_tokens_per_second=configured)
 
 
+def test_oversized_response_skips_prefill_rate_measurement(worker):
+    worker["meta_info"] = dict(
+        prompt_tokens=5120,
+        cached_tokens=1024,
+        forward_entry_time=100.0,
+        prefill_finished_time=100.5,
+        routed_experts="A" * (1 << 20),
+    )
+
+    async def test(router):
+        first = await dispatch(router, worker, request_id="first")
+        second = await dispatch(router, worker, request_id="second")
+        assert (
+            second.routing["prefill_tokens_per_second"]
+            == first.routing["prefill_tokens_per_second"]
+        )
+
+    with_router(worker, test, prefill_tokens_per_second=None)
+
+
 def test_full_replica_is_retried_on_another_worker(worker):
     worker["observations"] = {"a": {}, "b": {}}
     worker["reject_first_replica"] = True
