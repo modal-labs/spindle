@@ -180,7 +180,11 @@ def build_app(
         checkpoint_volume_name, create_if_missing=True, version=2
     )
     archive_volumes = {"/checkpoints": checkpoints, "/bulletin": bulletin}
-    archive_worker = register_export_worker(app, image, archive_volumes)
+    archive_worker = register_export_worker(
+        app,
+        {**archive_volumes, "/assets": assets},
+        asset_path=engine.training.hf_checkpoint,
+    )
     archive_downloads = register_download_endpoint(app, image, archive_volumes)
     telemetry_secrets = [telemetry_secret] if telemetry_secret is not None else []
     api_secret = modal.Secret.from_dict({"TINKER_API_KEY": api_key})
@@ -463,6 +467,7 @@ def build_app(
             list_checkpoints=storage.list,
             delete_checkpoint=storage.delete,
             checkpoint_root=storage.root,
+            bulletin_root=sampler_storage.root,
         )
         definition = SimpleNamespace(
             definition_id=engine.name,

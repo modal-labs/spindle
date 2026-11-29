@@ -17,10 +17,10 @@ from pathlib import Path
 from typing import BinaryIO
 
 from spindle.encoding import fingerprint
-from spindle.inference.bulletin import PEFT_FILES
+from spindle.inference.bulletin import PARAMETRIZATION_FILE, PEFT_FILES
 
 ARCHIVE_DIRECTORY = ".spindle-archives"
-FORMAT = "peft-pax-v1"
+FORMAT = "peft-pax-v2"
 EXPORT_TIMEOUT_S = 3600
 
 
@@ -30,11 +30,56 @@ class ArchiveSource:
     generation: str
     sampler: bool = False
     definition_id: str | None = None
+    base_model: str | None = None
 
 
 def _digest(path: Path) -> str:
     with path.open("rb") as reader:
         return hashlib.file_digest(reader, "sha256").hexdigest()
+
+
+def adapter_shapes(directory: Path) -> dict[str, list[int]]:
+    # Frontends that only issue URLs do not need safetensors.
+    from safetensors import safe_open
+
+    with safe_open(
+        directory / "adapter_model.safetensors", framework="numpy"
+    ) as weights:
+        return {name: weights.get_slice(name).get_shape() for name in weights.keys()}
+
+
+def _adapter_digests(directory: Path, manifest: dict | None) -> dict[str, str]:
+    names = list(PEFT_FILES)
+    if (directory / PARAMETRIZATION_FILE).exists() or (
+        manifest and PARAMETRIZATION_FILE in manifest
+    ):
+        names.append(PARAMETRIZATION_FILE)
+    expected = {}
+    for name in names:
+        path = directory / name
+        if not path.is_file() or path.is_symlink():
+            raise ValueError(f"Missing or invalid adapter file: {name}")
+        if manifest is None or (name == PARAMETRIZATION_FILE and name not in manifest):
+            expected[name] = _digest(path)
+        else:
+            try:
+                expected[name] = manifest[name]["sha256"]
+            except (KeyError, TypeError):
+                raise ValueError("Invalid sampler snapshot manifest") from None
+    return expected
+
+
+def _portable(directory: Path) -> bool:
+    shapes = adapter_shapes(directory)
+    return bool(shapes) and all(
+        name.startswith("base_model.model.")
+        and len(shape) == 2
+        and (
+            ".experts." not in name
+            or name.split(".experts.", 1)[1].split(".", 1)[0].isdecimal()
+        )
+        for name, shape in shapes.items()
+    )
 
 
 class _VerifiedReader:
@@ -99,20 +144,21 @@ def materialize_archive(
         elif fingerprint("metadata", metadata) != source.generation:
             raise FileNotFoundError("Checkpoint replaced")
 
-        direct = all((pinned / name).is_file() for name in PEFT_FILES)
-        expected = {}
+        has_adapter = all((pinned / name).is_file() for name in PEFT_FILES)
         if source.sampler:
-            if not direct:
+            if not has_adapter:
                 raise FileNotFoundError("Incomplete sampler snapshot")
-            try:
-                expected = {
-                    name: metadata["files"][name]["sha256"] for name in PEFT_FILES
-                }
-            except (KeyError, TypeError):
-                raise ValueError("Invalid sampler snapshot manifest") from None
-        elif direct:
-            expected = {name: _digest(pinned / name) for name in PEFT_FILES}
-        elif convert is None or not (pinned / "miles").is_dir():
+            if not isinstance(metadata.get("files"), dict):
+                raise ValueError("Invalid sampler snapshot manifest")
+        expected = (
+            _adapter_digests(pinned, metadata.get("files") if source.sampler else None)
+            if has_adapter
+            else {}
+        )
+        direct = has_adapter and _portable(pinned)
+        if not direct and (
+            convert is None or not (has_adapter or (pinned / "miles").is_dir())
+        ):
             raise ValueError("This checkpoint has no portable LoRA weights")
         identity = expected or metadata.get("capture_id")
         if not identity:
@@ -122,7 +168,7 @@ def materialize_archive(
                 for file in (pinned / "miles").rglob("*")
                 if file.is_file()
             }
-        key = fingerprint(FORMAT, [source.generation, identity])
+        key = fingerprint(FORMAT, [source.generation, source.base_model, identity])
         cache = pinned / ARCHIVE_DIRECTORY
         cache.mkdir(exist_ok=True)
         archive = cache / f"{FORMAT}-{key}.tar"
@@ -150,10 +196,15 @@ def materialize_archive(
             if not direct:
                 assert convert is not None
                 peft = staging / "peft"
+                for name, digest in expected.items():
+                    if (pinned / name).is_symlink() or _digest(pinned / name) != digest:
+                        raise ValueError(
+                            "Checkpoint contents do not match their digest"
+                        )
                 convert(pinned, peft)
-            _write_tar(staging / "archive", peft, expected)
+            _write_tar(staging / "archive", peft, expected if direct else {})
             os.replace(staging / "archive", archive)
-            for previous in cache.glob(f"{FORMAT}-*.tar"):
+            for previous in cache.glob("peft-pax-*.tar"):
                 if previous != archive:
                     previous.unlink(missing_ok=True)
         if not os.path.samestat(os.fstat(fd), directory.stat()):

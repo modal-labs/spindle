@@ -452,6 +452,8 @@ class ControlPlane:
                 str(SnapshotBulletin(self.bulletin_root).snapshot_dir(ref)),
                 ref.identity,
                 sampler=True,
+                base_model=artifact.base_model,
+                definition_id=artifact.engine_definition_id,
             )
         elif kind == "weights":
             await self._authorize_archive(run)

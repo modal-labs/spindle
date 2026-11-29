@@ -6,7 +6,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ### Added
 
-- The Tinker SDK can download PEFT weights from named checkpoints and sampler snapshots with a short-lived URL. Miles training checkpoints use the converter in the deployed trainer image.
+- The Tinker SDK can download PEFT weights from named checkpoints and sampler snapshots with a short-lived URL. The frontend converts Miles training checkpoints and compact sampler snapshots to portable PEFT, including after the trainer deployment is removed.
 
 - Megatron full-parameter training accepts `[T, K]` candidate targets and weights, including mixed candidate counts in one batch, for scoring and custom losses. Candidate scores share one vocabulary softmax in both the chunked output head and tensor-parallel path.
 

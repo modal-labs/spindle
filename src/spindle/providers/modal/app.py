@@ -8,7 +8,6 @@ import subprocess
 import sys
 import time
 from dataclasses import asdict
-from pathlib import Path
 
 import httpx
 import modal
@@ -21,8 +20,6 @@ from spindle.control_plane.deployments import DeploymentRoutes, RegistryUnavaila
 from spindle.control_plane.keys import model_key, placement_key, trainer_demand_key
 from spindle.control_plane.queues import RECENT_WINDOW_S, prune_queue_events
 from spindle.control_plane.records import ModelRecord
-from spindle.errors import RecordUnavailable
-from spindle.inference.bulletin import PEFT_FILES
 from spindle.inference.sampling import keepalive_transport, sample_task
 from spindle.providers.contracts import (
     Parameterization,
@@ -170,26 +167,14 @@ def _frontend_image(base):
 image = _frontend_image(base_image)
 sample_image = _frontend_image(with_router(base_image))
 archive_volumes = {CHECKPOINT_ROOT: checkpoint_volume, BULLETIN_ROOT: sampler_volume}
-archive_worker = register_export_worker(app, image, archive_volumes)
+model_assets = modal.Volume.from_name(
+    PLATFORM["storage"]["assets"],
+    create_if_missing=True,
+)
+archive_worker = register_export_worker(
+    app, {**archive_volumes, MODEL_ASSET_ROOT: model_assets}
+)
 archive_downloads = register_download_endpoint(app, image, archive_volumes)
-
-
-async def _export_archive(source):
-    worker = archive_worker
-    if source.definition_id is not None and not await asyncio.to_thread(
-        lambda: all((Path(source.directory) / name).is_file() for name in PEFT_FILES)
-    ):
-        deployment = await DEPLOYMENTS.get(source.definition_id)
-        if deployment is None:
-            raise RecordUnavailable(
-                "checkpoint converter", source.definition_id, "not deployed"
-            )
-        worker = modal.Function.from_name(
-            deployment.trainer_app_name,
-            "export_checkpoint_archive",
-            environment_name=PLATFORM["modal"]["environment"],
-        )
-    return await export_with(worker, source)
 
 
 @app.function(image=image)
@@ -209,10 +194,6 @@ async def deployed_pools():
     ]
 
 
-model_assets = modal.Volume.from_name(
-    PLATFORM["storage"]["assets"],
-    create_if_missing=True,
-)
 API_SECRET_NAME = PLATFORM["secrets"]["api"]
 HF_SECRET_NAME = PLATFORM["secrets"]["huggingface"]
 proxy_secret = modal.Secret.from_name(
@@ -855,10 +836,11 @@ def _plane():
         read_checkpoint_metadata=_read_checkpoint_metadata,
         read_sampler_artifact=sampler_storage.read,
         write_sampler_artifact=sampler_storage.write,
-        export_archive=_export_archive,
+        export_archive=lambda source: export_with(archive_worker, source),
         list_checkpoints=_list_checkpoints,
         delete_checkpoint=_delete_checkpoint,
         checkpoint_root=CHECKPOINT_ROOT,
+        bulletin_root=sampler_storage.root,
         reconcile_trainers=kick_trainers,
         # Every Modal recipe autoscales; this also covers recipes added after startup.
         trainer_autoscaling=lambda _: True,

@@ -7,8 +7,10 @@ import time
 from types import SimpleNamespace
 
 import httpx
+import numpy as np
 import pytest
 import tinker
+from safetensors.numpy import save
 from tinker import types
 
 from spindle.client import create_full_training_client
@@ -383,7 +385,9 @@ def volume_plane(tmp_path, monkeypatch) -> tuple[ControlPlane, object, list[str]
             target.mkdir(parents=True)
             (target / "checkpoint_rank0.pt").write_bytes(b"\0" * 64)
             (target / "adapter_config.json").write_text('{"peft_type": "LORA"}')
-            (target / "adapter_model.safetensors").write_bytes(b"adapter")
+            (target / "adapter_model.safetensors").write_bytes(
+                save({"base_model.model.layer.lora_A.weight": np.ones((1, 1))})
+            )
             (target / "metadata.json").write_text(json.dumps(LORA_METADATA))
             stamp = next(clock)
             os.utime(target, (stamp, stamp))

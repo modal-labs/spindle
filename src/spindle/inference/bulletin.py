@@ -15,6 +15,7 @@ from typing import Any
 from stitch.types import VersionRef, decide_pointer_move
 
 PEFT_FILES = ("adapter_model.safetensors", "adapter_config.json")
+PARAMETRIZATION_FILE = "adapter_parametrization.json"
 _MANIFEST = "snapshot.json"
 _POINTER = "latest"
 
@@ -79,7 +80,8 @@ class SnapshotBulletin:
                 or any(
                     not isinstance(files.get(name), dict)
                     or _file_manifest(target / name) != files[name]
-                    for name in PEFT_FILES
+                    for name in (*PEFT_FILES, PARAMETRIZATION_FILE)
+                    if name in PEFT_FILES or name in files
                 )
             )
         except FileNotFoundError as exc:
@@ -107,7 +109,11 @@ class SnapshotBulletin:
         with self._lock:
             created = self._install(target, source, manifest)
             if not created:
-                if _read_manifest(target) != manifest:
+                installed = _read_manifest(target)
+                # Older bulletins dropped the optional sidecar on publication.
+                if PARAMETRIZATION_FILE not in installed.get("files", {}):
+                    manifest["files"].pop(PARAMETRIZATION_FILE, None)
+                if installed != manifest:
                     raise ImmutableSnapshotError(ref.identity)
                 current = self.read_latest(ref.run_id)  # ty: ignore[invalid-argument-type]
                 if current is not None and current.version > ref.version:
@@ -129,7 +135,7 @@ class SnapshotBulletin:
         temp = target.parent / f".{target.name}.{uuid.uuid4().hex}.tmp"
         try:
             temp.mkdir()
-            for name in PEFT_FILES:
+            for name in manifest["files"]:
                 shutil.copy2(source / name, temp / name)
             (temp / _MANIFEST).write_text(
                 json.dumps(manifest, sort_keys=True, separators=(",", ":")),
@@ -164,6 +170,8 @@ class SnapshotBulletin:
 
 def _manifest(ref: VersionRef, source: Path) -> dict[str, Any]:
     files = {name: _file_manifest(source / name) for name in PEFT_FILES}
+    if (source / PARAMETRIZATION_FILE).is_file():
+        files[PARAMETRIZATION_FILE] = _file_manifest(source / PARAMETRIZATION_FILE)
     return {"ref": ref.identity, "files": files}
 
 

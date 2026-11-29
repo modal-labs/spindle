@@ -1098,7 +1098,8 @@ def test_stock_sdk_checkpoint_archive(tmp_path: Path, sampler: bool) -> None:
     source.mkdir(parents=True)
     (source / "metadata.json").write_text("{}")
     config = b'{"peft_type":"LORA","r":1}'
-    weights = save({"layer.lora_A.weight": np.array([[1]], dtype=np.float32)})
+    tensor = "base_model.model.model.layers.0.mlp.experts.0.gate_proj.lora_A.weight"
+    weights = save({tensor: np.array([[1]], dtype=np.float32)})
     (source / "adapter_config.json").write_bytes(config)
     (source / "adapter_model.safetensors").write_bytes(weights)
     (source / "optimizer.pt").write_bytes(b"training state")
@@ -1191,13 +1192,14 @@ def test_stock_sdk_checkpoint_archive(tmp_path: Path, sampler: bool) -> None:
             source.mkdir()
             (source / "metadata.json").write_text("{}")
             (source / "adapter_config.json").write_bytes(config)
-            (source / "adapter_model.safetensors").write_bytes(b"replacement")
+            updated = save({tensor: np.array([[2]], dtype=np.float32)})
+            (source / "adapter_model.safetensors").write_bytes(updated)
             replacement = sdk.get_checkpoint_archive_url_from_tinker_path(
                 f"tinker://{run}/{kind}/save"
             ).result(timeout=30)
             assert replacement.url != ticket.url
             assert httpx.get(ticket.url).status_code == 404
-            assert b"replacement" in httpx.get(replacement.url).content
+            assert updated in httpx.get(replacement.url).content
             sdk.delete_checkpoint_from_tinker_path(
                 f"tinker://{run}/{kind}/save"
             ).result(timeout=30)
