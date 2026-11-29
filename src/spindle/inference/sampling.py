@@ -43,6 +43,7 @@ REMOVED_REPLAY_FLAGS = (
 )
 WEIGHT_VERSION_START_HEADER = "x-spindle-weight-version-start"
 WEIGHT_VERSION_END_HEADER = "x-spindle-weight-version-end"
+ACCEPT_VERSION_HEADERS_HEADER = "x-spindle-accept-version-headers"
 
 
 def keepalive_transport(**kwargs: Any) -> httpx.AsyncHTTPTransport:
@@ -332,7 +333,11 @@ async def _sample_one(
         modal_session_id = routing_session_id
         if reroute_attempt:
             modal_session_id = f"{routing_session_id}:retry-{reroute_attempt}"
-        headers = {**(base_headers or {}), "Modal-Session-ID": modal_session_id}
+        headers = {
+            **(base_headers or {}),
+            "Modal-Session-ID": modal_session_id,
+            ACCEPT_VERSION_HEADERS_HEADER: "1",
+        }
         if model_id is not None:
             constrain_request(
                 body,
