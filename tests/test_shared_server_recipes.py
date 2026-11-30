@@ -2,7 +2,9 @@ from pathlib import Path
 
 from spindle.deployment_cli import compile_configs
 
-RECIPES = sorted((Path(__file__).parents[1] / "examples/shared-server/recipes").glob("*.py"))
+RECIPES = sorted(
+    (Path(__file__).parents[1] / "examples/shared-server/recipes").glob("*.py")
+)
 
 
 def test_every_shared_server_recipe_compiles() -> None:
