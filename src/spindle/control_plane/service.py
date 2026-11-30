@@ -196,6 +196,15 @@ class ModelCreation:
     created: bool
 
 
+def _checkpoint_parts(path: str) -> tuple[str, str]:
+    parts = path.removeprefix("tinker://").split("/")
+    if not path.startswith("tinker://") or len(parts) != 3 or parts[1] != "weights":
+        raise ValueError(f"invalid checkpoint path: {path}")
+    run = path_component(parts[0], "training_run_id")
+    name = path_component(parts[2], "checkpoint name")
+    return run, name
+
+
 class ControlPlane:
     def __init__(
         self,
@@ -689,20 +698,12 @@ class ControlPlane:
         entry = await self.checkpoint(training_run_id, checkpoint_id)
         await self.delete_checkpoint(str(entry["path"]))
 
-    def _checkpoint_parts(self, path: str) -> tuple[str, str]:
-        parts = path.removeprefix("tinker://").split("/")
-        if not path.startswith("tinker://") or len(parts) != 3 or parts[1] != "weights":
-            raise ValueError(f"invalid checkpoint path: {path}")
-        run = path_component(parts[0], "training_run_id")
-        name = path_component(parts[2], "checkpoint name")
-        return run, name
-
     def resolve_checkpoint_path(self, path: str) -> str:
-        run, name = self._checkpoint_parts(path)
+        run, name = _checkpoint_parts(path)
         return f"{self.checkpoint_root}/{name}/{run}"
 
     async def authorize_checkpoint_path(self, path: str) -> str:
-        run, name = self._checkpoint_parts(path)
+        run, name = _checkpoint_parts(path)
         resolved = f"{self.checkpoint_root}/{name}/{run}"
         metadata: Mapping[str, object] | None = None
         if self.read_checkpoint_metadata is not None:
@@ -723,7 +724,7 @@ class ControlPlane:
     async def checkpoint_metadata(self, path: str) -> dict[str, object]:
         if self.read_checkpoint_metadata is None:
             raise RecordUnavailable("checkpoint", path, "metadata unavailable")
-        run, _ = self._checkpoint_parts(path)
+        run, _ = _checkpoint_parts(path)
         resolved = self.resolve_checkpoint_path(path)
         try:
             metadata = dict(await self.read_checkpoint_metadata(resolved))

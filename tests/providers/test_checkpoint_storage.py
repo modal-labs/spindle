@@ -253,6 +253,11 @@ def test_modal_frontends_download_archives_without_a_trainer(
         store = InMemoryKeyValueStore({"checkpoint_owner:run": True})
         monkeypatch.setattr(frontend, "shared_kv", lambda: store)
         monkeypatch.setattr(checkpoint_exports, "shared_kv", lambda: store)
+        monkeypatch.setattr(
+            checkpoint_exports,
+            "deployment_kv",
+            lambda: SimpleNamespace(read=lambda _key: None),
+        )
         monkeypatch.setattr("spindle.providers.modal.kv.current_app_id", lambda: "test")
         monkeypatch.setattr(modal.Volume, "reload", Mock(aio=AsyncMock()))
         monkeypatch.setattr(modal.Volume, "commit", Mock())
