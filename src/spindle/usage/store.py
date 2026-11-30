@@ -90,6 +90,12 @@ class DirectorySink:
             if self._write_file(path, json.dumps({"labels": dict(labels)})):
                 self._commit_or_remove([path])
 
+    def has_model(self, model_id: str) -> bool:
+        with self._lock:
+            if self._reload is not None:
+                self._reload()
+            return (self.root / "models" / f"{model_id}.json").is_file()
+
     def put_model(self, training_model_id: str, session_id: str) -> None:
         path = self.root / "models" / f"{training_model_id}.json"
         with self._lock:

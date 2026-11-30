@@ -1,22 +1,40 @@
 import asyncio
+import json
+import shutil
 import threading
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
+import numpy as np
 import pytest
+import tinker
 import zstandard
+from safetensors.numpy import save
+from stitch.types import VersionRef
+from tinker.cli.commands import checkpoint as tinker_checkpoint
 from tinker.proto.response_conv import deserialize_forward_backward_output
 
 import spindle
 from spindle.control_plane import ControlPlane, create_control_plane_app
 from spindle.control_plane import http as control_http
+from spindle.control_plane.archive_download import (
+    ARCHIVE_ROUTE,
+    archive_download_app,
+    signed_archive,
+)
+from spindle.control_plane.records import SamplerArtifactRecord
 from spindle.control_plane.service import FutureResolution, FutureResolutionStatus
+from spindle.inference.bulletin import SnapshotBulletin
 from spindle.proto import tinker_public_pb2
 from spindle.providers.local import (
     InMemoryKeyValueStore,
     LocalEnginePlatform,
 )
-from tests.support import EchoExecutor
+from spindle.providers.modal.checkpoint_storage import ModalCheckpointStorage
+from spindle.providers.modal.sampler_storage import ModalSamplerStorage
+from tests.support import EchoExecutor, serve
 
 BASE_MODEL = "Qwen/Qwen3-8B"
 DEFINITION = "qwen3_8b"
@@ -1053,3 +1071,394 @@ def test_error_responses_are_not_compressed_by_the_proxy(
     assert response.status_code == status
     assert response.headers["content-encoding"] == "identity"
     assert int(response.headers["content-length"]) == len(response.content)
+
+
+@pytest.mark.parametrize("sampler", [False, True], ids=["training", "named-sampler"])
+def test_stock_sdk_checkpoint_archive(tmp_path: Path, sampler: bool) -> None:
+    checkpoints = ModalCheckpointStorage(Mock(), str(tmp_path / "checkpoints"))
+    bulletin = tmp_path / "bulletin"
+    snapshots = ModalSamplerStorage(Mock(), str(bulletin))
+    now = 1_800_000_000
+    plane = ControlPlane(
+        InMemoryKeyValueStore(),
+        LocalEnginePlatform(DEFINITION, EchoExecutor),
+        clock=lambda: now,
+        checkpoint_root=checkpoints.root,
+        bulletin_root=str(bulletin),
+        read_checkpoint_metadata=checkpoints.read_metadata,
+        read_sampler_artifact=snapshots.read,
+        list_checkpoints=checkpoints.list,
+        delete_checkpoint=checkpoints.delete,
+        owner="frontend-a",
+        record_checkpoint_owner=checkpoints.record_owner,
+        owns_checkpoint=checkpoints.owns,
+        checkpoint_has_owner=checkpoints.has_any_owner,
+    )
+    key = "tml-archive-test"
+    session = asyncio.run(plane.create_session())
+    model = asyncio.run(
+        plane.create_model(
+            session_id=session.session_id,
+            model_seq_id=0,
+            definition_id=DEFINITION,
+            spec={"base_model": BASE_MODEL},
+        )
+    ).model.model_id
+    source = tmp_path / "checkpoints" / "save" / model
+    source.mkdir(parents=True)
+    metadata = {
+        "schema_version": 1,
+        "base_model": BASE_MODEL,
+        "engine_definition_id": DEFINITION,
+        "parameterization": {"type": "lora"},
+        "lora_config": {"rank": 1},
+    }
+    (source / "metadata.json").write_text(json.dumps(metadata))
+    config = json.dumps(
+        {
+            "peft_type": "LORA",
+            "r": 1,
+            "lora_alpha": 2,
+            "target_modules": ["gate_proj"],
+        }
+    ).encode()
+    tensor_a = "base_model.model.model.layers.0.mlp.experts.0.gate_proj.lora_A.weight"
+    tensor_b = "base_model.model.model.layers.0.mlp.experts.0.gate_proj.lora_B.weight"
+    weights = save(
+        {
+            tensor_a: np.array([[1, 2]], dtype=np.float32),
+            tensor_b: np.array([[3], [4]], dtype=np.float32),
+        }
+    )
+    (source / "adapter_config.json").write_bytes(config)
+    (source / "adapter_model.safetensors").write_bytes(weights)
+    (source / "optimizer.pt").write_bytes(b"training state")
+
+    run, kind = model, "weights"
+    if sampler:
+        run, kind = f"{model}:train:0", "sampler_weights"
+        board = SnapshotBulletin(bulletin)
+        board.publish(VersionRef(model, 3), source)
+        (source / "adapter_model.safetensors").write_bytes(b"new version")
+        board.publish(VersionRef(model, 4), source)
+        asyncio.run(
+            snapshots.write(
+                SamplerArtifactRecord(
+                    model_path=f"tinker://{run}/{kind}/save",
+                    model_id=model,
+                    base_model=BASE_MODEL,
+                    engine_definition_id=DEFINITION,
+                    owner="frontend-a",
+                    export_seq_id=1,
+                    publish_version=3,
+                    created_at=now,
+                    expires_at=now + 60,
+                )
+            )
+        )
+    endpoint = f"/api/v1/training_runs/{run}/checkpoints/{kind}/save/archive"
+    with serve(create_control_plane_app(plane, DEFINITIONS)) as unsigned:
+        assert httpx.get(unsigned + endpoint).status_code == 403
+    app = create_control_plane_app(plane, DEFINITIONS, api_key=key)
+    with serve(app) as base:
+        assert (
+            httpx.get(base + endpoint, headers={"X-API-Key": "wrong"}).status_code
+            == 401
+        )
+        sdk = tinker.ServiceClient(base_url=base, api_key=key).create_rest_client()
+        if not hasattr(sdk, "get_checkpoint_archive_url_from_tinker_path"):
+            pytest.skip("This SDK release does not expose archive downloads")
+        ticket = sdk.get_checkpoint_archive_url_from_tinker_path(
+            f"tinker://{run}/{kind}/save"
+        ).result(timeout=30)
+        assert ticket.expires.timestamp() == now + (60 if sampler else 900)
+        assert httpx.get(ticket.url + "0").status_code == 403
+        archive = tmp_path / "checkpoint.tar"
+        tinker_checkpoint._download_checkpoint_archive(
+            ticket.url, archive_path=archive, show_progress=False, format="json"
+        )
+        extracted = tmp_path / "extracted"
+        tinker_checkpoint._safe_extract_tar(
+            archive, extracted, show_progress=False, format="json"
+        )
+        assert {p.name: p.read_bytes() for p in extracted.iterdir()} == {
+            "adapter_config.json": config,
+            "adapter_model.safetensors": weights,
+            "checkpoint_complete": b"",
+        }
+        head = httpx.head(ticket.url)
+        assert head.status_code == 200 and not head.content
+        assert int(head.headers["content-length"]) == archive.stat().st_size
+        partial = httpx.get(ticket.url, headers={"Range": "bytes=501-520"})
+        assert partial.status_code == 206
+        assert (
+            partial.headers["content-range"]
+            == f"bytes 501-520/{archive.stat().st_size}"
+        )
+        assert partial.content == archive.read_bytes()[501:521]
+        assert (
+            httpx.get(ticket.url, headers={"Range": "bytes=999999-"}).status_code == 416
+        )
+        # A valid API key for another frontend cannot list, read, restore, delete, or export from shared volumes.
+        other = ControlPlane(
+            InMemoryKeyValueStore(),
+            plane.engines,
+            clock=lambda: now,
+            checkpoint_root=checkpoints.root,
+            read_checkpoint_metadata=checkpoints.read_metadata,
+            read_sampler_artifact=snapshots.read,
+            list_checkpoints=checkpoints.list,
+            delete_checkpoint=checkpoints.delete,
+            bulletin_root=str(bulletin),
+            owner="frontend-b",
+            record_checkpoint_owner=checkpoints.record_owner,
+            owns_checkpoint=checkpoints.owns,
+            checkpoint_has_owner=checkpoints.has_any_owner,
+        )
+        other_session = asyncio.run(other.create_session())
+        other_model = asyncio.run(
+            other.create_model(
+                session_id=other_session.session_id,
+                model_seq_id=0,
+                definition_id=DEFINITION,
+                spec={"base_model": BASE_MODEL},
+            )
+        ).model.model_id
+        asyncio.run(other.retrieve(f"{other_model}:0"))
+        other_headers = {"X-API-Key": "tml-other"}
+        with serve(
+            create_control_plane_app(other, DEFINITIONS, api_key="tml-other")
+        ) as other_base:
+            assert (
+                httpx.get(
+                    other_base + "/api/v1/training_runs", headers=other_headers
+                ).json()["training_runs"]
+                == []
+            )
+            assert (
+                httpx.get(
+                    other_base + f"/api/v1/training_runs/{model}", headers=other_headers
+                ).status_code
+                == 404
+            )
+            assert (
+                httpx.get(
+                    other_base + f"/api/v1/training_runs/{model}/checkpoints",
+                    headers=other_headers,
+                ).json()["checkpoints"]
+                == []
+            )
+            assert (
+                httpx.post(
+                    other_base + "/api/v1/weights_info",
+                    json={"tinker_path": f"tinker://{model}/weights/save"},
+                    headers=other_headers,
+                ).status_code
+                == 404
+            )
+            assert (
+                httpx.post(
+                    other_base + "/api/v1/load_weights",
+                    json={
+                        "session_id": other_session.session_id,
+                        "model_seq_id": 1,
+                        "path": f"tinker://{model}/weights/save",
+                    },
+                    headers=other_headers,
+                ).status_code
+                == 404
+            )
+            assert (
+                httpx.post(
+                    other_base + "/api/v1/load_weights",
+                    json={
+                        "model_id": other_model,
+                        "seq_id": 1,
+                        "path": f"tinker://{model}/weights/save",
+                    },
+                    headers=other_headers,
+                ).status_code
+                == 404
+            )
+            assert (
+                httpx.delete(
+                    other_base
+                    + f"/api/v1/training_runs/{model}/checkpoints/weights/save",
+                    headers=other_headers,
+                ).status_code
+                == 404
+            )
+            assert source.exists()
+            assert (
+                httpx.get(other_base + endpoint, headers=other_headers).status_code
+                == 404
+            )
+            if sampler:
+                assert (
+                    httpx.post(
+                        other_base + "/api/v1/create_sampling_session",
+                        json={
+                            "session_id": other_session.session_id,
+                            "sampling_session_seq_id": 0,
+                            "model_path": f"tinker://{run}/{kind}/save",
+                        },
+                        headers=other_headers,
+                    ).status_code
+                    == 404
+                )
+
+        if not sampler:
+            shutil.rmtree(source)
+            source.mkdir()
+            (source / "metadata.json").write_text(json.dumps(metadata))
+            (source / "adapter_config.json").write_bytes(config)
+            updated = save(
+                {
+                    tensor_a: np.array([[2, 3]], dtype=np.float32),
+                    tensor_b: np.array([[4], [5]], dtype=np.float32),
+                }
+            )
+            (source / "adapter_model.safetensors").write_bytes(updated)
+            replacement = sdk.get_checkpoint_archive_url_from_tinker_path(
+                f"tinker://{run}/{kind}/save"
+            ).result(timeout=30)
+            assert replacement.url != ticket.url
+            assert httpx.get(ticket.url).status_code == 404
+            assert updated in httpx.get(replacement.url).content
+            sdk.delete_checkpoint_from_tinker_path(
+                f"tinker://{run}/{kind}/save"
+            ).result(timeout=30)
+            assert httpx.get(replacement.url).status_code == 404
+            assert (
+                httpx.get(base + endpoint, headers={"X-API-Key": key}).status_code
+                == 404
+            )
+        now = int(ticket.expires.timestamp())
+        assert httpx.get(ticket.url).status_code == 410
+
+
+def test_archive_download_rejects_symlink_swap_and_malformed_tokens(
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        root = tmp_path / "checkpoints"
+        archive_dir = root / "save" / "run" / ".spindle-archives"
+        archive_dir.mkdir(parents=True)
+        tar_path = archive_dir / "peft-pax-v2-abc.tar"
+        tar_path.write_bytes(b"legitimate-tar")
+        secret = tmp_path / "secret.txt"
+        secret.write_bytes(b"TOP_SECRET_DATA")
+
+        kv_gets = 0
+        inner_kv = InMemoryKeyValueStore()
+
+        class CountingKV(InMemoryKeyValueStore):
+            async def get(self, key: str):
+                nonlocal kv_gets
+                kv_gets += 1
+                return await inner_kv.get(key)
+
+        ticket = await signed_archive(
+            inner_kv, tar_path, expires=2_000_000_000, base_url="http://downloads"
+        )
+        token = ticket["url"].rsplit("/", 1)[1]
+        app = archive_download_app(
+            CountingKV, clock=lambda: 1_900_000_000.0, allowed_roots=(root,)
+        )
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://downloads"
+        ) as client:
+            # Malformed tokens are rejected before touching KV.
+            for bad in ("nodot", ".deadbeef", "abc.short", f"abc.{'z' * 64}"):
+                assert (await client.get(f"/{bad}")).status_code == 403
+            assert kv_gets == 0
+
+            # Valid file streams normally.
+            ok = await client.get(f"/{token}")
+            assert ok.status_code == 200 and ok.content == b"legitimate-tar"
+
+            # Replacing the target file with a symlink fails with 404 (never serves secret).
+            tar_path.unlink()
+            tar_path.symlink_to(secret)
+            swapped = await client.get(f"/{token}")
+            assert swapped.status_code == 404
+            assert b"TOP_SECRET_DATA" not in swapped.content
+
+            # Replacing .spindle-archives with a symlinked directory also fails with 404.
+            outside = tmp_path / "outside"
+            outside.mkdir()
+            (outside / tar_path.name).write_bytes(b"OUTSIDE_DATA")
+            shutil.rmtree(archive_dir)
+            archive_dir.symlink_to(outside)
+            dir_swapped = await client.get(f"/{token}")
+            assert dir_swapped.status_code == 404
+            assert b"OUTSIDE_DATA" not in dir_swapped.content
+
+            # Token pointing outside allowed_roots is rejected with 403.
+            outside_archives = tmp_path / "other" / ".spindle-archives"
+            outside_archives.mkdir(parents=True)
+            outside_tar = outside_archives / "peft-pax-v2-xyz.tar"
+            outside_tar.write_bytes(b"nope")
+            outside_ticket = await signed_archive(
+                inner_kv,
+                outside_tar,
+                expires=2_000_000_000,
+                base_url="http://downloads",
+            )
+            outside_token = outside_ticket["url"].removeprefix(
+                f"http://downloads{ARCHIVE_ROUTE}/"
+            )
+            assert (await client.get(f"/{outside_token}")).status_code == 403
+
+    asyncio.run(run())
+
+
+def test_archive_endpoint_rejects_incomplete_adapter_and_post_export_delete(
+    tmp_path: Path,
+) -> None:
+    checkpoints = ModalCheckpointStorage(Mock(), str(tmp_path / "checkpoints"))
+    now = 1_800_000_000
+    plane = ControlPlane(
+        InMemoryKeyValueStore(),
+        LocalEnginePlatform(DEFINITION, EchoExecutor),
+        clock=lambda: now,
+        checkpoint_root=checkpoints.root,
+        read_checkpoint_metadata=checkpoints.read_metadata,
+        list_checkpoints=checkpoints.list,
+        delete_checkpoint=checkpoints.delete,
+    )
+    session = asyncio.run(plane.create_session())
+    model = asyncio.run(
+        plane.create_model(
+            session_id=session.session_id,
+            model_seq_id=0,
+            definition_id=DEFINITION,
+            spec={"base_model": BASE_MODEL},
+        )
+    ).model.model_id
+    source = tmp_path / "checkpoints" / "save" / model
+    source.mkdir(parents=True)
+    (source / "metadata.json").write_text("{}")
+    # Incomplete one-sided adapter (no lora_B, missing lora_alpha/target_modules) must be rejected.
+    (source / "adapter_config.json").write_text('{"peft_type":"LORA","r":1}')
+    (source / "adapter_model.safetensors").write_bytes(
+        save(
+            {"base_model.model.layer.lora_A.weight": np.ones((1, 2), dtype=np.float32)}
+        )
+    )
+    key = "tml-archive-test"
+    endpoint = f"/api/v1/training_runs/{model}/checkpoints/weights/save/archive"
+    with serve(create_control_plane_app(plane, DEFINITIONS, api_key=key)) as base:
+        rejected = httpx.get(base + endpoint, headers={"X-API-Key": key})
+        assert rejected.status_code == 400
+
+    # If the checkpoint disappears while export_archive is running, no download URL is signed.
+    async def export_then_delete(_source) -> Path:
+        shutil.rmtree(source)
+        return source / ".spindle-archives" / "peft-pax-v2-orphan.tar"
+
+    plane.export_archive = export_then_delete
+    with serve(create_control_plane_app(plane, DEFINITIONS, api_key=key)) as base:
+        missing = httpx.get(base + endpoint, headers={"X-API-Key": key})
+        assert missing.status_code == 404

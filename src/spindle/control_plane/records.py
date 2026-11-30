@@ -111,6 +111,7 @@ class SamplerArtifactRecord(DurableRecord):
     export_seq_id: int = Field(gt=0)
     base_model: NonEmptyString
     engine_definition_id: Identifier | None = None
+    owner: NonEmptyString | None = None
     publish_version: PublishVersion
     created_at: Timestamp
     expires_at: Timestamp | None = None

@@ -5,6 +5,7 @@ import pytest
 from stitch.types import PointerRewind, VersionRef
 
 from spindle.inference.bulletin import (
+    PARAMETRIZATION_FILE,
     ImmutableSnapshotError,
     SnapshotBulletin,
 )
@@ -28,6 +29,7 @@ def test_publish_is_immutable_monotonic_and_historical(tmp_path):
 
     assert board.publish(v1, source1)
     assert board.publish(v2, source2)
+    (source1 / PARAMETRIZATION_FILE).write_text("{}")
     assert not board.publish(v1, source1)
     assert board.read_latest("run-a") == v2
     assert (
@@ -77,13 +79,16 @@ def test_publish_retries_commit(tmp_path):
     assert attempts == 2
 
 
-def test_resolve_rejects_corrupted_snapshot(tmp_path):
+@pytest.mark.parametrize(
+    "corrupted", ["adapter_model.safetensors", PARAMETRIZATION_FILE]
+)
+def test_resolve_rejects_corrupted_snapshot(tmp_path, corrupted):
     board = SnapshotBulletin(tmp_path / "model")
     ref = VersionRef("run-a", 1)
-    board.publish(ref, export(tmp_path, "source", b"one"))
-    board.snapshot_dir(ref).joinpath("adapter_model.safetensors").write_bytes(
-        b"corrupted"
-    )
+    source = export(tmp_path, "source", b"one")
+    (source / PARAMETRIZATION_FILE).write_text("{}")
+    board.publish(ref, source)
+    board.snapshot_dir(ref).joinpath(corrupted).write_bytes(b"corrupted")
 
     with pytest.raises(FileNotFoundError):
         board.resolve(ref)

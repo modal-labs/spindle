@@ -8,7 +8,6 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import datetime
-from pathlib import PurePosixPath
 from typing import Any
 
 import httpx
@@ -38,6 +37,7 @@ from spindle.telemetry.trainer import CommandMiddleware
 from spindle.usage import DirectorySink, TooMuchUsage, billing_usage, usage_window
 from spindle.version import __version__, source_commit
 
+from .archive_download import ARCHIVE_ROUTE, archive_download_app, signed_archive
 from .deployments import (
     DeploymentConflict,
     DeploymentNotFound,
@@ -237,7 +237,7 @@ def create_control_plane_app(
     *,
     api_key: str | None = None,
     retrieve_window: float = 30.0,
-    checkpoint_volume: str = "spindle-checkpoints",
+    archive_base_url: Callable[[], Awaitable[str | None]] | None = None,
     apps_status: Callable[[Routable], Awaitable[dict[str, str]]] | None = None,
     deploy_apps: Callable[[Routable], Awaitable[None]] | None = None,
     stop_apps: Callable[[Routable], Awaitable[None]] | None = None,
@@ -698,6 +698,8 @@ def create_control_plane_app(
                 f"cp.{kind.value}.received", model_id=body.model_id, seq_id=body.seq_id
             )
             engine = await control_plane.engine_for(body.model_id)
+            if kind == OperationKind.SAVE_WEIGHTS:
+                await control_plane.record_model_owner(body.model_id)
             request_id = await submit_json_operation(
                 engine,
                 kind,
@@ -741,7 +743,7 @@ def create_control_plane_app(
         if body.model_id is None or body.seq_id is None:
             raise ValueError("model_id and seq_id are required")
         engine = await control_plane.engine_for(body.model_id)
-        body.path = control_plane.resolve_checkpoint_path(body.path)
+        body.path = await control_plane.authorize_checkpoint_path(body.path)
         request_id = await engine.load_weights(
             body.model_dump(mode="json", exclude_none=True)
         )
@@ -902,17 +904,35 @@ def create_control_plane_app(
         "/api/v1/training_runs/{training_run_id}/checkpoints/{checkpoint_id:path}/archive"
     )
     async def get_checkpoint_archive_url(
-        training_run_id: str, checkpoint_id: str
-    ) -> None:
-        entry = await control_plane.checkpoint(training_run_id, checkpoint_id)
-        relative = PurePosixPath(str(entry["path"])).relative_to(
-            control_plane.checkpoint_root
-        )
-        raise HTTPException(
-            status_code=405,
-            detail=(
-                "archive downloads are not served; copy the checkpoint directly with "
-                f"`modal volume get {checkpoint_volume} /{relative} <dest>`"
+        training_run_id: str, checkpoint_id: str, request: Request
+    ) -> dict[str, object]:
+        if not api_key:
+            raise HTTPException(403, "Configure an API key to issue archive URLs")
+        try:
+            path, expires = await control_plane.checkpoint_archive(
+                training_run_id, checkpoint_id
+            )
+        except TimeoutError:
+            raise HTTPException(503, "Checkpoint archive is being prepared") from None
+        base = await archive_base_url() if archive_base_url else str(request.base_url)
+        if not base:
+            raise HTTPException(503, "Archive download endpoint unavailable")
+        return await signed_archive(control_plane.kv, path, expires, base)
+
+    if archive_base_url is None:
+        app.mount(
+            ARCHIVE_ROUTE,
+            archive_download_app(
+                lambda: control_plane.kv,
+                clock=lambda: control_plane.clock(),
+                allowed_roots=lambda: [
+                    root
+                    for root in (
+                        getattr(control_plane, "checkpoint_root", None),
+                        getattr(control_plane, "bulletin_root", None),
+                    )
+                    if root is not None
+                ],
             ),
         )
 

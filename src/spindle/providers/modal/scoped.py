@@ -31,7 +31,12 @@ from spindle.providers.modal.scoped_pool import set_minimum
 from spindle.telemetry.otlp import sample_trace
 
 from .app_tags import app_tags
-from .checkpoint_storage import ModalCheckpointStorage
+from .checkpoint_exports import (
+    export_with,
+    register_download_endpoint,
+    register_export_worker,
+)
+from .checkpoint_storage import CHECKPOINT_VOLUME_NAME, ModalCheckpointStorage
 from .engines import ModalEnginePlatform
 from .fft_pool import proxy_auth_headers
 from .image_dependencies import CORE_PACKAGES, STITCH_PACKAGE, TINKER_PACKAGE
@@ -174,6 +179,15 @@ def build_app(
     checkpoints = modal.Volume.from_name(
         checkpoint_volume_name, create_if_missing=True, version=2
     )
+    archive_volumes = {"/checkpoints": checkpoints, "/bulletin": bulletin}
+    archive_worker = register_export_worker(
+        app,
+        {**archive_volumes, "/assets": assets},
+        asset_path=engine.training.hf_checkpoint,
+        base_model=engine.model,
+        revision=engine.revision,
+    )
+    archive_downloads = register_download_endpoint(app, image, archive_volumes)
     telemetry_secrets = [telemetry_secret] if telemetry_secret is not None else []
     api_secret = modal.Secret.from_dict({"TINKER_API_KEY": api_key})
 
@@ -451,9 +465,18 @@ def build_app(
             read_checkpoint_metadata=storage.read_metadata,
             read_sampler_artifact=sampler_storage.read,
             write_sampler_artifact=sampler_storage.write,
+            export_archive=lambda source: export_with(archive_worker, source),
             list_checkpoints=storage.list,
             delete_checkpoint=storage.delete,
             checkpoint_root=storage.root,
+            bulletin_root=sampler_storage.root,
+            owner=name,
+            record_checkpoint_owner=storage.record_owner,
+            owns_checkpoint=storage.owns,
+            checkpoint_has_owner=storage.has_any_owner,
+            allow_unowned_checkpoints=(
+                checkpoint_volume_name != CHECKPOINT_VOLUME_NAME
+            ),
         )
         definition = SimpleNamespace(
             definition_id=engine.name,
@@ -467,7 +490,7 @@ def build_app(
             plane,
             (definition,),
             api_key=os.environ["TINKER_API_KEY"],
-            checkpoint_volume=checkpoint_volume_name,
+            archive_base_url=archive_downloads.get_web_url.aio,
         )
 
     return app, api, manage, servers, prepare_assets, sampler_image

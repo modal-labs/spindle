@@ -31,6 +31,11 @@ from spindle.usage import label_keys_from_env, meter_sample, usage_window
 from spindle.version import COMMIT_ENV, deployment_tag, source_commit
 
 from .app_tags import app_tags
+from .checkpoint_exports import (
+    export_with,
+    register_download_endpoint,
+    register_export_worker,
+)
 from .checkpoint_storage import (
     CHECKPOINT_ROOT,
     ModalCheckpointStorage,
@@ -145,6 +150,24 @@ async def _delete_checkpoint(uri: str) -> None:
     ).delete(uri)
 
 
+async def _record_checkpoint_owner(owner: str, model_id: str) -> None:
+    await ModalCheckpointStorage(
+        checkpoint_volume, CHECKPOINT_ROOT, lock=CHECKPOINT_READ_LOCK
+    ).record_owner(owner, model_id)
+
+
+async def _owns_checkpoint(owner: str, model_id: str) -> bool:
+    return await ModalCheckpointStorage(
+        checkpoint_volume, CHECKPOINT_ROOT, lock=CHECKPOINT_READ_LOCK
+    ).owns(owner, model_id)
+
+
+async def _has_checkpoint_owner(model_id: str) -> bool:
+    return await ModalCheckpointStorage(
+        checkpoint_volume, CHECKPOINT_ROOT, lock=CHECKPOINT_READ_LOCK
+    ).has_any_owner(model_id)
+
+
 base_image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("git")
@@ -161,6 +184,20 @@ def _frontend_image(base):
 
 image = _frontend_image(base_image)
 sample_image = _frontend_image(with_router(base_image))
+archive_volumes = {CHECKPOINT_ROOT: checkpoint_volume, BULLETIN_ROOT: sampler_volume}
+model_assets = modal.Volume.from_name(
+    PLATFORM["storage"]["assets"],
+    create_if_missing=True,
+)
+archive_worker = register_export_worker(
+    app, {**archive_volumes, MODEL_ASSET_ROOT: model_assets}
+)
+archive_downloads = register_download_endpoint(
+    app,
+    image,
+    archive_volumes,
+    allowed_roots=lambda: (CHECKPOINT_ROOT, sampler_storage.root),
+)
 
 
 @app.function(image=image)
@@ -180,10 +217,6 @@ async def deployed_pools():
     ]
 
 
-model_assets = modal.Volume.from_name(
-    PLATFORM["storage"]["assets"],
-    create_if_missing=True,
-)
 API_SECRET_NAME = PLATFORM["secrets"]["api"]
 HF_SECRET_NAME = PLATFORM["secrets"]["huggingface"]
 proxy_secret = modal.Secret.from_name(
@@ -826,15 +859,21 @@ def _plane():
         read_checkpoint_metadata=_read_checkpoint_metadata,
         read_sampler_artifact=sampler_storage.read,
         write_sampler_artifact=sampler_storage.write,
+        export_archive=lambda source: export_with(archive_worker, source),
         list_checkpoints=_list_checkpoints,
         delete_checkpoint=_delete_checkpoint,
         checkpoint_root=CHECKPOINT_ROOT,
+        bulletin_root=sampler_storage.root,
         reconcile_trainers=kick_trainers,
         # Every Modal recipe autoscales; this also covers recipes added after startup.
         trainer_autoscaling=lambda _: True,
         trainer_slots=trainer_slots,
         trainer_gpu_wait=gpu_wait(_trainer_function, _trainer_gpus),
         usage=SessionUsageWriter(usage_sink(APP_NAME), label_keys_from_env()),
+        owner=APP_NAME,
+        record_checkpoint_owner=_record_checkpoint_owner,
+        owns_checkpoint=_owns_checkpoint,
+        checkpoint_has_owner=_has_checkpoint_owner,
     )
 
 
@@ -862,7 +901,7 @@ def server():
         _plane(),
         DEPLOYMENTS,
         api_key=os.environ["TINKER_API_KEY"],
-        checkpoint_volume=CHECKPOINT_VOLUME_NAME,
+        archive_base_url=archive_downloads.get_web_url.aio,
         apps_status=_apps_status,
         deploy_apps=_start_app_deploy,
         stop_apps=_stop_apps,

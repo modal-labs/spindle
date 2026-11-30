@@ -305,6 +305,9 @@ class MilesCommandBackend(Backend):
         metadata = {
             "schema_version": 1,
             "checkpoint_format": self.runtime.checkpoint_format,
+            "asset_path": self.config.hf_checkpoint,
+            "capture_id": snapshot_id,
+            "lora_dropout": self.config.lora_dropout,
             "backend": "miles",
             "miles_revision": self.runtime.revision,
             "base_model": self.base_model,
