@@ -260,14 +260,14 @@ def build_trainer_app(
     rdma = recipe.trainer_nodes > 1 or recipe.trainer_rdma
     if rdma:
         trainer = modal.clustered(size=recipe.trainer_nodes, rdma=True)(trainer)
-    trainer_image = (
-        image if image is not None else image_for(recipe.backend, recipe.trainer_image)
-    )
-    volumes = volumes_for(platform)
     trainer = app.function(
         name="trainer",
         serialized=True,
-        image=trainer_image,
+        image=(
+            image
+            if image is not None
+            else image_for(recipe.backend, recipe.trainer_image)
+        ),
         gpu=gpu_request(recipe.trainer_gpu, recipe.trainer_gpus_per_node),
         region=platform["modal"]["region"],
         cpu=recipe.trainer_cpu,
@@ -277,7 +277,7 @@ def build_trainer_app(
         max_containers=None,
         min_containers=0,
         single_use_containers=True,
-        volumes={**volumes},
+        volumes={**volumes_for(platform)},
         secrets=secrets_for(platform, training=True),
         env={**env},
         experimental_options=trainer_experimental_options(rdma, platform),

@@ -228,6 +228,11 @@ class ControlPlane:
         trainer_gpu_wait: Callable[[str], Awaitable[str | None]] | None = None,
         trainer_slots: Callable[[str], int | None] = lambda _: None,
         usage: SessionUsageWriter | None = None,
+        owner: str | None = None,
+        record_checkpoint_owner: Callable[[str, str], Awaitable[None]] | None = None,
+        owns_checkpoint: Callable[[str, str], Awaitable[bool]] | None = None,
+        checkpoint_has_owner: Callable[[str], Awaitable[bool]] | None = None,
+        allow_unowned_checkpoints: bool = False,
     ) -> None:
         self.kv = kv
         self.engines = engines
@@ -253,6 +258,11 @@ class ControlPlane:
         self.trainer_gpu_wait = trainer_gpu_wait
         self.trainer_slots = trainer_slots
         self.usage = usage
+        self.owner = owner
+        self.record_checkpoint_owner = record_checkpoint_owner
+        self.owns_checkpoint = owns_checkpoint
+        self.checkpoint_has_owner = checkpoint_has_owner
+        self.allow_unowned_checkpoints = allow_unowned_checkpoints
         self._queue = SharedSnapshot(
             lambda _: read_queues(self.kv, self.engines),
             lambda: self.clock(),
@@ -363,6 +373,7 @@ class ControlPlane:
         )
         model = ModelRecord.model_validate(model_insert.value)
         if model_insert.created:
+            await self.record_model_owner(model.model_id)
             if self.usage is not None:
                 self.usage.model_used(model.model_id, session_id)
             await asyncio.gather(
@@ -386,6 +397,81 @@ class ControlPlane:
             inserted.created,
         )
 
+    async def record_model_owner(self, model_id: str) -> None:
+        await self.kv.put(checkpoint_owner_key(model_id), True)
+        if self.owner is not None and self.record_checkpoint_owner is not None:
+            await self.record_checkpoint_owner(self.owner, model_id)
+
+    async def _owns_model(
+        self,
+        model_id: str,
+        *,
+        metadata: Mapping[str, object] | None = None,
+        artifact: SamplerArtifactRecord | None = None,
+        require_owner: bool = False,
+    ) -> bool:
+        # Explicit owner stamped on metadata or sampler artifact is authoritative.
+        if artifact is not None and artifact.owner is not None:
+            return self.owner is not None and artifact.owner == self.owner
+        if metadata is not None:
+            stamped = metadata.get("owner")
+            if isinstance(stamped, str) and stamped:
+                return self.owner is not None and stamped == self.owner
+        if await self.kv.get(model_key(model_id)) is not None:
+            return True
+        if await self.kv.get(checkpoint_owner_key(model_id)):
+            return True
+        if (
+            self.owner is not None
+            and self.owns_checkpoint is not None
+            and await self.owns_checkpoint(self.owner, model_id)
+        ):
+            return True
+        if self.usage is not None and await asyncio.to_thread(
+            self.usage.sink.has_model, model_id
+        ):
+            return True
+        if require_owner:
+            return bool(
+                self.owner is not None
+                and artifact is None
+                and self.allow_unowned_checkpoints
+                and (
+                    self.checkpoint_has_owner is None
+                    or not await self.checkpoint_has_owner(model_id)
+                )
+            )
+        if self.owner is not None:
+            if artifact is None and self.allow_unowned_checkpoints:
+                return (
+                    self.checkpoint_has_owner is None
+                    or not await self.checkpoint_has_owner(model_id)
+                )
+            return False
+        if self.checkpoint_has_owner is not None and await self.checkpoint_has_owner(
+            model_id
+        ):
+            return False
+        return True
+
+    async def _authorize_model(
+        self,
+        model_id: str,
+        *,
+        kind: str = "training run",
+        key: str | None = None,
+        metadata: Mapping[str, object] | None = None,
+        artifact: SamplerArtifactRecord | None = None,
+        require_owner: bool = False,
+    ) -> None:
+        if not await self._owns_model(
+            model_id,
+            metadata=metadata,
+            artifact=artifact,
+            require_owner=require_owner,
+        ):
+            raise RecordNotFound(kind, model_id if key is None else key)
+
     async def checkpoints(
         self,
         training_run_id: str | None,
@@ -394,9 +480,24 @@ class ControlPlane:
             raise RecordUnavailable("checkpoint", "listing", "unconfigured")
         if training_run_id is not None:
             path_component(training_run_id, "training_run_id")
-        entries = [
+        raw_entries = [
             dict(entry) for entry in await self.list_checkpoints(training_run_id)
         ]
+        entries: list[dict[str, object]] = []
+        owned_without_stamp: dict[str, bool] = {}
+        for entry in raw_entries:
+            model_id = str(entry["model_id"])
+            raw_metadata = entry.get("metadata")
+            metadata = raw_metadata if isinstance(raw_metadata, Mapping) else None
+            stamped = metadata.get("owner") if metadata is not None else None
+            if isinstance(stamped, str) and stamped:
+                allowed = await self._owns_model(model_id, metadata=metadata)
+            else:
+                if model_id not in owned_without_stamp:
+                    owned_without_stamp[model_id] = await self._owns_model(model_id)
+                allowed = owned_without_stamp[model_id]
+            if allowed:
+                entries.append(entry)
         entries.sort(key=lambda entry: float(entry["time"]), reverse=True)  # ty: ignore[invalid-argument-type]
         return entries
 
@@ -411,17 +512,23 @@ class ControlPlane:
             "checkpoint", checkpoint_tinker_path(training_run_id, name)
         )
 
-    async def _authorize_archive(self, model_id: str) -> None:
-        # Volumes can be shared by frontends with different API keys.
-        if await self.kv.get(model_key(model_id)) is not None:
-            return
-        if await self.kv.get(checkpoint_owner_key(model_id)):
-            return
-        if self.usage is not None and await asyncio.to_thread(
-            self.usage.sink.has_model, model_id
-        ):
-            return
-        raise RecordNotFound("training run", model_id)
+    async def _read_archive_metadata(
+        self, directory: str, checkpoint_id: str
+    ) -> Mapping[str, object]:
+        try:
+            if self.read_checkpoint_metadata is None:
+                metadata = json.loads(
+                    await asyncio.to_thread(
+                        (Path(directory) / "metadata.json").read_bytes
+                    )
+                )
+            else:
+                metadata = await self.read_checkpoint_metadata(directory)
+        except FileNotFoundError:
+            raise RecordNotFound("checkpoint", checkpoint_id) from None
+        if not isinstance(metadata, Mapping):
+            raise ValueError("Missing checkpoint metadata")
+        return metadata
 
     async def checkpoint_archive(
         self, run: str, checkpoint_id: str
@@ -432,6 +539,8 @@ class ControlPlane:
             kind, name = "weights", checkpoint_id
         path_component(name, "checkpoint name")
         expires_at = None
+        artifact: SamplerArtifactRecord | None = None
+        directory: str | None = None
         if kind == "sampler_weights" and name != "latest":
             model_path = f"tinker://{run}/{kind}/{name}"
             artifact = await self._find_sampler_artifact(model_path)
@@ -444,7 +553,13 @@ class ControlPlane:
             ):
                 raise RecordNotFound("checkpoint", checkpoint_id)
             model_id = path_component(artifact.model_id, "model_id")
-            await self._authorize_archive(model_id)
+            await self._authorize_model(
+                model_id,
+                kind="checkpoint",
+                key=checkpoint_id,
+                artifact=artifact,
+                require_owner=True,
+            )
             expires_at = artifact.expires_at
             self._check_expiry("checkpoint", checkpoint_id, expires_at)
             ref = VersionRef(model_id, artifact.publish_version)
@@ -456,21 +571,31 @@ class ControlPlane:
                 definition_id=artifact.engine_definition_id,
             )
         elif kind == "weights":
-            await self._authorize_archive(run)
             directory = self.resolve_checkpoint_path(checkpoint_tinker_path(run, name))
-            try:
-                if self.read_checkpoint_metadata is None:
-                    metadata = json.loads(
-                        await asyncio.to_thread(
-                            (Path(directory) / "metadata.json").read_bytes
-                        )
-                    )
-                else:
-                    metadata = await self.read_checkpoint_metadata(directory)
-            except FileNotFoundError:
-                raise RecordNotFound("checkpoint", checkpoint_id) from None
-            if not isinstance(metadata, Mapping):
-                raise ValueError("Missing checkpoint metadata")
+            metadata = await self._read_archive_metadata(directory, checkpoint_id)
+            await self._authorize_model(
+                run,
+                kind="checkpoint",
+                key=checkpoint_id,
+                metadata=metadata,
+                require_owner=True,
+            )
+            saved_format = metadata.get("checkpoint_format")
+            param = metadata.get("parameterization")
+            if saved_format == "miles_torch_dist":
+                raise ValueError(
+                    "Checkpoints in the legacy miles_torch_dist format cannot be "
+                    "exported as portable PEFT archives; restore on a Miles v0.1.x "
+                    "trainer and save a sampler checkpoint with "
+                    "save_weights_for_sampler, or copy the checkpoint directly from "
+                    "the checkpoints volume."
+                )
+            if isinstance(param, Mapping) and param.get("type") == "full":
+                raise ValueError(
+                    "Full-parameter checkpoints cannot be exported as portable PEFT "
+                    "archives; copy the checkpoint directly from the checkpoints "
+                    "volume."
+                )
             definition = metadata.get("engine_definition_id")
             source = ArchiveSource(
                 directory,
@@ -488,6 +613,21 @@ class ControlPlane:
                 path = await self.export_archive(source)
         except FileNotFoundError:
             raise RecordNotFound("checkpoint", checkpoint_id) from None
+        # Re-verify the source generation still exists before signing a download URL.
+        if kind == "weights":
+            assert directory is not None
+            current = await self._read_archive_metadata(directory, checkpoint_id)
+            if fingerprint("metadata", current) != source.generation:
+                raise RecordNotFound("checkpoint", checkpoint_id)
+        else:
+            assert artifact is not None
+            current_artifact = await self._find_sampler_artifact(artifact.model_path)
+            if (
+                current_artifact is None
+                or current_artifact.model_id != artifact.model_id
+                or current_artifact.publish_version != artifact.publish_version
+            ):
+                raise RecordNotFound("checkpoint", checkpoint_id)
         self._check_expiry("checkpoint", checkpoint_id, expires_at)
         expires = self.clock() + 900
         return path, int(
@@ -549,13 +689,29 @@ class ControlPlane:
         entry = await self.checkpoint(training_run_id, checkpoint_id)
         await self.delete_checkpoint(str(entry["path"]))
 
-    def resolve_checkpoint_path(self, path: str) -> str:
+    def _checkpoint_parts(self, path: str) -> tuple[str, str]:
         parts = path.removeprefix("tinker://").split("/")
         if not path.startswith("tinker://") or len(parts) != 3 or parts[1] != "weights":
             raise ValueError(f"invalid checkpoint path: {path}")
-        path_component(parts[0], "training_run_id")
-        path_component(parts[2], "checkpoint name")
-        return f"{self.checkpoint_root}/{parts[2]}/{parts[0]}"
+        run = path_component(parts[0], "training_run_id")
+        name = path_component(parts[2], "checkpoint name")
+        return run, name
+
+    def resolve_checkpoint_path(self, path: str) -> str:
+        run, name = self._checkpoint_parts(path)
+        return f"{self.checkpoint_root}/{name}/{run}"
+
+    async def authorize_checkpoint_path(self, path: str) -> str:
+        run, name = self._checkpoint_parts(path)
+        resolved = f"{self.checkpoint_root}/{name}/{run}"
+        metadata: Mapping[str, object] | None = None
+        if self.read_checkpoint_metadata is not None:
+            try:
+                metadata = await self.read_checkpoint_metadata(resolved)
+            except FileNotFoundError:
+                pass
+        await self._authorize_model(run, kind="checkpoint", key=path, metadata=metadata)
+        return resolved
 
     def tinker_path(self, uri: str) -> str:
         parts = PurePosixPath(uri).relative_to(self.checkpoint_root).parts
@@ -567,11 +723,15 @@ class ControlPlane:
     async def checkpoint_metadata(self, path: str) -> dict[str, object]:
         if self.read_checkpoint_metadata is None:
             raise RecordUnavailable("checkpoint", path, "metadata unavailable")
-        path = self.resolve_checkpoint_path(path)
+        run, _ = self._checkpoint_parts(path)
+        resolved = self.resolve_checkpoint_path(path)
         try:
-            metadata = dict(await self.read_checkpoint_metadata(path))
+            metadata = dict(await self.read_checkpoint_metadata(resolved))
         except FileNotFoundError:
-            raise RecordNotFound("checkpoint metadata", path) from None
+            raise RecordNotFound("checkpoint metadata", resolved) from None
+        await self._authorize_model(
+            run, kind="checkpoint metadata", key=path, metadata=metadata
+        )
         schema_version = metadata.get("schema_version")
         if isinstance(schema_version, bool) or schema_version != 1:
             raise ValueError("unsupported checkpoint metadata")
@@ -859,6 +1019,12 @@ class ControlPlane:
         artifact = await self._find_sampler_artifact(model_path)
         if artifact is None:
             raise RecordNotFound("sampler artifact", model_path)
+        await self._authorize_model(
+            artifact.model_id,
+            kind="sampler artifact",
+            key=model_path,
+            artifact=artifact,
+        )
         self._check_expiry("sampler artifact", model_path, artifact.expires_at)
         return artifact
 
@@ -1254,6 +1420,7 @@ class ControlPlane:
             export_seq_id=export.seq_id,
             base_model=base_model,
             engine_definition_id=model.engine_definition_id,
+            owner=self.owner,
             publish_version=publish_version,
             created_at=completed_at,
         )
@@ -1274,6 +1441,7 @@ class ControlPlane:
         ):
             raise SequenceConflict(model.model_id, export.seq_id)
         if export.name is not None:
+            await self.record_model_owner(model.model_id)
             model_path = self._sampler_model_path(model.model_id, export.name)
             artifact = SamplerArtifactRecord(
                 telemetry_tags=telemetry_tags,
@@ -1282,6 +1450,7 @@ class ControlPlane:
                 export_seq_id=export.seq_id,
                 base_model=base_model,
                 engine_definition_id=model.engine_definition_id,
+                owner=self.owner,
                 publish_version=publish_version,
                 created_at=completed_at,
                 expires_at=expires_at,

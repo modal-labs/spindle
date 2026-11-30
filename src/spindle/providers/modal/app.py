@@ -150,6 +150,24 @@ async def _delete_checkpoint(uri: str) -> None:
     ).delete(uri)
 
 
+async def _record_checkpoint_owner(owner: str, model_id: str) -> None:
+    await ModalCheckpointStorage(
+        checkpoint_volume, CHECKPOINT_ROOT, lock=CHECKPOINT_READ_LOCK
+    ).record_owner(owner, model_id)
+
+
+async def _owns_checkpoint(owner: str, model_id: str) -> bool:
+    return await ModalCheckpointStorage(
+        checkpoint_volume, CHECKPOINT_ROOT, lock=CHECKPOINT_READ_LOCK
+    ).owns(owner, model_id)
+
+
+async def _has_checkpoint_owner(model_id: str) -> bool:
+    return await ModalCheckpointStorage(
+        checkpoint_volume, CHECKPOINT_ROOT, lock=CHECKPOINT_READ_LOCK
+    ).has_any_owner(model_id)
+
+
 base_image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("git")
@@ -174,7 +192,12 @@ model_assets = modal.Volume.from_name(
 archive_worker = register_export_worker(
     app, {**archive_volumes, MODEL_ASSET_ROOT: model_assets}
 )
-archive_downloads = register_download_endpoint(app, image, archive_volumes)
+archive_downloads = register_download_endpoint(
+    app,
+    image,
+    archive_volumes,
+    allowed_roots=lambda: (CHECKPOINT_ROOT, sampler_storage.root),
+)
 
 
 @app.function(image=image)
@@ -847,6 +870,10 @@ def _plane():
         trainer_slots=trainer_slots,
         trainer_gpu_wait=gpu_wait(_trainer_function, _trainer_gpus),
         usage=SessionUsageWriter(usage_sink(APP_NAME), label_keys_from_env()),
+        owner=APP_NAME,
+        record_checkpoint_owner=_record_checkpoint_owner,
+        owns_checkpoint=_owns_checkpoint,
+        checkpoint_has_owner=_has_checkpoint_owner,
     )
 
 

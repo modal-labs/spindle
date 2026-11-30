@@ -384,9 +384,27 @@ def volume_plane(tmp_path, monkeypatch) -> tuple[ControlPlane, object, list[str]
             target = root / payload.destination / model_id
             target.mkdir(parents=True)
             (target / "checkpoint_rank0.pt").write_bytes(b"\0" * 64)
-            (target / "adapter_config.json").write_text('{"peft_type": "LORA"}')
+            (target / "adapter_config.json").write_text(
+                json.dumps(
+                    {
+                        "peft_type": "LORA",
+                        "r": 1,
+                        "lora_alpha": 2,
+                        "target_modules": ["layer"],
+                    }
+                )
+            )
             (target / "adapter_model.safetensors").write_bytes(
-                save({"base_model.model.layer.lora_A.weight": np.ones((1, 1))})
+                save(
+                    {
+                        "base_model.model.layer.lora_A.weight": np.ones(
+                            (1, 2), dtype=np.float32
+                        ),
+                        "base_model.model.layer.lora_B.weight": np.ones(
+                            (2, 1), dtype=np.float32
+                        ),
+                    }
+                )
             )
             (target / "metadata.json").write_text(json.dumps(LORA_METADATA))
             stamp = next(clock)

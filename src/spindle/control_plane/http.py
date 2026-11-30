@@ -46,7 +46,7 @@ from .deployments import (
     RegistryUnavailable,
     Routable,
 )
-from .keys import checkpoint_owner_key, placement_key
+from .keys import placement_key
 from .queues import QueueLimits, SharedSnapshot, describe_queues
 from .records import ModelRecord
 from .service import ControlPlane, FutureResolutionStatus
@@ -699,7 +699,7 @@ def create_control_plane_app(
             )
             engine = await control_plane.engine_for(body.model_id)
             if kind == OperationKind.SAVE_WEIGHTS:
-                await control_plane.kv.put(checkpoint_owner_key(body.model_id), True)
+                await control_plane.record_model_owner(body.model_id)
             request_id = await submit_json_operation(
                 engine,
                 kind,
@@ -743,7 +743,7 @@ def create_control_plane_app(
         if body.model_id is None or body.seq_id is None:
             raise ValueError("model_id and seq_id are required")
         engine = await control_plane.engine_for(body.model_id)
-        body.path = control_plane.resolve_checkpoint_path(body.path)
+        body.path = await control_plane.authorize_checkpoint_path(body.path)
         request_id = await engine.load_weights(
             body.model_dump(mode="json", exclude_none=True)
         )
@@ -923,7 +923,16 @@ def create_control_plane_app(
         app.mount(
             ARCHIVE_ROUTE,
             archive_download_app(
-                lambda: control_plane.kv, clock=lambda: control_plane.clock()
+                lambda: control_plane.kv,
+                clock=lambda: control_plane.clock(),
+                allowed_roots=lambda: [
+                    root
+                    for root in (
+                        getattr(control_plane, "checkpoint_root", None),
+                        getattr(control_plane, "bulletin_root", None),
+                    )
+                    if root is not None
+                ],
             ),
         )
 

@@ -36,7 +36,7 @@ from .checkpoint_exports import (
     register_download_endpoint,
     register_export_worker,
 )
-from .checkpoint_storage import ModalCheckpointStorage
+from .checkpoint_storage import CHECKPOINT_VOLUME_NAME, ModalCheckpointStorage
 from .engines import ModalEnginePlatform
 from .fft_pool import proxy_auth_headers
 from .image_dependencies import CORE_PACKAGES, STITCH_PACKAGE, TINKER_PACKAGE
@@ -184,6 +184,8 @@ def build_app(
         app,
         {**archive_volumes, "/assets": assets},
         asset_path=engine.training.hf_checkpoint,
+        base_model=engine.model,
+        revision=engine.revision,
     )
     archive_downloads = register_download_endpoint(app, image, archive_volumes)
     telemetry_secrets = [telemetry_secret] if telemetry_secret is not None else []
@@ -468,6 +470,13 @@ def build_app(
             delete_checkpoint=storage.delete,
             checkpoint_root=storage.root,
             bulletin_root=sampler_storage.root,
+            owner=name,
+            record_checkpoint_owner=storage.record_owner,
+            owns_checkpoint=storage.owns,
+            checkpoint_has_owner=storage.has_any_owner,
+            allow_unowned_checkpoints=(
+                checkpoint_volume_name != CHECKPOINT_VOLUME_NAME
+            ),
         )
         definition = SimpleNamespace(
             definition_id=engine.name,
