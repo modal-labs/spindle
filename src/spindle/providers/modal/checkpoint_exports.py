@@ -42,7 +42,7 @@ from spindle.providers.modal.sampler_storage import BULLETIN_ROOT
 
 ASSETS = Path("/assets")
 MILES_CONVERTER = Path("/root/miles/tools/convert_lora_adapter_to_peft.py")
-MILES_CONVERTER_COMMIT = "2d7c1a8c2923120a6e55f412db9213e0cbf7d8ce"
+MILES_CONVERTER_COMMIT = "b199dae3e8c7dbe309e65a3012fe39e1119cde76"
 EXPORT_CPU = 8.0
 EXPORT_MEMORY_MIB = 32_768
 EXPORT_EPHEMERAL_DISK_MIB = 524_288
