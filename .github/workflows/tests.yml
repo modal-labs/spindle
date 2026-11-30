@@ -85,10 +85,20 @@ jobs:
       - name: Fetch the pinned Miles converter for archive integration tests
         if: steps.changes.outputs.docs_only != 'true' && matrix.tinker == 'image-pin'
         run: |
+          repo=$(.venv/bin/python -c 'from spindle.providers.modal.checkpoint_exports import MILES_REPOSITORY; print(MILES_REPOSITORY)')
           commit=$(.venv/bin/python -c 'from spindle.providers.modal.checkpoint_exports import MILES_CONVERTER_COMMIT; print(MILES_CONVERTER_COMMIT)')
-          mkdir "$RUNNER_TEMP/miles-converter"
-          curl -fsSL --retry 3 "https://codeload.github.com/modal-projects/miles/tar.gz/$commit" | tar -xz --strip-components=1 -C "$RUNNER_TEMP/miles-converter"
-          echo "MILES_CONVERTER_ROOT=$RUNNER_TEMP/miles-converter" >> "$GITHUB_ENV"
+          test -n "$repo" && test -n "$commit"
+          dest="$RUNNER_TEMP/miles-converter"
+          git init "$dest"
+          for attempt in 1 2 3 4; do
+            if git -C "$dest" fetch --depth=1 "$repo" "$commit"; then
+              break
+            fi
+            test "$attempt" -lt 4
+            sleep $((attempt * 5))
+          done
+          git -C "$dest" checkout --detach FETCH_HEAD
+          echo "MILES_CONVERTER_ROOT=$dest" >> "$GITHUB_ENV"
       # Pull requests skip tests marked slow; main and the nightly run everything.
       - if: steps.changes.outputs.docs_only != 'true'
         run: uv run --no-sync pytest -q -n auto ${{ github.event_name == 'pull_request' && '-m "not slow"' || '' }}
