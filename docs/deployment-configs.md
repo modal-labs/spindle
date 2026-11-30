@@ -59,6 +59,8 @@ Each parent's settings and overrides apply before its child's. Constructor field
 
 When several clients share a trainer, it trains all of their queued batches together by default, and each client waits for the whole step to finish. For RL, where clients sample at different times, set `trainer_max_clients_per_batch = 1`. The trainer then runs one client at a time, so each client can go back to sampling as soon as its own step is done.
 
+Checkpoint saves persist in the background on a single checkpoint I/O lane (`checkpoint_persistence_concurrency = 1` by default), keeping peak host memory at one snapshot. On Miles LoRA trainers with enough host RAM for several queued host snapshots, raise `checkpoint_persistence_concurrency` so additional models can capture snapshots and resume GPU training while earlier writes finish in sequence; Megatron full-parameter trainers require `1`.
+
 Sampler replicas scale between `inference_min_replicas` and `inference_max_replicas`. Each sampled sequence counts as one request, so `num_samples=4` counts four times. By default another replica starts once every replica holds `sglang_cfg.max_running_requests` requests. Set `inference_target_concurrency` lower to scale out earlier. Idle replicas stop after `inference_scaledown_window_s`, so replicas added in one sampling round stay up for the next.
 
 `inference_scaleup_window_s` delays scale-out until load has stayed above the target that long. Leave it unset for training loops that sample in repeated rounds. See the next section for when to set it.

@@ -11,6 +11,7 @@ if TYPE_CHECKING:
 
 from argparse import Namespace
 from pathlib import Path
+from typing import Any
 
 from miles.backends.training_utils.checkpoint.adapter.parametrization import (
     base_model_fingerprint,
@@ -145,3 +146,63 @@ class AdapterBridge:
             slot, str(target.parent), target.name, "spindle", self.fields(rank, alpha)
         )
         return Path(written.path)
+
+    async def capture_slot_checkpoint(
+        self, slot: int, snapshot_id: str, *, include_optimizer: bool = True
+    ) -> dict[str, Any]:
+        rank, alpha = self.slots[slot]
+        return await self.bridge.capture_slot_checkpoint(
+            slot,
+            snapshot_id,
+            self.fields(rank, alpha),
+            include_optimizer=include_optimizer,
+        )
+
+    async def persist_slot_checkpoint(
+        self,
+        snapshot_id: str,
+        directory: str,
+        *,
+        cross_node: bool = False,
+        timeout: float | None = None,
+    ) -> str:
+        return await self.bridge.persist_slot_checkpoint(
+            snapshot_id,
+            directory,
+            timeout=timeout,
+            cross_node=cross_node,
+        )
+
+    async def drop_slot_checkpoint(self, snapshot_id: str) -> None:
+        await self.bridge.drop_slot_checkpoint(snapshot_id)
+
+    async def capture_sampler_snapshot(
+        self, slot: int, rank: int, alpha: float, capture_id: str
+    ) -> dict[str, object] | None:
+        results = await self.bridge.trainer._execute_slots(
+            "capture_sampler_snapshot",
+            slot=slot,
+            capture_id=capture_id,
+            parametrization_fields=self.fields(rank, alpha),
+        )
+        return results[0]
+
+    async def publish_sampler_snapshot(
+        self,
+        capture_id: str,
+        model_id: str,
+        publish_version: int,
+        bulletin_root: str,
+        bulletin_volume: str | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> None:
+        await self.bridge.trainer.execute_slot_rank0(
+            "publish_sampler_snapshot",
+            timeout=timeout,
+            capture_id=capture_id,
+            model_id=model_id,
+            publish_version=publish_version,
+            bulletin_root=bulletin_root,
+            bulletin_volume=bulletin_volume,
+        )

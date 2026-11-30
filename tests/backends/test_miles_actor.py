@@ -27,6 +27,7 @@ class FakeDist:
         self._ranks = threading.local()
         self._barrier = threading.Barrier(self.world_size, timeout=self.timeout)
         self._gathered: dict[int, object] = {}
+        self.groups: list[object] = []
 
     def run_ranks(self, target) -> list:
         """Run ``target`` on every rank at once and return one future per rank."""
@@ -47,16 +48,18 @@ class FakeDist:
     def is_initialized(self) -> bool:
         return True
 
-    def get_rank(self) -> int:
+    def get_rank(self, group=None) -> int:
         return self._ranks.rank
 
-    def get_world_size(self) -> int:
+    def get_world_size(self, group=None) -> int:
         return self.world_size
 
-    def barrier(self) -> None:
+    def barrier(self, group=None) -> None:
+        self.groups.append(group)
         self._barrier.wait()
 
-    def all_gather_object(self, output: list, obj) -> None:
+    def all_gather_object(self, output: list, obj, group=None) -> None:
+        self.groups.append(group)
         self._gathered[self.get_rank()] = obj
         self._barrier.wait()
         output[:] = [self._gathered[rank] for rank in range(self.world_size)]
@@ -296,12 +299,25 @@ def test_v020_native_worker_starts_without_loading_the_bridge_provider(monkeypat
     _module(
         monkeypatch, "miles.backends.training_utils.replay.data"
     ).fill_replay_data = lambda **kwargs: None
-    _module(
+    adapter_dir = _module(
         monkeypatch, "miles.backends.training_utils.checkpoint.adapter.adapter_dir"
-    ).save_adapter_dir = lambda *args, **kwargs: None
-    _module(
+    )
+    adapter_dir.save_adapter_dir = lambda *args, **kwargs: None
+    adapter_dir.write_sampler_export = lambda *args, **kwargs: None
+    adapter_state = _module(
         monkeypatch, "miles.backends.training_utils.checkpoint.adapter.adapter_state"
-    ).agree_on_failure_context = None
+    )
+    adapter_state.agree_on_failure_context = None
+    adapter_state.is_rank0 = lambda: True
+    _module(monkeypatch, "miles.utils.distributed_utils").get_gloo_group = lambda: (
+        "main-gloo"
+    )
+    _module(monkeypatch, "miles.ray.specs.train").TRAINER_CONCURRENCY_GROUPS = {
+        "default": 1
+    }
+    _module(monkeypatch, "miles.utils.workers.rpc.common.metadata").rpc = (
+        lambda *, concurrency_group="default": lambda fn: fn
+    )
     sys.modules[
         "miles.backends.megatron_utils.lora.checkpoint"
     ].LayerWiseSlotMembers = type("LayerWiseSlotMembers", (), {})
@@ -561,3 +577,143 @@ def test_sync_checkpoint_volume_fails_on_every_rank(monkeypatch) -> None:
     errors = [future.exception() for future in futures]
     assert all(isinstance(error, RuntimeError) for error in errors)
     assert all("volume commit failed" in str(error) for error in errors)
+
+
+def test_v020_actor_concurrency_groups_checkpoint_and_sampler_publish(
+    monkeypatch, tmp_path: Path
+) -> None:
+    _load_actor(monkeypatch)
+    from spindle.backends.score_centering import REPLAY_LOSSES
+
+    old_hub = sys.modules["miles.backends.training_utils.loss_hub"]
+    hub = _module(monkeypatch, "miles.backends.training_utils.loss.hub")
+    hub.logit_processors = old_hub.logit_processors
+    hub.math_utils = old_hub.math_utils
+    hub.tinker_losses = old_hub.tinker_losses
+    hub.tinker_losses._target_logprobs = lambda *args: None
+    hub.tinker_losses.TINKER_LOSS_FUNCTIONS = {
+        loss: (lambda *args: None) for loss in REPLAY_LOSSES
+    }
+    _module(
+        monkeypatch, "miles.backends.training_utils.replay.data"
+    ).fill_replay_data = lambda **kwargs: None
+
+    def fake_write_sampler_export(directory, *args, **kwargs):
+        (directory / "adapter_config.json").write_text("{}")
+        (directory / "adapter_model.safetensors").write_bytes(b"weights")
+
+    adapter_dir = _module(
+        monkeypatch, "miles.backends.training_utils.checkpoint.adapter.adapter_dir"
+    )
+    adapter_dir.save_adapter_dir = lambda *args, **kwargs: None
+    adapter_dir.write_sampler_export = fake_write_sampler_export
+
+    class _NullCtx:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    adapter_state = _module(
+        monkeypatch, "miles.backends.training_utils.checkpoint.adapter.adapter_state"
+    )
+    adapter_state.agree_on_failure_context = lambda: _NullCtx()
+    adapter_state.is_rank0 = lambda: True
+    _module(monkeypatch, "miles.utils.distributed_utils").get_gloo_group = lambda: (
+        "main-gloo"
+    )
+
+    recorded_groups: dict[str, str] = {}
+
+    def fake_rpc(*, concurrency_group="default"):
+        def decorate(fn):
+            recorded_groups[fn.__name__] = concurrency_group
+            return fn
+
+        return decorate
+
+    _module(monkeypatch, "miles.utils.workers.rpc.common.metadata").rpc = fake_rpc
+    _module(monkeypatch, "miles.ray.specs.train").TRAINER_CONCURRENCY_GROUPS = {
+        "default": 1,
+        "checkpoint_io": 1,
+        "sampler_io": 1,
+    }
+    sys.modules[
+        "miles.backends.megatron_utils.lora.checkpoint"
+    ].LayerWiseSlotMembers = type("LayerWiseSlotMembers", (), {})
+
+    parent = sys.modules[
+        "miles.backends.megatron_utils.lora.actor"
+    ].MultiLoRATrainRayActor
+    parent_calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        parent,
+        "persist_slot_checkpoint",
+        lambda self, snapshot_id, directory: (
+            parent_calls.append((snapshot_id, directory)) or directory
+        ),
+        raising=False,
+    )
+
+    path = (
+        Path(__file__).parents[2] / "src/spindle/backends/miles_runtime/actor_v020.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "spindle.backends.miles_runtime._test_actor_v020_async", path
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "_SAMPLER_CAPTURE_ROOT", tmp_path / "sampler-tmp")
+
+    assert recorded_groups == {
+        "persist_slot_checkpoint": "checkpoint_io",
+        "publish_sampler_snapshot": "sampler_io",
+    }
+
+    sync_calls: list[tuple[str, object]] = []
+    monkeypatch.setattr(
+        module,
+        "sync_checkpoint_volume",
+        lambda action, *, group=None: sync_calls.append((action, group)),
+    )
+
+    actor = module.SpindleMilesTrainRayActor()
+    actor._checkpoint_gloo_group = "ckpt-gloo"
+    actor._heartbeat = types.SimpleNamespace(bump=lambda: None)
+    actor.args = types.SimpleNamespace(lora_dropout=0.0)
+    actor.adapter_slots = types.SimpleNamespace(
+        parametrization=lambda **fields: types.SimpleNamespace(**fields),
+        lora_rank=lambda slot: 8,
+        targets=("q_proj",),
+    )
+
+    # 1-node persist skips worker commit; 2-node uses dedicated checkpoint_gloo_group.
+    assert (
+        actor.persist_slot_checkpoint("snap-1", "/ckpt/s1", cross_node=False)
+        == "/ckpt/s1"
+    )
+    assert sync_calls == []
+    assert (
+        actor.persist_slot_checkpoint("snap-2", "/ckpt/s2", cross_node=True)
+        == "/ckpt/s2"
+    )
+    assert sync_calls == [("commit", "ckpt-gloo")]
+    actor.commit_checkpoint_volume()
+    assert sync_calls[-1] == ("commit", "main-gloo")
+
+    # Sampler rank mismatch or path traversal capture_id returns structured user error.
+    err = actor.capture_sampler_snapshot(0, "cap-bad", {"lora_rank": 16})
+    assert err is not None and err["error_category"] == "user"
+    dotdot = actor.capture_sampler_snapshot(0, "..", {"lora_rank": 8})
+    assert dotdot is not None and dotdot["error_category"] == "user"
+    with pytest.raises(ValueError, match="invalid sampler capture id"):
+        actor.publish_sampler_snapshot("..", "tenant-a", 1, str(tmp_path / "b"), None)
+
+    # Valid sampler capture writes to tmpfs; publish sends to bulletin and deletes tmpfs.
+    assert actor.capture_sampler_snapshot(0, "cap-ok", {"lora_rank": 8}) is None
+    assert (tmp_path / "sampler-tmp" / "cap-ok" / "adapter_model.safetensors").is_file()
+    bulletin_root = tmp_path / "bulletin"
+    actor.publish_sampler_snapshot("cap-ok", "tenant-a", 1, str(bulletin_root), None)
+    assert not (tmp_path / "sampler-tmp" / "cap-ok").exists()
+    assert any(bulletin_root.rglob("adapter_model.safetensors"))

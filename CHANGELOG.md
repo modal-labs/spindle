@@ -8,6 +8,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 - A Spindle server serves Tinker's OpenAI-compatible API at `/oai/api/v1/chat/completions` and `/oai/api/v1/completions`, so a stock OpenAI client can sample base models and saved checkpoints. It accepts the API key as a bearer token, streams replies, and returns token IDs on request. It serves LoRA configs; full-parameter configs and scoped runs do not support it yet.
 - Megatron full-parameter training accepts `[T, K]` candidate targets and weights, including mixed candidate counts in one batch, for scoring and custom losses. Candidate scores share one vocabulary softmax in both the chunked output head and tensor-parallel path.
+- Miles v0.2.0 LoRA trainers support asynchronous checkpoint persistence and remote rank-0 sampler publishing. Checkpoints capture detached host snapshots on the GPU lane and write DCP shards directly into the checkpoint directory on a background concurrency group, so other models keep training without waiting for storage writes. Set `checkpoint_persistence_concurrency` on a `BaseConfig` (default `1`) to control how many checkpoint saves persist at once.
 
 ### Changed
 

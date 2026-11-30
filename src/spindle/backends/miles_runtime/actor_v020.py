@@ -7,17 +7,21 @@ from collections.abc import Callable
 from dataclasses import replace
 from functools import wraps
 from pathlib import Path
+import shutil
 from typing import TYPE_CHECKING, Any
 
+import modal
 from miles.backends.megatron_utils import model as megatron_model
 from miles.backends.megatron_utils.lora import model as lora_model
 from miles.backends.megatron_utils.lora.actor import MultiLoRATrainRayActor
 from miles.backends.megatron_utils.lora.checkpoint import LayerWiseSlotMembers
 from miles.backends.training_utils.checkpoint.adapter.adapter_dir import (
     save_adapter_dir,
+    write_sampler_export,
 )
 from miles.backends.training_utils.checkpoint.adapter.adapter_state import (
     agree_on_failure_context,
+    is_rank0,
 )
 from miles.backends.training_utils.loss.hub import (
     logit_processors,
@@ -26,9 +30,14 @@ from miles.backends.training_utils.loss.hub import (
 )
 from miles.backends.training_utils.replay.data import fill_replay_data
 from miles.ray.rollout import train_data_conversion
+from miles.ray.specs import train as train_specs
+from miles.utils import distributed_utils
 from miles.utils.replay_base import routing_replay_manager
+from miles.utils.workers.rpc.common.metadata import rpc
+from stitch.types import VersionRef
 
 from spindle.backends.score_centering import REPLAY_LOSSES
+from spindle.inference.bulletin import SnapshotBulletin
 
 from .actor_shared import (
     ProfiledActor,
@@ -43,6 +52,25 @@ from .volumes import sync_checkpoint_volume
 
 if TYPE_CHECKING:
     from miles.utils.args.runtime import TrainerConfig
+
+_SAMPLER_CAPTURE_ROOT = Path("/tmp/spindle-sampler-captures")
+_DECLARED_CONCURRENCY_GROUPS = getattr(train_specs, "TRAINER_CONCURRENCY_GROUPS", {})
+
+
+def _concurrency_group(name: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    # Older frozen v0.2.0 images omit these groups; annotating them breaks FT startup.
+    if name in _DECLARED_CONCURRENCY_GROUPS:
+        return rpc(concurrency_group=name)
+    return lambda fn: fn
+
+
+def _valid_capture_id(capture_id: str) -> bool:
+    return (
+        bool(capture_id)
+        and capture_id not in {".", ".."}
+        and "/" not in capture_id
+        and Path(capture_id).name == capture_id
+    )
 
 
 class WeightsOnlyMembers(LayerWiseSlotMembers):
@@ -78,7 +106,7 @@ class SpindleMilesTrainRayActor(ProfiledActor, MultiLoRATrainRayActor):
         seed: int | None = None,
     ) -> dict[str, object] | None:
         if source is not None:
-            sync_checkpoint_volume("reload")
+            sync_checkpoint_volume("reload", group=distributed_utils.get_gloo_group())
             # Miles checks keys and shapes, not that each shard on the volume is complete.
             with agree_on_failure_context():
                 validate_adapter(Path(source["path"]), checkpoint=True)
@@ -92,7 +120,86 @@ class SpindleMilesTrainRayActor(ProfiledActor, MultiLoRATrainRayActor):
         )
 
     def commit_checkpoint_volume(self) -> None:
-        sync_checkpoint_volume("commit")
+        sync_checkpoint_volume("commit", group=distributed_utils.get_gloo_group())
+
+    @_concurrency_group("checkpoint_io")
+    def persist_slot_checkpoint(
+        self,
+        snapshot_id: str,
+        directory: str,
+        cross_node: bool = False,
+    ) -> str:
+        written = super().persist_slot_checkpoint(snapshot_id, directory)
+        if cross_node:
+            sync_checkpoint_volume("commit", group=self._checkpoint_gloo_group)
+        return written
+
+    def capture_sampler_snapshot(
+        self,
+        slot: int,
+        capture_id: str,
+        parametrization_fields: dict[str, Any],
+    ) -> dict[str, object] | None:
+        """Export the slot's bf16 PEFT adapter to rank-0 local tmpfs."""
+        self._heartbeat.bump()
+        if not _valid_capture_id(capture_id):
+            return {
+                "error": f"invalid sampler capture id: {capture_id!r}",
+                "error_category": "user",
+            }
+        parametrization = self.adapter_slots.parametrization(**parametrization_fields)
+        slot_rank = self.adapter_slots.lora_rank(slot)
+        if parametrization.lora_rank != slot_rank:
+            return {
+                "error": (
+                    f"sampler export rank {parametrization.lora_rank} does not match "
+                    f"slot {slot} rank {slot_rank}"
+                ),
+                "error_category": "user",
+            }
+        directory = _SAMPLER_CAPTURE_ROOT / capture_id
+        with agree_on_failure_context():
+            if is_rank0():
+                directory.mkdir(parents=True, exist_ok=True)
+        try:
+            write_sampler_export(
+                directory,
+                self.adapter_slots,
+                slot,
+                parametrization,
+                self.adapter_slots.targets,
+                lora_dropout=self.args.lora_dropout,
+            )
+        except BaseException:
+            if is_rank0():
+                shutil.rmtree(directory, ignore_errors=True)
+            raise
+        return None
+
+    @_concurrency_group("sampler_io")
+    def publish_sampler_snapshot(
+        self,
+        capture_id: str,
+        model_id: str,
+        publish_version: int,
+        bulletin_root: str,
+        bulletin_volume: str | None = None,
+    ) -> None:
+        """Publish rank-0 tmpfs sampler export to the bulletin volume and remove tmpfs."""
+        if not _valid_capture_id(capture_id):
+            raise ValueError(f"invalid sampler capture id: {capture_id!r}")
+        directory = _SAMPLER_CAPTURE_ROOT / capture_id
+        try:
+            validate_adapter(directory, checkpoint=False)
+            commit = (
+                (lambda: modal.Volume.from_name(bulletin_volume).commit())
+                if bulletin_volume is not None
+                else None
+            )
+            bulletin = SnapshotBulletin(bulletin_root, commit=commit)
+            bulletin.publish(VersionRef(model_id, int(publish_version)), directory)
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
 
     def save_slot_weights(
         self, slot: int, root: str, name: str, parametrization_fields: dict[str, object]

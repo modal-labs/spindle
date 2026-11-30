@@ -206,6 +206,7 @@ class DeploymentConfig(BaseModel):
             recipe.backend,
             recipe.miles_cfg,
             recipe.megatron_cfg,
+            recipe.checkpoint_persistence_concurrency,
             recipe.sampler_persistence_concurrency,
             recipe.trainer_gpu,
             recipe.trainer_gpus_per_node,

@@ -1349,6 +1349,7 @@ def test_unload_waits_for_pending_persistence() -> None:
                 executed.append(("persist", model_id))
                 persist_started.set()
                 await release_persist.wait()
+                executed.append(("persist_done", model_id))
                 return {"path": "/checkpoints/snapshot-1", "type": "save_weights"}
 
             async def unload_model(self, model_id):
@@ -1368,7 +1369,12 @@ def test_unload_waits_for_pending_persistence() -> None:
 
         release_persist.set()
         await unloading
-        assert executed[-1] == ("unload", "model-a")
+        assert executed == [
+            ("capture", "model-a"),
+            ("persist", "model-a"),
+            ("persist_done", "model-a"),
+            ("unload", "model-a"),
+        ]
         await server.close()
 
     asyncio.run(run())
@@ -1525,7 +1531,243 @@ def test_serial_persistence_failure_releases_reservation(kind, failure_phase):
             assert (
                 await server.retrieve_future(second, timeout=1)
             ).status == FutureStatus.COMPLETE
-            assert not server._serial_persistence_inflight
+            assert not server._checkpoint_inflight
+            assert not server._sampler_inflight
+        finally:
+            await server.close()
+
+    asyncio.run(run())
+
+
+def test_checkpoint_persist_isolates_other_tenants_and_unloads() -> None:
+    """Tenant B keeps training, stepping, publishing, and unloading while Tenant A persists."""
+
+    async def run() -> None:
+        persist_started = asyncio.Event()
+        release_persist = asyncio.Event()
+        executed: list[tuple[str, str]] = []
+
+        class Executor(EchoExecutor):
+            async def capture_snapshot(self, model_id, kind, payload):
+                executed.append((f"capture:{kind.value}", model_id))
+                return {"snapshot_id": f"{model_id}:{kind.value}"}
+
+            async def persist_snapshot(self, model_id, kind, payload, capture):
+                executed.append((f"persist:{kind.value}", model_id))
+                if kind == OperationKind.SAVE_WEIGHTS and model_id == "tenant-a":
+                    persist_started.set()
+                    await release_persist.wait()
+                    executed.append(("persist_done:save_weights", model_id))
+                return {"path": f"/checkpoints/{model_id}", "type": kind.value}
+
+            async def unload_model(self, model_id):
+                executed.append(("unload", model_id))
+
+        server = Engine(Executor(), max_models=4, sampler_persistence_concurrency=2)
+        await server.accept_model("tenant-a", {})
+        await server.accept_model("tenant-b", {})
+        try:
+            await server.save_weights(
+                {"model_id": "tenant-a", "seq_id": 1, "name": "ckpt-a"}
+            )
+            await asyncio.wait_for(persist_started.wait(), 1.0)
+
+            # Tenant B runs forward_backward, optim_step, sampler export, and fresh accept_model concurrently.
+            fb_b = await forward_backward(server, 1, model_id="tenant-b")
+            opt_b = await server.optim_step(
+                {
+                    "model_id": "tenant-b",
+                    "seq_id": 2,
+                    "adam_params": {"learning_rate": 1e-4},
+                }
+            )
+            samp_b = await server.save_weights_for_sampler(
+                {"model_id": "tenant-b", "seq_id": 3, "publish_version": 1}
+            )
+            assert (
+                await server.retrieve_future(fb_b, timeout=1.0)
+            ).status == FutureStatus.COMPLETE
+            assert (
+                await server.retrieve_future(opt_b, timeout=1.0)
+            ).status == FutureStatus.COMPLETE
+            assert (
+                await server.retrieve_future(samp_b, timeout=1.0)
+            ).status == FutureStatus.COMPLETE
+            assert await asyncio.wait_for(server.accept_model("tenant-c", {}), 1.0)
+
+            # Unloading tenant-b runs immediately; unloading tenant-a waits for its persist.
+            unload_a = asyncio.create_task(server.unload_model("tenant-a"))
+            await asyncio.wait_for(server.unload_model("tenant-b"), 1.0)
+            assert not unload_a.done()
+            assert ("unload", "tenant-b") in executed
+            assert ("unload", "tenant-a") not in executed
+
+            release_persist.set()
+            await asyncio.wait_for(unload_a, 1.0)
+            assert executed.index(("persist_done:save_weights", "tenant-a")) < (
+                executed.index(("unload", "tenant-a"))
+            )
+        finally:
+            await server.close()
+
+    asyncio.run(run())
+
+
+def test_load_and_checkpoint_accept_defer_without_blocking_other_tenants() -> None:
+    """LOAD_WEIGHTS and accept_model(checkpoint=...) defer while a checkpoint persists without stalling Tenant C."""
+
+    async def run() -> None:
+        persist_started = asyncio.Event()
+        release_persist = asyncio.Event()
+        events: list[tuple[str, str]] = []
+
+        class Executor(EchoExecutor):
+            async def accept_model(self, model_id, spec):
+                events.append(("accept", model_id))
+
+            async def capture_snapshot(self, model_id, kind, payload):
+                events.append(("capture", model_id))
+                return {"snapshot_id": "snap-a"}
+
+            async def persist_snapshot(self, model_id, kind, payload, capture):
+                events.append(("persist", model_id))
+                persist_started.set()
+                await release_persist.wait()
+                events.append(("persist_done", model_id))
+                return {"path": "/checkpoints/ckpt-a/tenant-a", "type": "save_weights"}
+
+            async def execute(self, model_id, kind, payload):
+                events.append((kind.value, model_id))
+                return await super().execute(model_id, kind, payload)
+
+        server = Engine(Executor(), max_models=4)
+        for model_id in ("tenant-a", "tenant-b", "tenant-c"):
+            await server.accept_model(model_id, {})
+        try:
+            save_a = await server.save_weights(
+                {"model_id": "tenant-a", "seq_id": 1, "name": "ckpt-a"}
+            )
+            await asyncio.wait_for(persist_started.wait(), 1.0)
+
+            load_b = await server.load_weights(
+                {
+                    "model_id": "tenant-b",
+                    "seq_id": 1,
+                    "path": "/checkpoints/ckpt-a/tenant-a/",
+                }
+            )
+            accept_d = asyncio.create_task(
+                server.accept_model(
+                    "tenant-d",
+                    {"checkpoint": {"uri": "/checkpoints/ckpt-a/tenant-a/"}},
+                )
+            )
+            # Tenant C still executes forward_backward while Tenant B and D wait.
+            fb_c = await forward_backward(server, 1, model_id="tenant-c")
+            assert (
+                await server.retrieve_future(fb_c, timeout=1.0)
+            ).status == FutureStatus.COMPLETE
+            assert (await server.retrieve_future(load_b)).status == FutureStatus.PENDING
+            assert not accept_d.done()
+
+            release_persist.set()
+            assert (
+                await server.retrieve_future(save_a, timeout=1.0)
+            ).status == FutureStatus.COMPLETE
+            assert (
+                await server.retrieve_future(load_b, timeout=1.0)
+            ).status == FutureStatus.COMPLETE
+            assert await asyncio.wait_for(accept_d, 1.0)
+            done_idx = events.index(("persist_done", "tenant-a"))
+            assert events.index(("load_weights", "tenant-b")) > done_idx
+            assert events.index(("accept", "tenant-d")) > done_idx
+        finally:
+            await server.close()
+
+    asyncio.run(run())
+
+
+def test_load_waits_for_own_sampler_publish_and_does_not_starve_behind_saves() -> None:
+    """LOAD_WEIGHTS waits for its own sampler publish, never blocks on another's, and runs ahead of queued saves."""
+
+    async def run() -> None:
+        sampler_started = asyncio.Event()
+        release_sampler = asyncio.Event()
+        ckpt_started = asyncio.Event()
+        release_ckpt = asyncio.Event()
+        events: list[tuple[str, str]] = []
+
+        class Executor(EchoExecutor):
+            async def capture_snapshot(self, model_id, kind, payload):
+                events.append((f"capture:{kind.value}", model_id))
+                return {"id": f"{model_id}:{kind.value}"}
+
+            async def persist_snapshot(self, model_id, kind, payload, capture):
+                events.append((f"persist:{kind.value}", model_id))
+                if kind == OperationKind.SAVE_WEIGHTS_FOR_SAMPLER:
+                    sampler_started.set()
+                    await release_sampler.wait()
+                    events.append(("sampler_done", model_id))
+                    return {"path": f"/bulletin/{model_id}", "type": kind.value}
+                if model_id == "tenant-c":
+                    ckpt_started.set()
+                    await release_ckpt.wait()
+                events.append(("ckpt_done", model_id))
+                return {"path": f"/checkpoints/{model_id}", "type": kind.value}
+
+            async def execute(self, model_id, kind, payload):
+                events.append((kind.value, model_id))
+                return await super().execute(model_id, kind, payload)
+
+        server = Engine(Executor(), max_models=4)
+        for model_id in ("tenant-a", "tenant-b", "tenant-c", "tenant-d"):
+            await server.accept_model(model_id, {})
+        try:
+            # 1) Same-model LOAD_WEIGHTS waits for its own sampler publish, while another model's load proceeds.
+            samp_a = await server.save_weights_for_sampler(
+                {"model_id": "tenant-a", "seq_id": 1, "publish_version": 1}
+            )
+            await asyncio.wait_for(sampler_started.wait(), 1.0)
+            load_a = await server.load_weights(
+                {"model_id": "tenant-a", "seq_id": 2, "path": "/checkpoints/ckpt/a"}
+            )
+            load_b = await server.load_weights(
+                {"model_id": "tenant-b", "seq_id": 1, "path": "/checkpoints/ckpt/b"}
+            )
+            assert (
+                await server.retrieve_future(load_b, timeout=1.0)
+            ).status == FutureStatus.COMPLETE
+            assert (await server.retrieve_future(load_a)).status == FutureStatus.PENDING
+            release_sampler.set()
+            assert (
+                await server.retrieve_future(samp_a, timeout=1.0)
+            ).status == FutureStatus.COMPLETE
+            assert (
+                await server.retrieve_future(load_a, timeout=1.0)
+            ).status == FutureStatus.COMPLETE
+            assert events.index(("sampler_done", "tenant-a")) < events.index(
+                ("load_weights", "tenant-a")
+            )
+
+            # 2) Queued LOAD_WEIGHTS runs ahead of another tenant's queued SAVE_WEIGHTS once persist finishes.
+            save_c = await server.save_weights(
+                {"model_id": "tenant-c", "seq_id": 1, "name": "c1"}
+            )
+            await asyncio.wait_for(ckpt_started.wait(), 1.0)
+            save_d = await server.save_weights(
+                {"model_id": "tenant-d", "seq_id": 1, "name": "d1"}
+            )
+            load_b2 = await server.load_weights(
+                {"model_id": "tenant-b", "seq_id": 2, "path": "/checkpoints/ckpt/b"}
+            )
+            release_ckpt.set()
+            for req in (save_c, load_b2, save_d):
+                assert (
+                    await server.retrieve_future(req, timeout=1.0)
+                ).status == FutureStatus.COMPLETE
+            assert events.index(
+                ("load_weights", "tenant-b"), events.index(("ckpt_done", "tenant-c"))
+            ) < events.index(("capture:save_weights", "tenant-d"))
         finally:
             await server.close()
 
