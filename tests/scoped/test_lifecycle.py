@@ -193,49 +193,6 @@ def test_recipes_keep_context_and_topology_together():
     assert large.training.provider_overrides["recompute_granularity"] == "full"
 
 
-def test_publication_targets_the_scoped_latest_route(monkeypatch):
-    import modal
-
-    from spindle.providers.modal.scoped_pool import ScopedFlashPool, publication_pool
-
-    route = {"url": "https://sampler.invalid", "function_id": "fu-scoped"}
-    monkeypatch.setenv("SPINDLE_SCOPED_REGISTRY", "owned-run")
-    monkeypatch.setattr(modal.Dict, "from_name", lambda name: {"model:abc": route})
-    pool = publication_pool("custom-engine", "abc")
-    assert isinstance(pool, ScopedFlashPool)
-    assert pool.route == route
-    assert pool.gateway_url() == route["url"]
-
-
-def test_shared_publication_keeps_existing_pool(monkeypatch):
-    from spindle.providers.modal.fft_pool import FFTLatestPool
-    from spindle.providers.modal.scoped_pool import publication_pool
-
-    monkeypatch.delenv("SPINDLE_SCOPED_REGISTRY", raising=False)
-    assert isinstance(publication_pool("existing", "abc"), FFTLatestPool)
-
-
-def test_latest_minimum_updates_by_id_without_name_lookup(monkeypatch):
-    from modal.client import _Client
-
-    from spindle.providers.modal.scoped_pool import set_minimum
-
-    calls = []
-
-    async def update(request):
-        calls.append(request)
-
-    async def client():
-        return SimpleNamespace(
-            stub=SimpleNamespace(FunctionUpdateSchedulingParams=update)
-        )
-
-    monkeypatch.setattr(_Client, "from_env", client)
-    set_minimum("fu-ephemeral", 1)
-    assert calls[0].function_id == "fu-ephemeral"
-    assert calls[0].settings.min_containers == 1
-
-
 def test_retry_finishes_preparation_without_creating_another_model():
     import asyncio
 

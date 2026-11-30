@@ -18,14 +18,13 @@ import xxhash
 import zstandard
 from safetensors import safe_open
 from safetensors.numpy import save
-from stitch.types import VersionKind, VersionManifest, VersionRef
 
 from spindle.backends.fft_publication import (
     bulletin_board,
     discard_staged,
     publish_staged,
 )
-from spindle.inference.fft_bulletin import FFTSnapshotBulletin
+from spindle.inference.fft_bulletin import FFTSnapshotBulletin, VersionRef
 
 _INDEX = "model.safetensors.index.json"
 _MAX_SHARD_BYTES = 512 << 20
@@ -289,16 +288,17 @@ class FFTDeltaWriter:
         for version in range(1, parent.version + 1):
             ref = VersionRef(parent.run_id, version)
             source = board.resolve(ref)
-            manifest = VersionManifest.from_hf_index(source, run_id=parent.run_id)
-            if manifest.ref != ref:
+            index = json.loads((source / _INDEX).read_text(encoding="utf-8"))
+            meta = index.get("metadata") or {}
+            if int(meta.get("version", -1)) != ref.version:
                 raise ValueError(
                     f"FFT snapshot identity mismatch: expected {ref.identity}, "
-                    f"got {manifest.ref.identity}"
+                    f"got version {meta.get('version')!r}"
                 )
-            if manifest.kind is VersionKind.FULL:
-                self._load_full(source, ref)
-            else:
+            if meta.get("delta_encoding"):
                 self._apply_delta(source, ref)
+            else:
+                self._load_full(source, ref)
 
     def _load_full(self, source: Path, ref: VersionRef) -> None:
         index = json.loads((source / _INDEX).read_text(encoding="utf-8"))
