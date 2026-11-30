@@ -3,8 +3,16 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 import uuid
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Mapping,
+)
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import datetime
@@ -29,6 +37,7 @@ from spindle.errors import (
     SequenceConflict,
 )
 from spindle.inference.sampling import validate_sample_request
+from spindle.inference.streaming import ClosingStreamingResponse
 from spindle.proto import tinker_public_pb2
 from spindle.proto.responses import PROTOBUF_MEDIA_TYPE, EncodedResult, encode_result
 from spindle.providers.contracts import Parameterization
@@ -47,9 +56,15 @@ from .deployments import (
     Routable,
 )
 from .keys import placement_key
+from .openai_compat import (
+    OPENAI_PREFIX,
+    openai_error_body,
+    openai_request,
+    parse_model,
+)
 from .queues import QueueLimits, SharedSnapshot, describe_queues
 from .records import ModelRecord
-from .service import ControlPlane, FutureResolutionStatus
+from .service import ControlPlane, FutureResolutionStatus, SamplerTarget
 
 ERROR_STATUSES: tuple[tuple[type[Exception], int, str], ...] = (
     (ModelLost, 410, "model_lost"),
@@ -65,6 +80,7 @@ ERROR_STATUSES: tuple[tuple[type[Exception], int, str], ...] = (
     (httpx.TransportError, 503, "engine_unreachable"),
 )
 
+OPENAI_MODEL_CACHE_S = 10.0
 
 # How long a finished billing read answers requests for the same window.
 BILLING_READ_KEPT_S = 600
@@ -78,6 +94,23 @@ def error_response(status_code: int, content: dict[str, object]) -> JSONResponse
         content=content,
         headers={"Content-Encoding": "identity"},
     )
+
+
+def openai_error(status_code: int, message: str, kind: str) -> JSONResponse:
+    return error_response(
+        status_code,
+        {"error": {"message": message, "type": kind, "code": status_code}},
+    )
+
+
+def openai_exception(exc: Exception) -> JSONResponse:
+    if isinstance(exc, HTTPException):
+        return openai_error(exc.status_code, str(exc.detail), "invalid_request")
+    for kind, status_code, error in ERROR_STATUSES:
+        if isinstance(exc, kind):
+            return openai_error(status_code, str(exc), error)
+    logging.getLogger(__name__).error("OpenAI request failed", exc_info=exc)
+    return openai_error(500, str(exc), "internal")
 
 
 class BillingReadFailed(Exception):
@@ -231,6 +264,15 @@ def _deployment_summary(definition: Routable) -> dict[str, object]:
     }
 
 
+async def _relay_events(chunks: AsyncGenerator[bytes]) -> AsyncIterator[bytes]:
+    try:
+        async for chunk in chunks:
+            yield chunk
+    except Exception as exc:
+        error = {"message": str(exc), "type": type(exc).__name__}
+        yield f"data: {json.dumps({'error': error})}\n\n".encode()
+
+
 def create_control_plane_app(
     control_plane: ControlPlane,
     definitions: DeploymentRoutes | Iterable[Any],
@@ -242,6 +284,7 @@ def create_control_plane_app(
     deploy_apps: Callable[[Routable], Awaitable[None]] | None = None,
     stop_apps: Callable[[Routable], Awaitable[None]] | None = None,
     usage_sink: DirectorySink | None = None,
+    openai_sample: Callable[[dict], AsyncGenerator[Any]] | None = None,
 ) -> FastAPI:
     routes = (
         definitions
@@ -253,7 +296,13 @@ def create_control_plane_app(
         return await routes.select(model_name) is not None
 
     async def authorize(request: Request) -> None:
-        if api_key is not None and request.headers.get("x-api-key") != api_key:
+        if api_key is None:
+            return
+        key = request.headers.get("x-api-key")
+        if key is None and request.url.path.startswith(OPENAI_PREFIX):
+            scheme, _, token = request.headers.get("authorization", "").partition(" ")
+            key = token if scheme.lower() == "bearer" else None
+        if key != api_key:
             raise HTTPException(status_code=401, detail="unauthorized")
 
     app = FastAPI(dependencies=[Depends(authorize)])
@@ -324,6 +373,8 @@ def create_control_plane_app(
         error = {401: "unauthorized", 405: "unsupported"}.get(
             exc.status_code, "invalid_request"
         )
+        if request.url.path.startswith(OPENAI_PREFIX):
+            return openai_error(exc.status_code, str(exc.detail), error)
         return error_response(
             exc.status_code, {"error": error, "message": str(exc.detail)}
         )
@@ -605,6 +656,19 @@ def create_control_plane_app(
             "model_id": creation.model.model_id,
         }
 
+    async def select_sampler(
+        base_model: str | None, model_path: str | None, mode: str | None = None
+    ) -> Routable | None:
+        selected = await routes.select(base_model, mode) if base_model else None
+        if model_path and selected and selected.model == base_model:
+            selected = None
+        if model_path is None and selected is None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"unsupported base_model: {base_model}",
+            )
+        return selected
+
     @app.post("/api/v1/create_sampling_session")
     async def create_sampling_session(
         body: CreateSamplingSessionBody,
@@ -614,15 +678,7 @@ def create_control_plane_app(
                 status_code=400,
                 detail="base_model or model_path is required",
             )
-        selected = await routes.select(body.base_model) if body.base_model else None
-        if body.model_path and selected and selected.model == body.base_model:
-            # A plain model name defers to the recipe the adapter was trained on.
-            selected = None
-        if body.model_path is None and selected is None:
-            raise HTTPException(
-                status_code=400,
-                detail=f"unsupported base_model: {body.base_model}",
-            )
+        selected = await select_sampler(body.base_model, body.model_path)
         session = await control_plane.create_sampling_session(
             session_id=body.session_id,
             sampling_session_seq_id=body.sampling_session_seq_id,
@@ -669,6 +725,89 @@ def create_control_plane_app(
             "base_model": session.base_model,
             "model_path": session.model_path,
         }
+
+    async def resolve_openai_model(model: object) -> SamplerTarget:
+        base_model, model_path = parse_model(model)
+        selected = await select_sampler(base_model, model_path, "lora")
+        definitions = {d.definition_id: d for d in await routes.definitions()}
+        target = await control_plane.resolve_sampler(
+            base_model=selected.model if selected else base_model,
+            model_path=model_path,
+            engine_definition_id=selected.definition_id if selected else None,
+            definition_ids=definitions.keys(),
+        )
+        if not await supports_model(target.base_model):
+            raise ValueError(f"unsupported base_model: {target.base_model}")
+        definition = definitions.get(target.engine_definition_id)
+        if definition is None or definition.parameterization != "lora":
+            raise ValueError("the OpenAI API serves LoRA configs only")
+        return target
+
+    openai_models: dict[object, tuple[float, asyncio.Future[SamplerTarget]]] = {}
+
+    async def openai_target(model: object) -> SamplerTarget:
+        now = time.monotonic()
+        entry = openai_models.get(model) if isinstance(model, str) else None
+        if (
+            entry is None
+            or now - entry[0] > OPENAI_MODEL_CACHE_S
+            or (entry[1].done() and entry[1].exception() is not None)
+        ):
+            if len(openai_models) >= 1024:
+                openai_models.clear()
+            entry = (now, asyncio.ensure_future(resolve_openai_model(model)))
+            if isinstance(model, str):
+                openai_models[model] = entry
+        return await asyncio.shield(entry[1])
+
+    async def openai_route(route: str, request: Request) -> Response:
+        if openai_sample is None:
+            return openai_error(
+                404, "this deployment does not serve the OpenAI API", "not_found"
+            )
+        try:
+            body = await request.json()
+            shaped = openai_request(route, body)
+            target = await openai_target(shaped.get("model"))
+            chunks = openai_sample(
+                {
+                    "request_id": f"oai-{uuid.uuid4().hex}",
+                    "session_id": None,
+                    "sampling_session_id": None,
+                    "base_model": target.base_model,
+                    "engine_definition_id": target.engine_definition_id,
+                    "model_path": target.model_path,
+                    "model_id": target.model_id,
+                    "publish_version": target.publish_version,
+                    "latest": target.latest,
+                    "payload": {"route": route, "body": shaped},
+                    "accepted_at": time.time(),
+                    "telemetry_tags": target.telemetry_tags,
+                }
+            )
+            head = await anext(chunks)
+            status = head["status"]
+            if status < 400 and shaped.get("stream"):
+                return ClosingStreamingResponse(
+                    _relay_events(chunks),
+                    cleanup=chunks.aclose,
+                    status_code=status,
+                    media_type=head["content_type"],
+                )
+            content = b"".join([chunk async for chunk in chunks])
+        except Exception as exc:
+            return openai_exception(exc)
+        if status >= 400:
+            return error_response(status, openai_error_body(status, content))
+        return Response(content, status_code=status, media_type=head["content_type"])
+
+    @app.post(f"{OPENAI_PREFIX}/chat/completions")
+    async def chat_completions(request: Request) -> Response:
+        return await openai_route("chat/completions", request)
+
+    @app.post(f"{OPENAI_PREFIX}/completions")
+    async def completions(request: Request) -> Response:
+        return await openai_route("completions", request)
 
     @app.post("/api/v1/unload_model")
     async def unload_model(body: ModelIdBody) -> dict[str, str]:

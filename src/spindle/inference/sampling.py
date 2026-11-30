@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import random
 import socket
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
@@ -445,6 +446,175 @@ async def _sample_one(
             await on_wait()
         await _backoff(stats, min(remaining, delay * random.uniform(0.8, 1.2)))
         delay = min(RETRY_MAX_DELAY_SECONDS, delay * 2)
+
+
+OPENAI_RETRY_TIMEOUT_SECONDS = 900.0
+OPENAI_RETRY_STATUSES = frozenset({409, 502, 503, 504})
+
+
+async def openai_task(
+    task: dict[str, Any],
+    gateway: str,
+    *,
+    client: httpx.AsyncClient,
+    headers: dict[str, str] | None = None,
+    context_length: int | None = None,
+    context_reserve_tokens: int = 1,
+    timeout: float = 3000.0,
+    retry_timeout: float = OPENAI_RETRY_TIMEOUT_SECONDS,
+    on_wait: Callable[[], Awaitable[None]] | None = None,
+    stats: dict[str, Any] | None = None,
+) -> AsyncIterator[dict[str, Any] | bytes]:
+    """Forward one OpenAI-compatible request. Yields the status, then the body."""
+    route = task["payload"]["route"]
+    body = dict(task["payload"]["body"])
+    model = body.pop("model")
+    # SGLang reads "<base>:<adapter>" model names as adapter requests.
+    body["model"] = "default"
+    stream = bool(body.get("stream"))
+    stream_options = body.get("stream_options") or {}
+    include_usage = bool(stream_options.get("include_usage"))
+    if stream:
+        body["stream_options"] = {**stream_options, "include_usage": True}
+    gateway = gateway.rstrip("/")
+    headers = dict(headers or {})
+    budget = (
+        context_length - context_reserve_tokens
+        if route == "completions"
+        and body.get("max_tokens") is None
+        and context_length is not None
+        else None
+    )
+    model_id = task.get("model_id")
+    if model_id is not None:
+        version = int(task["publish_version"])
+        latest = bool(task.get("latest"))
+        body["weight_run_id"] = model_id
+        constrain_request(
+            body,
+            headers,
+            latest=version if latest else None,
+            exact=None if latest else version,
+        )
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + retry_timeout
+    delay = RETRY_INITIAL_DELAY_SECONDS
+    started = False
+    while True:
+        try:
+            if budget is not None:
+                prompt = body["prompt"]
+                used = len(prompt)
+                if isinstance(prompt, str):
+                    response = await client.post(
+                        f"{gateway}/tokenize", json={"prompt": prompt}, headers=headers
+                    )
+                    if response.status_code in OPENAI_RETRY_STATUSES:
+                        raise _Retry(f"tokenize HTTP {response.status_code}")
+                    if response.is_error:
+                        raise ValueError(f"tokenize failed: {response.text[:500]}")
+                    used = int(response.json()["count"])
+                if budget - used <= 0:
+                    raise ValueError("prompt leaves no room in the context window")
+                body["max_tokens"] = budget - used
+                budget = None
+            async with client.stream(
+                "POST",
+                f"{gateway}/v1/{route}",
+                json=body,
+                headers=headers,
+                timeout=timeout,
+            ) as response:
+                head = {
+                    "status": response.status_code,
+                    "content_type": response.headers.get(
+                        "content-type", "application/json"
+                    ),
+                }
+                if response.status_code in OPENAI_RETRY_STATUSES:
+                    content = await response.aread()
+                    raise _Retry(f"HTTP {response.status_code}: {content[:500]!r}")
+                if response.is_error or not stream:
+                    content = await response.aread()
+                    if not response.is_error:
+                        content = _openai_result(content, model, stats)
+                    yield head
+                    yield content
+                    return
+                started = True
+                yield head
+                async for line in response.aiter_lines():
+                    event = _openai_event(line, model, include_usage, stats)
+                    if event is not None:
+                        yield event
+                return
+        except _Retry as exc:
+            reason = str(exc)
+        except httpx.TransportError as exc:
+            if started:
+                error = {"message": f"{type(exc).__name__}: {exc}", "type": "upstream"}
+                yield f"data: {json.dumps({'error': error})}\n\n".encode()
+                return
+            reason = f"{type(exc).__name__}: {exc}"
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            raise RuntimeError(
+                f"rollout unavailable after {retry_timeout:g}s: {reason}"
+            )
+        if on_wait is not None:
+            await on_wait()
+        await _backoff(stats, min(remaining, delay * random.uniform(0.8, 1.2)))
+        delay = min(RETRY_MAX_DELAY_SECONDS, delay * 2)
+
+
+class _Retry(Exception):
+    pass
+
+
+def _openai_result(content: bytes, model: str, stats: dict[str, Any] | None) -> bytes:
+    try:
+        result = json.loads(content)
+    except ValueError:
+        return content
+    if not isinstance(result, dict):
+        return content
+    _record_usage(stats, result.get("usage"))
+    result["model"] = model
+    return json.dumps(result).encode()
+
+
+def _openai_event(
+    line: str, model: str, include_usage: bool, stats: dict[str, Any] | None
+) -> bytes | None:
+    if not line.startswith("data:"):
+        return None
+    data = line[5:].strip()
+    try:
+        event = json.loads(data)
+    except ValueError:
+        event = None
+    if isinstance(event, dict):
+        usage = event.get("usage")
+        _record_usage(stats, usage)
+        if usage and not event.get("choices") and not include_usage:
+            return None
+        if "model" in event:
+            event["model"] = model
+        data = json.dumps(event)
+    return f"data: {data}\n\n".encode()
+
+
+def _record_usage(stats: dict[str, Any] | None, usage: Any) -> None:
+    if stats is None or not isinstance(usage, dict):
+        return
+    prompt = int(usage.get("prompt_tokens") or 0)
+    details = usage.get("prompt_tokens_details") or {}
+    stats.update(
+        prompt_tokens=prompt,
+        prefill_tokens=prompt,
+        cached_prompt_tokens=int(details.get("cached_tokens") or 0),
+        generated_tokens=int(usage.get("completion_tokens") or 0),
+    )
 
 
 async def _backoff(stats: dict[str, Any] | None, seconds: float) -> None:
