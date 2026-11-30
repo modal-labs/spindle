@@ -18,7 +18,7 @@ CORE_PACKAGES = (
 )
 STITCH_PACKAGE = (
     "stitch @ git+https://github.com/modal-projects/stitch.git"
-    "@d9f681fd894b02257da129ec3483a977659cd7ab"
+    "@b73eedd343b91d2487dfd5b6c25a4795870cf9a4"
 )
 
 # Exact Tinker SDK release installed in the server images.

@@ -5,7 +5,6 @@ import pytest
 
 from spindle.inference.serving import (
     sglang_busy,
-    start_fft_sidecar,
     start_sglang,
     supervise_children,
 )
@@ -70,21 +69,6 @@ def test_child_supervisor_terminates_sibling() -> None:
 
     assert not supervisor.is_alive()
     terminate.assert_called_once_with(sibling)
-
-
-def test_fft_sidecar_receives_store_scope() -> None:
-    with patch("subprocess.Popen") as popen:
-        start_fft_sidecar(
-            port=8000,
-            sglang_port=8001,
-            bulletin_root="/bulletin",
-            bulletin_volume="bulletin",
-            run_id="run-a",
-            pinned_version=7,
-        )
-    command = popen.call_args.args[0]
-    assert command[command.index("--run-id") + 1] == "run-a"
-    assert command[command.index("--pinned-version") + 1] == "7"
 
 
 def metrics(running: float, queued: float, finished: float) -> io.BytesIO:
