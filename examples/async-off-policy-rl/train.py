@@ -27,7 +27,6 @@ class CLIConfig:
 
 
 def build_config(cli: CLIConfig) -> Config:
-    loss_fn = "ppo"
     return Config(
         base_url=cli.base_url,
         model_name=cli.model_name,
@@ -37,7 +36,7 @@ def build_config(cli: CLIConfig) -> Config:
         learning_rate=cli.learning_rate,
         max_tokens=cli.max_tokens,
         max_steps=cli.max_steps,
-        loss_fn=loss_fn,
+        loss_fn="ppo",
         dataset_builder=DeepcoderDatasetBuilder(
             model_name_for_tokenizer=cli.model_name,
             renderer_name=cli.renderer_name,
@@ -50,7 +49,7 @@ def build_config(cli: CLIConfig) -> Config:
         async_config=AsyncConfig(
             groups_per_batch=cli.groups_per_batch,
             sampling_steps_ahead=cli.sampling_steps_ahead,
-            loss_fn=loss_fn,
+            loss_fn="ppo",
             inflight_weight_updates=False,
         )
         if cli.mode == "async"

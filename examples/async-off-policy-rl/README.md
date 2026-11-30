@@ -1,7 +1,8 @@
 # Async off-policy RL
 
 This example trains Qwen3.5-9B with GRPO on competitive programming problems and
-runs sampling and training at the same time. It uses the stock
+compares synchronous training with async training, where sampling and training
+run at the same time. It uses the stock
 [tinker-cookbook](https://github.com/thinking-machines-lab/tinker-cookbook) RL
 loop pointed at a Spindle URL. Nothing in the cookbook is patched.
 
@@ -9,9 +10,8 @@ The task is the cookbook's DeepCoder code RL environment. The model writes a
 Python solution and may run it once against the problem's unit tests, through a
 tool call, before it gives a final answer. The final answer earns a reward of 1
 if it passes every test. The tests run in
-[Modal Sandboxes](https://modal.com/docs/guide/sandbox), so grading takes real
-time and some problems take much longer than others, as in most RL workloads
-that are not toy problems.
+[Modal Sandboxes](https://modal.com/docs/guide/sandbox). Grading takes real
+time, and some problems take much longer than others.
 
 ## Why run async
 
@@ -39,7 +39,7 @@ drive a large update.
 ## Choosing how far off-policy to go
 
 The cookbook sets this with `AsyncConfig.sampling_steps_ahead`. Cookbook
-versions before v0.7.0 call it `max_steps_off_policy`. Newer versions still
+versions before v0.7.0 call it `max_steps_off_policy`. Later versions still
 accept that name and log a deprecation warning.
 
 - Leave `async_config` unset for on-policy training. This is the safe default,
@@ -54,9 +54,14 @@ accept that name and log a deprecation warning.
 - Larger values hide long, uneven rollouts such as multi-turn agents. The data
   gets staler, so use a clipped loss such as `ppo` and watch the metrics below.
 
-With `async_config` set, the cookbook trains with `AsyncConfig.loss_fn` and
-ignores `Config.loss_fn`. Its default, `stable_reinforce`, doesn't run on
-Spindle, so set `loss_fn="ppo"` on `AsyncConfig` as `train.py` does.
+With `async_config` set, the cookbook trains with `AsyncConfig.loss_fn`, not
+`Config.loss_fn`. Its default, `stable_reinforce`, doesn't run on Spindle, so
+set `loss_fn="ppo"` on `AsyncConfig` as `train.py` does.
+
+Spindle also doesn't support inflight weight updates, where a running rollout
+switches to new weights partway through. `train.py` turns them off with
+`inflight_weight_updates=False`, so each rollout samples from one set of
+weights.
 
 ## Run it
 
@@ -98,9 +103,7 @@ default is 32.
   similar rate per step.
 - `async/staleness_mean` and `async/staleness_max` show how many steps old the
   trained data was. With `sampling_steps_ahead=1` the mean should sit near 1.
-  A slow rollout can still be trained several steps later. The script sets
-  `inflight_weight_updates=False`, so each rollout samples from one set of
-  weights and these numbers are exact.
+  A slow rollout can still be trained several steps later.
 - `optim/kl_sample_train_v1` and `optim/kl_sample_train_v2` estimate the gap
   between the sampler's log probabilities and the trainer's. If they climb as
   you raise `sampling_steps_ahead`, the data is too stale.
@@ -114,7 +117,7 @@ which includes startup.
 | Mode | Median seconds per step | Mean seconds per step | Total minutes | Mean reward, steps 0-4 | Mean reward, steps 20-24 |
 | --- | --- | --- | --- | --- | --- |
 | sync | 83 | 121 | 48 | 0.22 | 0.34 |
-| stream | 80 | 112 | 45 | 0.22 | 0.34 |
+| stream | 80 | 112 | 45 | 0.22 | 0.35 |
 | async, `sampling_steps_ahead=1` | 59 | 59 | 24 | 0.21 | 0.31 |
 
 In sync mode, sampling and grading took about 65 seconds of a typical step and
