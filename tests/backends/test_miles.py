@@ -7,7 +7,6 @@ from types import SimpleNamespace
 
 import modal
 import pytest
-from stitch.types import VersionRef
 from tinker import AdamParams, Datum, LoraConfig, ModelInput, TensorData
 
 from spindle.backends import ForwardBatch, ForwardItem, ModelSpec, miles_lora
@@ -24,7 +23,6 @@ from spindle.backends.miles_lora import (
 from spindle.backends.miles_runtime.data import _datum_row, pad_slot_rows, prepare_batch
 from spindle.control_plane.service import ControlPlane
 from spindle.errors import BackendFailed
-from spindle.inference.bulletin import SnapshotBulletin
 from spindle.providers.modal.checkpoint_storage import ModalCheckpointStorage
 
 
@@ -728,22 +726,25 @@ def test_checkpoint_topology_rejects_legacy_data_parallel_size_for_dp2(
         dp2._validate_checkpoint(metadata, dp2.jobs["model-a"], False)
 
 
-def test_sampler_capture_publishes_existing_spindle_format(
-    tmp_path, monkeypatch
-) -> None:
+def test_sampler_capture_publishes_stitch_adapter_layout(tmp_path, monkeypatch) -> None:
     runtime = FakeMilesRuntime()
     backend = _backend(tmp_path, runtime)
     bulletin_root = tmp_path / "bulletin"
     monkeypatch.setenv("SPINDLE_BULLETIN_ROOT", str(bulletin_root))
     monkeypatch.delenv("SPINDLE_BULLETIN_VOLUME", raising=False)
+    monkeypatch.delenv("SPINDLE_LORA_POOL_APP_NAME", raising=False)
     backend.accept_model("model-a", _spec())
 
     publication = backend.capture_sampler_snapshot("model-a", "capture-a", 7)
     backend.publish_sampler_snapshot("capture-a")
 
     assert publication.publish_version == 7
-    resolved = SnapshotBulletin(bulletin_root).resolve(VersionRef("model-a", 7))
+    resolved = bulletin_root / "model-a" / "sampler_weights" / "latest"
     assert (resolved / "adapter_model.safetensors").read_bytes() == b"adapter"
+    assert json.loads((resolved / "version.json").read_text()) == {
+        "adapter": "model-a",
+        "version": 7,
+    }
     assert "capture-a" not in backend._sampler_captures
 
 
@@ -754,6 +755,7 @@ def test_sampler_snapshots_persist_concurrently_without_crossing_adapters(
     root = tmp_path / "bulletin"
     monkeypatch.setenv("SPINDLE_BULLETIN_ROOT", str(root))
     monkeypatch.setenv("SPINDLE_BULLETIN_VOLUME", "test-volume")
+    monkeypatch.delenv("SPINDLE_LORA_POOL_APP_NAME", raising=False)
     committing = threading.Barrier(2, timeout=5)
     monkeypatch.setattr(miles_lora, "_commit_volume", lambda name: committing.wait())
     for model in ["model-a", "model-b"]:
@@ -770,13 +772,9 @@ def test_sampler_snapshots_persist_concurrently_without_crossing_adapters(
         for future in futures:
             future.result(timeout=10)
 
-    bulletin = SnapshotBulletin(root)
     for model in ["model-a", "model-b"]:
-        ref = VersionRef(model, 1)
-        assert bulletin.read_latest(model) == ref
-        assert (
-            bulletin.resolve(ref) / "adapter_model.safetensors"
-        ).read_bytes() == model.encode()
+        resolved = root / model / "sampler_weights" / "latest"
+        assert (resolved / "adapter_model.safetensors").read_bytes() == model.encode()
     assert not backend._sampler_captures
 
 

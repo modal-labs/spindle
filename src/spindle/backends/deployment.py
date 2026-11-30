@@ -188,7 +188,9 @@ def resolve_backend_settings(spec, asset_path):
         "mem_fraction_static": 0.8,
         "max_running_requests": 32,
         "enable_metrics": True,
-        "weight_loader_disable_mmap": True,
+        # Stitch stages LoRA adapters locally and applies FFT gpu-delta in GPU memory,
+        # so fast mmap stays enabled unless explicitly disabled in sglang_cfg.
+        "weight_loader_disable_mmap": False,
         **serving_options(spec, draft_model_path),
     }
     if spec.parameterization == "lora":
@@ -200,6 +202,4 @@ def resolve_backend_settings(spec, asset_path):
         )
         inference.setdefault("max_loaded_loras", 64)
         inference.setdefault("max_loras_per_batch", 8)
-    else:
-        inference.update(weight_update_staging="cpu", weight_version="0")
     return trainer, inference
