@@ -59,8 +59,8 @@ def test_exact_sampling_pins_version() -> None:
         )
     )
 
-    assert body["weight_run_id"] == "model-a"
-    assert body["weight_version"] == {"min_version": None, "exact_version": 7}
+    assert "weight_run_id" not in body
+    assert "weight_version" not in body
     assert result["sequences"][0]["tokens"] == [5]
 
 
@@ -465,7 +465,8 @@ def test_latest_sampling_sets_version_floor() -> None:
         )
     )
 
-    assert body["weight_version"] == {"min_version": 7, "exact_version": None}
+    assert "weight_run_id" not in body
+    assert "weight_version" not in body
 
 
 def test_latest_sampling_accepts_in_place_version_advance() -> None:
@@ -796,10 +797,5 @@ def test_versioned_sessions_route_by_their_session_version(latest) -> None:
     router = Router()
     asyncio.run(sample_task(task(latest=latest), "http://rollout", router=router))
 
-    assert router.keys == [sampling.VersionRef("model-a", 7).identity]
-    expected = (
-        {"min_version": 7, "exact_version": None}
-        if latest
-        else {"min_version": None, "exact_version": 7}
-    )
-    assert router.bodies[0]["weight_version"] == expected
+    assert router.keys == ["model-a-v7"]
+    assert "weight_version" not in router.bodies[0]

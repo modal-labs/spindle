@@ -76,6 +76,11 @@ class BaseConfig:
     # None picks cache_wait for LoRA pools with one SGLang data-parallel rank,
     # and affinity otherwise.
     inference_lora_routing = None
+    # Single adapter sync mode per Stitch LoRA pool: "in_place" (mutable per-model
+    # adapter updated via SGLang /update_lora_adapter, preserving cross-step KV
+    # cache) or "snapshot" (immutable per-version directories loaded via
+    # lora_backfill_paths). Modes are never mixed within a pool.
+    inference_lora_sync_mode = "in_place"
     # None uses Modal's default, which adds replicas as soon as load passes the target.
     inference_scaleup_window_s = None
     inference_scaledown_window_s = 300
