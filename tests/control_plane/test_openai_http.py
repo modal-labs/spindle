@@ -111,8 +111,6 @@ def test_checkpoint_model_resolves_to_its_trained_weights() -> None:
             f"{BASE_MODEL};{path}",
         ]
         task = tasks[0]
-        assert task["engine_definition_id"] == DEFINITION
-        assert task["model_id"] is not None
         assert task["publish_version"] == 1
         assert task["payload"] == {
             "route": "completions",

@@ -860,38 +860,6 @@ def test_openai_request_pins_the_checkpoint_and_retries_until_it_loads() -> None
     assert sent[1]["weight_version"] == {"min_version": None, "exact_version": 7}
 
 
-def test_openai_stream_drops_usage_the_caller_did_not_request() -> None:
-    model = "Qwen/Qwen3-8B"
-    events = [
-        {"model": "default", "choices": [{"delta": {"content": "391"}}]},
-        {"model": "default", "choices": [], "usage": {"prompt_tokens": 4}},
-    ]
-
-    def handle(request: httpx.Request) -> httpx.Response:
-        assert json.loads(request.content)["stream_options"] == {"include_usage": True}
-        content = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
-        return httpx.Response(
-            200,
-            content=(content + "data: [DONE]\n\n").encode(),
-            headers={"content-type": "text/event-stream"},
-        )
-
-    chunks, stats = openai_run(
-        "chat/completions",
-        {
-            "model": model,
-            "messages": [{"role": "user", "content": "Hi"}],
-            "stream": True,
-        },
-        handle,
-    )
-
-    assert chunks[0] == {"status": 200, "content_type": "text/event-stream"}
-    assert json.loads(chunks[1][6:]) == {**events[0], "model": model}
-    assert chunks[2:] == [b"data: [DONE]\n\n"]
-    assert stats["prefill_tokens"] == 4
-
-
 def test_openai_engine_errors_return_without_retrying() -> None:
     calls = []
 

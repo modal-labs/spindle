@@ -210,7 +210,6 @@ def create_app(
             app.state.request_work.pop(rid, None)
 
     async def resolve_adapter(payload: dict) -> int | Response | None:
-        """Set the request's lora_path; return the served version or an error."""
         run_id = payload.pop("weight_run_id", None)
         constraint = VersionConstraint.from_payload(payload)
         payload.pop("weight_version", None)
@@ -277,7 +276,6 @@ def create_app(
         if payload.get("stream"):
             response = await openai_response(path, payload)
         else:
-            # Unique key: share the disconnect handling of /generate, not replay.
             response = await app.state.request_replay.run(
                 object(),
                 b"",

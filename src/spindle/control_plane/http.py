@@ -661,7 +661,6 @@ def create_control_plane_app(
     ) -> Routable | None:
         selected = await routes.select(base_model, mode) if base_model else None
         if model_path and selected and selected.model == base_model:
-            # A plain model name defers to the recipe the adapter was trained on.
             selected = None
         if model_path is None and selected is None:
             raise HTTPException(
@@ -744,7 +743,6 @@ def create_control_plane_app(
             raise ValueError("the OpenAI API serves LoRA configs only")
         return target
 
-    # Checkpoint reads reload the volume; agents send many requests per model.
     openai_models: dict[object, tuple[float, asyncio.Future[SamplerTarget]]] = {}
 
     async def openai_target(model: object) -> SamplerTarget:

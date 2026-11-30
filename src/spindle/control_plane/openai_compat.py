@@ -17,8 +17,6 @@ _COMMON_FIELDS = (
     "stream",
     "stream_options",
 )
-# Tinker ignores fields it does not document. Dropping them also keeps callers
-# from setting engine fields such as lora_path.
 _FIELDS = {
     "chat/completions": (
         *_COMMON_FIELDS,
@@ -46,7 +44,6 @@ _FIELDS = {
 
 
 def parse_model(model: object) -> tuple[str | None, str | None]:
-    """Split a model field into (base model, sampler checkpoint path)."""
     if not isinstance(model, str) or not model.strip():
         raise ValueError("model is required")
     base_model, separator, path = model.partition(";")
@@ -93,7 +90,6 @@ def openai_request(route: str, body: object) -> dict[str, Any]:
 
 
 def openai_error_body(status_code: int, content: bytes) -> dict[str, Any]:
-    """Wrap an engine error in OpenAI's {"error": {...}} shape."""
     try:
         body = json.loads(content)
     except ValueError:

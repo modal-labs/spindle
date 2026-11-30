@@ -596,7 +596,6 @@ def _openai_event(
     if isinstance(event, dict):
         usage = event.get("usage")
         _record_usage(stats, usage)
-        # Usage is always requested for metering; drop it unless the caller asked.
         if usage and not event.get("choices") and not include_usage:
             return None
         if "model" in event:
