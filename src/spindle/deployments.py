@@ -21,6 +21,7 @@ from spindle.configuration import BaseConfig
 
 # Modal's smallest ephemeral disk request.
 MIN_EPHEMERAL_DISK_MIB = 524_288
+LORA_SYNC_MODES = ("in_place", "snapshot")
 
 
 def _jsonable(value):
@@ -113,6 +114,12 @@ class DeploymentConfig(BaseModel):
         routing = pinned.inference_lora_routing
         if routing not in {None, "affinity", "cache_wait"}:
             raise ValueError(f"unknown inference_lora_routing: {routing}")
+        sync_mode = pinned.inference_lora_sync_mode
+        if sync_mode not in LORA_SYNC_MODES:
+            raise ValueError(
+                f"inference_lora_sync_mode must be one of {LORA_SYNC_MODES}, "
+                f"got {sync_mode!r}"
+            )
         prefill_rate = pinned.inference_routing_prefill_tokens_per_second
         if prefill_rate is not None and not (
             isinstance(prefill_rate, (int, float))
@@ -220,6 +227,7 @@ class DeploymentConfig(BaseModel):
             recipe.trainer_timeout_s,
             recipe.trainer_env,
             recipe.trainer_image,
+            recipe.inference_lora_sync_mode,
             self.trainer_settings,
             self.spindle_version,
         )
@@ -251,6 +259,7 @@ class DeploymentConfig(BaseModel):
             recipe.inference_env,
             # cache_wait pools publish routing observations; others do not.
             recipe.inference_lora_routing,
+            recipe.inference_lora_sync_mode,
             self.inference_settings,
             self.spindle_version,
         )

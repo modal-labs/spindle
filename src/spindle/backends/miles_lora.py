@@ -13,12 +13,10 @@ from pathlib import Path
 from typing import Any
 
 import modal
-from stitch.types import VersionRef
 from tinker import AdamParams, ForwardBackwardOutput, OptimStepResponse
 
 from spindle.engine.spmd import DistributedExecutor
 from spindle.errors import BackendFailed
-from spindle.inference.bulletin import SnapshotBulletin
 from spindle.startup_timing import BACKEND_COMPONENT, timeline
 
 from .contract import (
@@ -38,6 +36,10 @@ from .miles_runtime.data import build_outputs, pad_slot_rows, prepare_batch
 from .miles_runtime.profiling import StepPhaseTimer, TorchProfileConfig
 from .miles_runtime.runtime import MilesRuntime
 from .miles_runtime.volumes import checkpoint_volume_path
+from .stitch_adapters import (
+    StitchAdapterPublisher,
+    resolve_stitch_control_from_env,
+)
 
 
 @dataclass(slots=True)
@@ -63,12 +65,16 @@ class MilesCommandBackend(Backend):
         capture_dir: Path,
         base_model: str,
         runtime: Any | None = None,
+        stitch_publisher: StitchAdapterPublisher | None = None,
     ) -> None:
         self.config = config
         self.base_model = base_model
         self.checkpoint_dir = checkpoint_dir
         self.capture_dir = capture_dir
         self.runtime = runtime if runtime is not None else MilesRuntime(config)
+        self._stitch_publisher = stitch_publisher
+        self._env_stitch_publisher_key: tuple[str, str, str | None] | None = None
+        self._env_stitch_publisher: StitchAdapterPublisher | None = None
         self.max_slots = config.max_lora_slots
         self.free_slots = set(range(self.max_slots))
         self.jobs: dict[str, MilesJobState] = {}
@@ -421,6 +427,33 @@ class MilesCommandBackend(Backend):
                 int(metadata.get("optimizer_step", 0)) if restore_optimizer else 0
             )
 
+    def _active_stitch_publisher(self) -> StitchAdapterPublisher:
+        if self._stitch_publisher is not None:
+            return self._stitch_publisher
+        adapters_root = (
+            os.environ.get("SPINDLE_STITCH_ADAPTERS_ROOT")
+            or os.environ.get("SPINDLE_BULLETIN_ROOT")
+            or str(self.capture_dir / "sampler")
+        )
+        mode = os.environ.get("SPINDLE_LORA_SYNC_MODE", "in_place")
+        volume_name = os.environ.get(
+            "SPINDLE_STITCH_ADAPTERS_VOLUME"
+        ) or os.environ.get("SPINDLE_BULLETIN_VOLUME")
+        key = (adapters_root, mode, volume_name)
+        if self._env_stitch_publisher is None or self._env_stitch_publisher_key != key:
+            self._env_stitch_publisher = StitchAdapterPublisher(
+                adapters_root,
+                mode=mode,
+                commit=(
+                    (lambda: _commit_volume(volume_name))
+                    if volume_name is not None
+                    else None
+                ),
+                resolve_control=lambda: resolve_stitch_control_from_env(mode),
+            )
+            self._env_stitch_publisher_key = key
+        return self._env_stitch_publisher
+
     def capture_sampler_snapshot(
         self,
         model_id: str,
@@ -431,8 +464,9 @@ class MilesCommandBackend(Backend):
         if capture_id in self._sampler_captures:
             raise ValueError(f"sampler capture already exists: {capture_id}")
         state = self.jobs[model_id]
-        path = self.capture_dir / "sampler" / capture_id
-        path.parent.mkdir(parents=True, exist_ok=True)
+        publisher = self._active_stitch_publisher()
+        # Export PEFT weights directly into Stitch's Volume v2 staging dir (no double copy).
+        path = publisher.staging_dir(model_id, capture_id)
         with (
             self._timer.phase(
                 "save_sampler_weights", state.optimizer_step, model_id=model_id
@@ -453,6 +487,7 @@ class MilesCommandBackend(Backend):
             "model_id": model_id,
             "publish_version": requested_version,
             "path": path,
+            "stitch_publisher": publisher,
         }
         return SamplerPublication(
             publish_version=requested_version,
@@ -463,15 +498,7 @@ class MilesCommandBackend(Backend):
     def publish_sampler_snapshot(self, capture_id: str) -> None:
         try:
             capture = self._sampler_captures[capture_id]
-            volume_name = os.environ.get("SPINDLE_BULLETIN_VOLUME")
-            bulletin = SnapshotBulletin(
-                os.environ["SPINDLE_BULLETIN_ROOT"],
-                commit=(
-                    (lambda: _commit_volume(volume_name))
-                    if volume_name is not None
-                    else None
-                ),
-            )
+            publisher = capture["stitch_publisher"]
             job = self.jobs.get(capture["model_id"])
             publish_step = job.optimizer_step if job is not None else -1
             with (
@@ -480,12 +507,11 @@ class MilesCommandBackend(Backend):
                 ),
                 self._volume_capture_io(),
             ):
-                bulletin.publish(
-                    VersionRef(
-                        capture["model_id"],
-                        int(capture["publish_version"]),
-                    ),
+                publisher.publish(
+                    capture["model_id"],
+                    int(capture["publish_version"]),
                     capture["path"],
+                    capture_id=capture_id,
                 )
             if (
                 self._profiling_active
@@ -495,7 +521,7 @@ class MilesCommandBackend(Backend):
                 self._stop_profiling()
         finally:
             capture = self._sampler_captures.pop(capture_id, None)
-            if capture is not None:
+            if capture is not None and capture["path"].exists():
                 shutil.rmtree(capture["path"], ignore_errors=True)
 
     def _volume_capture_io(self) -> contextlib.AbstractContextManager:

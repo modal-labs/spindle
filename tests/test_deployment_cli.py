@@ -109,11 +109,15 @@ def deployed(monkeypatch):
         ),
     )
     monkeypatch.setattr(cli.modal, "enable_output", lambda: nullcontext())
-    monkeypatch.setattr(
-        cli,
-        "build_rollout_app",
-        lambda row, pool, platform: (FakeApp(pool.app_name, "pool"), None),
-    )
+
+    def fake_stop_pool(pool):
+        state.calls.append("pool")
+        if state.fail == "pool":
+            raise RuntimeError("pool deploy failed")
+        state.apps.discard(pool.app_name)
+
+    monkeypatch.setattr(cli, "stop_lora_pool", fake_stop_pool)
+    monkeypatch.setattr(cli, "stop_fft_pool", fake_stop_pool)
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(
         cli,

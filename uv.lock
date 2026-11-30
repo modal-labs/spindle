@@ -101,6 +101,15 @@ wheels = [
 ]
 
 [[package]]
+name = "autoinference-utils"
+version = "0.3.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/2e/b5/695e178abdc0f594d032348057332c0356025c3be914d18acaca88638376/autoinference_utils-0.3.0.tar.gz", hash = "sha256:6d9217a4a6217ee06a9b22e7bb1f3f6d226cdc87d69414dedd3a014906ae86ff", size = 31200, upload-time = "2026-10-28T06:25:27.659Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/c4/f9/82a2d8191e4c63ef0c3327d4d541a1ed85be08410b50eb10d3a4b379230f/autoinference_utils-0.3.0-py3-none-any.whl", hash = "sha256:06f44e0b12401074d55b82e621cb592ad7cf751f9592b8d23f2e304f8dc14568", size = 36429, upload-time = "2026-10-28T06:25:26.575Z" },
+]
+
+[[package]]
 name = "cbor2"
 version = "6.1.4"
 source = { registry = "https://pypi.org/simple" }
@@ -664,7 +673,7 @@ requires-dist = [
     { name = "protobuf", specifier = ">=5.29" },
     { name = "pydantic", specifier = ">=2.13.4" },
     { name = "questionary", specifier = ">=2.1" },
-    { name = "stitch", git = "https://github.com/modal-projects/stitch.git?rev=d9f681fd894b02257da129ec3483a977659cd7ab" },
+    { name = "stitch", git = "https://github.com/modal-projects/stitch.git?rev=b73eedd343b91d2487dfd5b6c25a4795870cf9a4" },
     { name = "tinker", specifier = ">=0.26.0" },
     { name = "uvicorn", specifier = ">=0.52.0" },
     { name = "xxhash", specifier = ">=3.8.1" },
@@ -1261,7 +1270,11 @@ wheels = [
 [[package]]
 name = "stitch"
 version = "0.1.0"
-source = { git = "https://github.com/modal-projects/stitch.git?rev=d9f681fd894b02257da129ec3483a977659cd7ab#d9f681fd894b02257da129ec3483a977659cd7ab" }
+source = { git = "https://github.com/modal-projects/stitch.git?rev=b73eedd343b91d2487dfd5b6c25a4795870cf9a4#b73eedd343b91d2487dfd5b6c25a4795870cf9a4" }
+dependencies = [
+    { name = "autoinference-utils" },
+    { name = "modal" },
+]
 
 [[package]]
 name = "synchronicity"

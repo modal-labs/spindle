@@ -1,13 +1,14 @@
-"""Keep ephemeral pinned-app contexts alive in the process owning spindle.run."""
+"""Keep Stitch pinned sampler runs alive in the process owning spindle.run."""
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import threading
 from contextlib import AsyncExitStack, asynccontextmanager
 
-from .app_tags import app_tags
+from stitch import stop_run
 
 log = logging.getLogger(__name__)
 
@@ -97,36 +98,23 @@ class PinOwner:
 async def open_pinned_app(
     key, *, engine, name, image_id, registry_name, pool, proxy_secret
 ):
-    import hashlib
-
-    import modal
-
-    from .scoped import register_sampler
+    from .scoped import deploy_scoped_stitch_pool
 
     # SDK checkpoint-created models use IDs such as "<session>:train:1".
     _, model_and_version = key.split(":", 1)
     model_id, version = model_and_version.rsplit(":", 1)
-    child = modal.App(
-        name + "-pin-" + hashlib.sha256(key.encode()).hexdigest()[:12],
-        tags=app_tags("inference", model=engine.model, framework="sglang"),
-    )
-    server = register_sampler(
-        child,
-        engine=engine,
-        image=modal.Image.from_id(image_id).add_local_python_source("spindle"),
-        assets=modal.Volume.from_name("spindle-model-assets"),
-        bulletin=modal.Volume.from_name("spindle-snapshot-bulletin", version=2),
-        registry_name=registry_name,
-        slot=None,
+    run_id = name + "-pin-" + hashlib.sha256(key.encode()).hexdigest()[:12]
+    route = await asyncio.to_thread(
+        deploy_scoped_stitch_pool,
+        engine,
+        run_id=run_id,
         model_id=model_id,
         version=int(version),
+        latest=False,
         pool=pool,
-        proxy_secret=proxy_secret,
-        name="sampler",
+        image=image_id,
     )
-    async with child.run.aio():
-        yield {
-            "url": await server.get_url.aio(),
-            "function_id": server.object_id,
-            "app_id": child.app_id,
-        }
+    try:
+        yield route
+    finally:
+        await asyncio.to_thread(stop_run, run_id, clear_state=True)

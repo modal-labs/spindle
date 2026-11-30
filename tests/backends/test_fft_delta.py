@@ -9,9 +9,8 @@ import zstandard
 from runtime_stubs import backend_runtime_imports
 from safetensors import safe_open
 from safetensors.numpy import save_file
-from stitch.types import VersionKind, VersionManifest, VersionRef
 
-from spindle.inference.fft_bulletin import FFTSnapshotBulletin
+from spindle.inference.fft_bulletin import FFTSnapshotBulletin, VersionRef
 
 with backend_runtime_imports():
     from spindle.backends import fft_publication
@@ -111,22 +110,12 @@ def use_fake_runtime(monkeypatch) -> None:
         ),
     )
     monkeypatch.setenv("SPINDLE_DEFINITION_ID", "full-test")
+    monkeypatch.setattr(fft_publication, "resolve_fft_control_from_env", lambda _: None)
 
 
 def test_delta_writer_publishes_first_delta_from_base(tmp_path, monkeypatch) -> None:
-    pool = object()
-    published_pools = []
-    publish_version = fft_publication.stitch_publish_version
+    published = []
     monkeypatch.setenv("SPINDLE_DEFINITION_ID", "full-test")
-    monkeypatch.setattr(fft_publication, "publication_pool", lambda *_: pool)
-    monkeypatch.setattr(
-        fft_publication,
-        "stitch_publish_version",
-        lambda store, selected, path, **kwargs: (
-            published_pools.append(selected),
-            publish_version(store, selected, path, **kwargs),
-        )[1],
-    )
     distributed = SimpleNamespace(
         get_rank=lambda: 0,
         broadcast=lambda tensor, src: None,
@@ -143,6 +132,23 @@ def test_delta_writer_publishes_first_delta_from_base(tmp_path, monkeypatch) -> 
     )
     monkeypatch.setattr(delta_module, "dist", distributed)
     use_fake_runtime(monkeypatch)
+    monkeypatch.setattr(
+        fft_publication,
+        "resolve_fft_control_from_env",
+        lambda model_id: fft_publication.StitchFFTControlTarget(
+            "https://fft-control.modal.run", "sid-1", -1
+        ),
+    )
+
+    class FakeClient:
+        def __init__(self, url):
+            self.url = url
+
+        def publish_version(self, version, **kwargs):
+            published.append((self.url, version, kwargs))
+            return {"version": version}
+
+    monkeypatch.setattr(fft_publication, "StitchClient", FakeClient)
     root = tmp_path / "bulletin"
     board = FFTSnapshotBulletin(root)
     board.claim("run-a")
@@ -208,8 +214,6 @@ def test_delta_writer_publishes_first_delta_from_base(tmp_path, monkeypatch) -> 
     )
 
     snapshot = board.resolve(ref)
-    manifest = VersionManifest.from_hf_index(snapshot, run_id="run-a")
-    assert manifest.kind is VersionKind.DELTA
     index = json.loads(
         (snapshot / "model.safetensors.index.json").read_text(encoding="utf-8")
     )
@@ -237,7 +241,23 @@ def test_delta_writer_publishes_first_delta_from_base(tmp_path, monkeypatch) -> 
         == delta_module.xxhash.xxh3_128(canonical_current.view(np.uint8)).hexdigest()
     )
     assert board.read_latest("run-a") == ref
-    assert published_pools == [pool]
+    assert published == [
+        (
+            "https://fft-control.modal.run",
+            1,
+            {
+                "start": -1,
+                "start_id": "sid-1",
+                "base_version": -1,
+                "publication": {
+                    "manifest": "updates/run-a-v1/model.safetensors.index.json",
+                    "path": "updates/run-a-v1",
+                    "version": 1,
+                    "base_version": 0,
+                },
+            },
+        )
+    ]
 
 
 def test_delta_writer_recovers_after_failed_publish(tmp_path, monkeypatch) -> None:
@@ -311,18 +331,13 @@ def test_delta_writer_recovers_after_failed_publish(tmp_path, monkeypatch) -> No
         hf_checkpoint=str(base_dir),
         bulletin_root=str(root),
     )
-    publish_version = fft_publication.stitch_publish_version
+    original_publish = delta_module.publish_staged
 
-    def fail_after_store(store, _pool, path, *, run_id):
-        manifest = VersionManifest.from_hf_index(path, run_id=run_id)
-        store.publish(manifest, path)
+    def fail_after_store(target_board, *, ref, metadata):
+        target_board.store(ref, target_board.staging_dir(ref), metadata=metadata)
         raise RuntimeError("publish failed")
 
-    monkeypatch.setattr(
-        fft_publication,
-        "stitch_publish_version",
-        fail_after_store,
-    )
+    monkeypatch.setattr(delta_module, "publish_staged", fail_after_store)
     with pytest.raises(RuntimeError, match="publish failed"):
         writer.persist(
             second,
@@ -332,7 +347,7 @@ def test_delta_writer_recovers_after_failed_publish(tmp_path, monkeypatch) -> No
     assert board.read_latest("run-a") == VersionRef("run-a", 1)
     assert not board.snapshot_dir(VersionRef("run-a", 2)).exists()
 
-    monkeypatch.setattr(fft_publication, "stitch_publish_version", publish_version)
+    monkeypatch.setattr(delta_module, "publish_staged", original_publish)
     retry = writer.capture(
         weights=_weights(Bridge()),
         model_id="run-a",
@@ -419,11 +434,10 @@ def test_delta_writer_publishes_unchanged_base_as_version_one(
     ref = VersionRef("run-a", 1)
     board = FFTSnapshotBulletin(root)
     snapshot = board.resolve(ref)
-    manifest = VersionManifest.from_hf_index(snapshot, run_id="run-a")
     index = json.loads(
         (snapshot / "model.safetensors.index.json").read_text(encoding="utf-8")
     )
-    assert manifest.kind is VersionKind.DELTA
+    assert index["metadata"]["delta_encoding"] == "overwrite"
     assert index["metadata"]["base_version"] == 0
     assert index["metadata"]["optimizer_step"] == 0
     assert index["weight_map"] == {}

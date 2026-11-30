@@ -154,66 +154,6 @@ def start_sglang(
     return subprocess.Popen(command, start_new_session=True)
 
 
-def start_fft_sidecar(
-    *,
-    port: int,
-    sglang_port: int,
-    bulletin_root: str,
-    bulletin_volume: str,
-    run_id: str,
-    pinned_version: int | None = None,
-    scoped_registry: str | None = None,
-) -> subprocess.Popen:
-    command = [
-        sys.executable,
-        "-m",
-        "spindle.inference.fft_sidecar",
-        "--port",
-        str(port),
-        "--upstream-url",
-        f"http://127.0.0.1:{sglang_port}",
-        "--bulletin-root",
-        bulletin_root,
-        "--bulletin-volume",
-        bulletin_volume,
-        "--run-id",
-        run_id,
-    ]
-    if scoped_registry is not None:
-        command.extend(["--scoped-registry", scoped_registry])
-    if pinned_version is not None:
-        command.extend(
-            [
-                "--pinned-version",
-                str(pinned_version),
-            ]
-        )
-    return subprocess.Popen(command, start_new_session=True)
-
-
-def start_lora_sidecar(
-    *,
-    port: int,
-    sglang_port: int,
-    bulletin_root: str,
-    bulletin_volume: str,
-) -> subprocess.Popen:
-    command = [
-        sys.executable,
-        "-m",
-        "spindle.inference.lora_sidecar",
-        "--port",
-        str(port),
-        "--upstream-url",
-        f"http://127.0.0.1:{sglang_port}",
-        "--bulletin-root",
-        bulletin_root,
-        "--bulletin-volume",
-        bulletin_volume,
-    ]
-    return subprocess.Popen(command, start_new_session=True)
-
-
 def request_activity(metrics: str) -> tuple[float, float]:
     """SGLang's running or queued and finished request counts, summed over its ranks."""
     totals = {"num_running_reqs": 0.0, "num_queue_reqs": 0.0, "num_requests_total": 0.0}

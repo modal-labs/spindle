@@ -6,10 +6,10 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 from runtime_stubs import backend_runtime_imports
-from stitch.types import VersionRef
 
 from spindle.backends import ModelSpec, SamplerPublication
 from spindle.backends.megatron_runtime.fft.model import apply_fp32_lm_head
+from spindle.inference.fft_bulletin import VersionRef
 
 with backend_runtime_imports():
     from spindle.backends import megatron_fft as fft_backend
