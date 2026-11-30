@@ -1,38 +1,58 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
-import os
-import shutil
-import subprocess
-from concurrent.futures import ThreadPoolExecutor
+import time
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, fields
-from typing import Any
+from pathlib import Path
+from typing import Any, cast
 
-import httpx
-import modal
-from stitch.pools.modal_flash import ModalFlashPool, list_flash_containers
-from stitch.types import VersionRef
+from stitch import Clocks, RunConfig, SGLangConfig, StitchClient, create_run
 
-from spindle.version import deployment_tag
+from spindle.deployments import DeploymentConfig
+from spindle.inference.fft_bulletin import FFTSnapshotBulletin, VersionRef
+from spindle.inference.serving import SGLANG_ENV
+from spindle.startup_timing import StartupTimeline
 
 from .deployment_configs import (
-    PLATFORM_ENV,
-    POOL_CONFIG_ENV,
     platform_from_env,
     pool_config,
     provision_pool,
 )
+from .stitch_pool import (
+    build_pool_config,
+    modal_environment,
+    proxy_auth_headers,
+    resolve_stitch_image,
+    sglang_server_args_for_stitch,
+    stitch_pool_gateway,
+    stop_stitch_pool,
+)
 
 logger = logging.getLogger(__name__)
 
+FFT_VERSIONS_PREFIX = "/bulletin/full"
 
-def proxy_auth_headers() -> dict[str, str]:
-    return {
-        "Modal-Key": os.environ["MODAL_PROXY_TOKEN_ID"],
-        "Modal-Secret": os.environ["MODAL_PROXY_TOKEN_SECRET"],
-    }
+__all__ = [
+    "FFT_VERSIONS_PREFIX",
+    "FFTPoolSpec",
+    "FFTPoolState",
+    "build_stitch_run_config",
+    "deploy_pool",
+    "fft_versions_root",
+    "pool_gateway",
+    "proxy_auth_headers",
+    "start_stitch_pool",
+    "stop_pool",
+]
+
+
+def fft_versions_root(model_id: str, bulletin_root: str = "/bulletin") -> str:
+    """Volume v2 path holding one FFT model's versioned gpu-delta chain."""
+    if not model_id or Path(model_id).name != model_id or model_id in {".", ".."}:
+        raise ValueError(f"invalid FFT model id: {model_id!r}")
+    return f"{bulletin_root.rstrip('/')}/full/{model_id}"
 
 
 @dataclass(frozen=True)
@@ -51,16 +71,24 @@ class FFTPoolSpec:
         return cls(definition_id, "base", False, 0, frontend=frontend)
 
     @classmethod
-    def from_dict(cls, value: dict[str, Any]) -> FFTPoolSpec:
+    def from_dict(cls, value: Mapping[str, Any]) -> FFTPoolSpec:
         return cls(**{f.name: value[f.name] for f in fields(cls) if f.name in value})
 
     @property
-    def app_name(self) -> str:
+    def run_id(self) -> str:
         digest = hashlib.sha256(
             f"{self.definition_id}\0{self.model_id}".encode()
         ).hexdigest()[:16]
         suffix = "latest" if self.latest else f"v{self.version}"
         return f"{self.frontend}-fft-{digest}-{suffix}"
+
+    @property
+    def app_name(self) -> str:
+        return f"stitch-{self.run_id}"
+
+    @property
+    def versions_root(self) -> str:
+        return fft_versions_root(self.model_id)
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -78,126 +106,233 @@ class FFTPoolSpec:
         }
 
 
-class FFTLatestPool(ModalFlashPool):
-    def __init__(
-        self, definition_id: str, model_id: str, frontend: str = "spindle"
-    ) -> None:
-        super().__init__(
-            FFTPoolSpec(definition_id, model_id, True, 0, frontend=frontend).app_name,
-            "Server",
+@dataclass(frozen=True)
+class FFTPoolState:
+    """Persisted Stitch control-plane coordinates for one FFT pool."""
+
+    definition_id: str
+    model_id: str
+    latest: bool
+    version: int
+    frontend: str
+    app_name: str
+    run_id: str
+    control_url: str
+    inference_url: str
+    start_id: str
+    versions_root: str
+    start_version: int = -1
+    min_containers: int | None = None
+    max_containers: int | None = None
+    scaledown_window: int | None = None
+
+    def __post_init__(self) -> None:
+        if not self.control_url:
+            raise ValueError("control_url must be non-empty")
+        if not self.inference_url:
+            raise ValueError("inference_url must be non-empty")
+        if not self.start_id:
+            raise ValueError("start_id must be non-empty")
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> FFTPoolState:
+        return cls(
+            definition_id=str(value["definition_id"]),
+            model_id=str(value["model_id"]),
+            latest=bool(value["latest"]),
+            version=int(value["version"]),
+            frontend=str(value.get("frontend", "spindle")),
+            app_name=str(value["app_name"]),
+            run_id=str(value["run_id"]),
+            control_url=str(value["control_url"]).rstrip("/"),
+            inference_url=str(value["inference_url"]).rstrip("/"),
+            start_id=str(value["start_id"]),
+            versions_root=str(value["versions_root"]),
+            start_version=int(value.get("start_version", -1)),
+            min_containers=(
+                int(value["min_containers"])
+                if value.get("min_containers") is not None
+                else None
+            ),
+            max_containers=(
+                int(value["max_containers"])
+                if value.get("max_containers") is not None
+                else None
+            ),
+            scaledown_window=(
+                int(value["scaledown_window"])
+                if value.get("scaledown_window") is not None
+                else None
+            ),
         )
 
-    def discover_replicas(self) -> list[str]:
-        try:
-            return super().discover_replicas()
-        except modal.exception.NotFoundError:
-            return []
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
-    def wake(self, replicas: list[str], ref: VersionRef) -> None:
-        if not replicas:
-            return
-        upstreams = [
-            upstream
-            for container in list_flash_containers(self.app_name, self.cls_name)
-            if (upstream := _container_upstream(container)) is not None
-        ]
-        if not upstreams:
-            return
-        gateway = self.gateway_url()
-        with httpx.Client(
-            timeout=5.0,
-            trust_env=False,
-            headers=proxy_auth_headers(),
-        ) as client:
 
-            def wake_one(upstream: str) -> None:
-                try:
-                    client.post(
-                        f"{gateway}/wake",
-                        headers={"modal-flash-upstream": upstream},
-                    ).raise_for_status()
-                except Exception as exc:
-                    logger.warning(
-                        "failed to wake upstream %s for %s: %s",
-                        upstream,
-                        ref.identity,
-                        exc,
-                    )
+def build_stitch_run_config(
+    deployment: DeploymentConfig,
+    spec: FFTPoolSpec,
+    *,
+    platform: Mapping[str, Any] | None = None,
+    image: str | None = None,
+) -> RunConfig:
+    """Construct the immutable Stitch RunConfig for one Spindle FFT pool."""
+    if deployment.parameterization != "full":
+        raise ValueError("Stitch FFT pool requires full parameterization")
+    if spec.definition_id != deployment.definition_id:
+        raise ValueError("pool does not match deployment")
 
-            with ThreadPoolExecutor(max_workers=min(16, len(upstreams))) as workers:
-                list(workers.map(wake_one, upstreams))
+    recipe = deployment.recipe
+    resolved_platform: Mapping[str, Any] = (
+        platform if platform is not None else cast(dict[str, Any], recipe.platform)
+    )
+    if any(key.startswith("SPINDLE_") for key in recipe.inference_env):
+        raise ValueError("SPINDLE_ environment variables are managed by Spindle")
+
+    storage: Mapping[str, str] = resolved_platform["storage"]
+    volumes: dict[str, str] = {
+        "/assets": str(storage["assets"]),
+        "/bulletin": str(storage["bulletin"]),
+    }
+    engine = SGLangConfig(
+        server_args=sglang_server_args_for_stitch(deployment),
+        env={**SGLANG_ENV, **recipe.inference_env},
+        pause_mode="in_place",
+    )
+    pool = build_pool_config(
+        deployment,
+        platform=resolved_platform,
+        min_containers=spec.min_containers,
+        max_containers=spec.max_containers,
+        scaledown_window=spec.scaledown_window,
+    )
+    clocks = Clocks(idle=max(float(recipe.pool_idle_timeout_s), 300.0))
+    image_ref = (
+        image
+        if image is not None
+        else resolve_stitch_image(recipe.inference_image, resolved_platform)
+    )
+    return RunConfig(
+        run_id=spec.run_id,
+        image=image_ref,
+        volumes=volumes,
+        checkpoint=deployment.asset_path,
+        versions=spec.versions_root,
+        engine=engine,
+        pool=pool,
+        clocks=clocks,
+    )
+
+
+def _pinned_publication(
+    spec: FFTPoolSpec, *, bulletin_root: str = "/bulletin"
+) -> dict[str, Any]:
+    ref = VersionRef(spec.model_id, spec.version)
+    board = FFTSnapshotBulletin(bulletin_root)
+    try:
+        return board.publication_payload(ref)
+    except FileNotFoundError:
+        return {
+            "manifest": f"updates/{ref.identity}/model.safetensors.index.json",
+            "path": f"updates/{ref.identity}",
+            "version": spec.version,
+            "base_version": spec.version - 1,
+        }
+
+
+def start_stitch_pool(
+    control_url: str,
+    *,
+    spec: FFTPoolSpec,
+    publication: dict[str, Any] | None = None,
+    timeout: float = 60.0,
+    client_factory: Callable[[str], StitchClient] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Start a Stitch FFT pool at base (-1) for latest/base pools, or at a pinned version."""
+    client = (
+        client_factory(control_url)
+        if client_factory is not None
+        else StitchClient(control_url, timeout=timeout)
+    )
+    if spec.latest or spec.version == 0:
+        start_version = -1
+        reply = client.start(-1)
+    else:
+        start_version = spec.version
+        pub = publication if publication is not None else _pinned_publication(spec)
+        reply = client.start(spec.version, publication=pub)
+    if not isinstance(reply, dict):
+        raise RuntimeError("Stitch Control /start returned a non-object response")
+    if not reply.get("start_id") or not reply.get("inference_url"):
+        raise RuntimeError(
+            f"Stitch Control /start reply missing start_id or inference_url: {reply!r}"
+        )
+    return start_version, reply
 
 
 async def pool_gateway(spec: FFTPoolSpec) -> str:
-    return await ModalFlashPool(spec.app_name, "Server").gateway_url_async()
+    return await stitch_pool_gateway(spec.app_name)
 
 
-def deploy_pool(spec: FFTPoolSpec, *, config=None, platform=None) -> str:
-    pool = ModalFlashPool(spec.app_name, "Server")
-    try:
-        return pool.gateway_url()
-    except Exception as exc:
-        if not isinstance(exc, modal.exception.NotFoundError):
-            raise
+def deploy_pool(
+    spec: FFTPoolSpec,
+    *,
+    config: DeploymentConfig | None = None,
+    platform: dict[str, Any] | None = None,
+    image: str | None = None,
+    publication: dict[str, Any] | None = None,
+) -> FFTPoolState:
+    """Deploy (or reuse) a Stitch FFT run and start its Control service."""
     if config is None:
         saved = pool_config(spec.definition_id)
         if saved is None:
             raise ValueError(f"missing deployment config: {spec.definition_id}")
-        return provision_pool(saved, spec, platform or platform_from_env())
-    modal_cli = shutil.which("modal")
-    if modal_cli is None:
-        raise RuntimeError("modal CLI is unavailable")
+        result = provision_pool(saved, spec, platform or platform_from_env())
+        if isinstance(result, FFTPoolState):
+            return result
+        if isinstance(result, Mapping):
+            return FFTPoolState.from_dict(result)
+        raise RuntimeError(f"unexpected FFT pool provision reply: {result!r}")
 
-    platform = platform or config.recipe.platform
-    recipe_env = {
-        POOL_CONFIG_ENV: config.model_dump_json(),
-        PLATFORM_ENV: json.dumps(platform),
-    }
-    env = {**os.environ, **spec.env(), **recipe_env}
-    command = [
-        modal_cli,
-        "deploy",
-        "-m",
-        "spindle.providers.modal.deployment_pool_app",
-        "--name",
-        spec.app_name,
-        "--tag",
-        deployment_tag(),
-    ]
-    environment = platform["modal"]["environment"]
-    if environment:
-        command.extend(["--env", environment])
-    subprocess.run(command, env=env, check=True)
-    return pool.gateway_url()
+    resolved_platform: dict[str, Any] = (
+        platform
+        if platform is not None
+        else cast(dict[str, Any], config.recipe.platform)
+    )
+    run_config = build_stitch_run_config(
+        config, spec, platform=resolved_platform, image=image
+    )
+    started_at = time.time()
+    environment = resolved_platform["modal"]["environment"]
+    with modal_environment(environment):
+        run = create_run(run_config)
+    start_version, reply = start_stitch_pool(
+        run.url, spec=spec, publication=publication
+    )
+    state = FFTPoolState(
+        definition_id=spec.definition_id,
+        model_id=spec.model_id,
+        latest=spec.latest,
+        version=spec.version,
+        frontend=spec.frontend,
+        app_name=run.app_name,
+        run_id=run_config.run_id,
+        control_url=run.url.rstrip("/"),
+        inference_url=str(reply["inference_url"]).rstrip("/"),
+        start_id=str(reply["start_id"]),
+        versions_root=run_config.versions,
+        start_version=start_version,
+        min_containers=spec.min_containers,
+        max_containers=spec.max_containers,
+        scaledown_window=spec.scaledown_window,
+    )
+    StartupTimeline("sampler-pool", origin=started_at, labels=spec.as_dict()).mark(
+        "pool_deployed"
+    )
+    return state
 
 
 def stop_pool(spec: FFTPoolSpec) -> None:
-    modal_cli = shutil.which("modal")
-    if modal_cli is None:
-        raise RuntimeError("modal CLI is unavailable")
-    command = [modal_cli, "app", "stop", "-y", spec.app_name]
-    environment = os.environ.get("MODAL_ENVIRONMENT")
-    if environment:
-        command.extend(["--env", environment])
-    result = subprocess.run(command, capture_output=True, text=True)
-    # Modal's CLI exits with 1 when the desired stopped state already holds.
-    # Keep other failures visible so the registry entry can be retried later.
-    already_stopped = result.returncode == 1 and any(
-        line.strip().startswith("App is already stopped.")
-        for line in (result.stdout + "\n" + result.stderr).splitlines()
-    )
-    if not already_stopped:
-        result.check_returncode()
-
-
-def _container_upstream(container) -> str | None:
-    if isinstance(container, dict):
-        host = container.get("host")
-        port = container.get("port")
-    else:
-        host = getattr(container, "host", None)
-        port = getattr(container, "port", None)
-    if not host:
-        return None
-    host = str(host).removeprefix("https://").removeprefix("http://").rstrip("/")
-    return f"{host}:{port}" if port else host
+    """Stop the Stitch FFT app and clear persisted control state."""
+    stop_stitch_pool(spec.run_id)

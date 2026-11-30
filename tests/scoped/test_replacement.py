@@ -1,17 +1,8 @@
 import asyncio
 from types import SimpleNamespace
 
-import httpx
 import pytest
-from stitch.sync import ConstraintUnmet
-from stitch.types import VersionConstraint, VersionRef
 
-from spindle.inference.scoped_sidecar import (
-    AssignedReconciler,
-    AssignedSnapshotStore,
-    assigned_app,
-    _expected_run,
-)
 from spindle.providers.modal.scoped_assignment import claim_model
 
 
@@ -96,86 +87,6 @@ def test_retry_after_spawn_failure_keeps_assignment():
     asyncio.run(check())
 
 
-def test_stitch_run_switch_drains_old_requests_and_gates_new_identity():
-    async def check():
-        events = []
-
-        async def reset():
-            events.append("reset")
-
-        async def pause():
-            events.append("pause")
-
-        async def resume():
-            events.append("resume")
-
-        engine = SimpleNamespace(reset=reset, pause=pause, resume=resume)
-        reconciler = AssignedReconciler(store=None, engine=engine, run_id="a")
-        reconciler.applied = VersionRef("a", 7)
-        token = _expected_run.set("a")
-        async with reconciler.gate.admit(VersionConstraint(min_version=7)):
-            switch = asyncio.create_task(reconciler._switch_run("b"))
-            await asyncio.sleep(0)
-            assert not switch.done() and events == []
-        await switch
-        assert events == ["pause", "reset", "resume"]
-        assert reconciler.applied == VersionRef("b", 0)
-        with pytest.raises(ConstraintUnmet):
-            async with reconciler.gate.admit(VersionConstraint()):
-                pass
-        _expected_run.reset(token)
-        token = _expected_run.set("b")
-        with pytest.raises(ConstraintUnmet):
-            async with reconciler.gate.admit(VersionConstraint(min_version=1)):
-                pass
-        reconciler.applied = VersionRef("b", 1)
-        async with reconciler.gate.admit(VersionConstraint(min_version=1)) as served:
-            assert served == VersionRef("b", 1)
-        _expected_run.reset(token)
-
-    asyncio.run(check())
-
-
-def test_http_admission_rejects_old_handles_and_waits_for_run_switch():
-    async def check():
-        registry = Registry({"slot:0": "b"})
-        engine = SimpleNamespace(
-            base_url=lambda: "http://unused", blocked_routes=lambda: ()
-        )
-        reconciler = AssignedReconciler(store=None, engine=engine, run_id="a")
-        reconciler.applied = VersionRef("a", 999)
-        app = assigned_app(reconciler, engine, registry)
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test"
-        ) as client:
-            old = await client.post("/generate", json={"weight_run_id": "a"})
-            assert old.status_code == 410
-            new = await client.post(
-                "/generate",
-                json={"weight_run_id": "b", "weight_version": {"min_version": 1}},
-            )
-            assert new.status_code == 409  # a/999 must never satisfy b/1.
-
-    asyncio.run(check())
-
-
-def test_assigned_store_changes_pointer_without_rewriting_pinned_history(tmp_path):
-    from spindle.inference.full_bulletin import (
-        FFTSnapshotBulletin,
-        PinnedFFTSnapshotStore,
-    )
-
-    board = FFTSnapshotBulletin(tmp_path)
-    board.claim("a")
-    values = {"slot:0": "b"}
-    store = AssignedSnapshotStore(board, "a", values)
-    store.refresh()
-    assert store.read_pointer() == VersionRef("b", 0)
-    assert PinnedFFTSnapshotStore(
-        board, VersionRef("a", 0)
-    ).read_pointer() == VersionRef("a", 0)
-
-
 def test_old_creation_retry_cannot_resurrect_a_placed_model():
     async def check():
         registry = Registry({"slot:0": "a", "placement:a": {"engine": "dead"}})
@@ -191,34 +102,5 @@ def test_old_creation_retry_cannot_resurrect_a_placed_model():
             await claim_model(
                 registry, SimpleNamespace(get=registry.read), engines, "engine", "a"
             )
-
-    asyncio.run(check())
-
-
-def test_cpu_run_switch_retires_after_drain_without_resetting_cache(monkeypatch):
-    import spindle.inference.scoped_sidecar as module
-
-    async def check():
-        events = []
-
-        async def reset():
-            raise AssertionError("CPU cache reset is unsupported")
-
-        async def retire():
-            events.append("retired")
-            raise RuntimeError("simulated container termination")
-
-        monkeypatch.setattr(module, "retire_replica", retire)
-        engine = SimpleNamespace(delta_update_mode="cpu", reset=reset)
-        reconciler = AssignedReconciler(store=None, engine=engine, run_id="a")
-        reconciler.applied = VersionRef("a", 1)
-        async with reconciler.gate.admit(VersionConstraint(min_version=1)):
-            switch = asyncio.create_task(reconciler._switch_run("b"))
-            await asyncio.sleep(0)
-            assert not switch.done() and events == []
-        with pytest.raises(RuntimeError, match="simulated container termination"):
-            await switch
-        assert events == ["retired"]
-        assert reconciler.applied == VersionRef("a", 1)  # Never relabel old weights.
 
     asyncio.run(check())

@@ -10,11 +10,9 @@ import shutil
 import tempfile
 import threading
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-
-from stitch.stores.base import Store
-from stitch.types import VersionManifest, VersionRef, decide_pointer_move
 
 _INDEX = "model.safetensors.index.json"
 _MANIFEST = "snapshot.json"
@@ -23,6 +21,56 @@ _POINTER = "latest"
 
 class FFTSnapshotNotFound(FileNotFoundError):
     pass
+
+
+class PointerRewind(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class VersionRef:
+    """Identifies one immutable FFT snapshot version for a model run."""
+
+    run_id: str
+    version: int
+
+    def __post_init__(self) -> None:
+        if (
+            not self.run_id
+            or Path(self.run_id).name != self.run_id
+            or self.run_id in {".", ".."}
+        ):
+            raise ValueError(f"invalid FFT snapshot run_id: {self.run_id!r}")
+        if (
+            isinstance(self.version, bool)
+            or not isinstance(self.version, int)
+            or self.version < 0
+        ):
+            raise ValueError(f"invalid FFT snapshot version: {self.version!r}")
+
+    @property
+    def identity(self) -> str:
+        return f"{self.run_id}-v{self.version}"
+
+    @classmethod
+    def parse(cls, value: str) -> VersionRef:
+        run_id, sep, ver = value.rpartition("-v")
+        if not sep or not run_id or not ver.isdigit():
+            raise ValueError(f"invalid FFT version identity: {value!r}")
+        return cls(run_id, int(ver))
+
+
+def _check_pointer_move(current: VersionRef | None, target: VersionRef) -> None:
+    if current is None or current == target:
+        return
+    if current.run_id != target.run_id:
+        raise ValueError(
+            f"cannot move pointer from run {current.run_id!r} to {target.run_id!r}"
+        )
+    if target.version < current.version:
+        raise PointerRewind(
+            f"cannot rewind FFT pointer from {current.identity} to {target.identity}"
+        )
 
 
 class FFTSnapshotBulletin:
@@ -73,7 +121,7 @@ class FFTSnapshotBulletin:
             current = self.read_latest(run_id)
             if current == ref:
                 return ref
-            decide_pointer_move(current, ref)
+            _check_pointer_move(current, ref)
             self._advance(ref)
             self._commit_volume()
         return ref
@@ -126,10 +174,10 @@ class FFTSnapshotBulletin:
 
     def advance(self, ref: VersionRef) -> bool:
         with self._lock:
-            current = self.read_latest(ref.run_id)  # ty: ignore[invalid-argument-type]
+            current = self.read_latest(ref.run_id)
             if current == ref:
                 return False
-            decide_pointer_move(current, ref)
+            _check_pointer_move(current, ref)
             self._advance(ref)
             self._commit_volume()
             return True
@@ -174,6 +222,22 @@ class FFTSnapshotBulletin:
             raise FFTSnapshotNotFound(ref.identity)
         return metadata
 
+    def publication_payload(self, ref: VersionRef) -> dict[str, Any]:
+        """Build the Stitch 0.1.0 gpu-delta publication descriptor for `ref`."""
+        target = self.resolve(ref)
+        rel_dir = target.relative_to(self._run_dir(ref.run_id)).as_posix()
+        index = json.loads((target / _INDEX).read_text(encoding="utf-8"))
+        meta = index.get("metadata") or {}
+        payload: dict[str, Any] = {
+            "manifest": f"{rel_dir}/{_INDEX}",
+            "path": rel_dir,
+            "version": ref.version,
+            "base_version": int(meta.get("base_version", ref.version - 1)),
+        }
+        if plan_digest := meta.get("plan_digest"):
+            payload["plan_digest"] = str(plan_digest)
+        return payload
+
     def _advance(self, ref: VersionRef) -> None:
         run_dir = self._run_dir(ref.run_id)
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -192,80 +256,6 @@ class FFTSnapshotBulletin:
     def _validate_ref(ref: VersionRef) -> None:
         if ref.version <= 0:
             raise ValueError(f"invalid FFT snapshot ref: {ref.identity}")
-        run_id = ref.run_id
-        if not run_id or Path(run_id).name != run_id or run_id in {".", ".."}:
-            raise ValueError(f"invalid FFT snapshot ref: {ref.identity}")
-
-
-class FFTSnapshotStore(Store):
-    def __init__(self, bulletin: FFTSnapshotBulletin, run_id: str) -> None:
-        if not run_id:
-            raise ValueError("run_id is required")
-        self.bulletin = bulletin
-        self.run_id = run_id
-
-    def refresh(self) -> None:
-        if self.bulletin._refresh is None:
-            return
-        result = self.bulletin._refresh()
-        if inspect.isawaitable(result):
-            asyncio.run(result)
-
-    def read_pointer(self) -> VersionRef | None:
-        return self.bulletin.read_latest(self.run_id)
-
-    def advance_pointer(self, ref: VersionRef) -> None:
-        self._check_run(ref)
-        self.bulletin.advance(ref)
-
-    def claim(self, boot: VersionRef) -> None:
-        if boot.run_id != self.run_id:
-            raise ValueError(f"store is scoped to run {self.run_id!r}, got {boot!r}")
-        if boot.version != 0:
-            raise ValueError(f"FFT runs boot at version 0, got {boot!r}")
-        self.bulletin.claim(boot.run_id)
-
-    def read_manifest(self, ref: VersionRef) -> VersionManifest:
-        self._check_run(ref)
-        source = self.bulletin.resolve(ref)
-        return VersionManifest.from_hf_index(source, run_id=ref.run_id)
-
-    def publish(self, manifest: VersionManifest, files_dir: str) -> None:
-        self._check_run(manifest.ref)
-        source = Path(files_dir)
-        self.bulletin.store(
-            manifest.ref,
-            source,
-            metadata=_index_metadata(source),
-        )
-
-    def materialize(self, ref: VersionRef) -> str:
-        self._check_run(ref)
-        return str(self.bulletin.resolve(ref))
-
-    def commit(self) -> None:
-        self.bulletin._commit_volume()
-
-    def _check_run(self, ref: VersionRef) -> None:
-        if ref.run_id != self.run_id:
-            raise ValueError(
-                f"store is scoped to run {self.run_id!r}, got {ref.run_id!r}"
-            )
-
-
-class PinnedFFTSnapshotStore(FFTSnapshotStore):
-    def __init__(
-        self,
-        bulletin: FFTSnapshotBulletin,
-        ref: VersionRef,
-    ) -> None:
-        if ref.run_id is None:
-            raise ValueError("pinned store requires a run_id")
-        super().__init__(bulletin, ref.run_id)
-        self.ref = ref
-
-    def read_pointer(self) -> VersionRef:
-        return self.ref
 
 
 def _stamp_index(
@@ -293,18 +283,6 @@ def _stamp_index(
         json.dumps(index, sort_keys=True, separators=(",", ":")),
         encoding="utf-8",
     )
-
-
-def _index_metadata(source: Path) -> dict[str, Any]:
-    try:
-        metadata = json.loads((source / _INDEX).read_text(encoding="utf-8")).get(
-            "metadata"
-        )
-    except (FileNotFoundError, json.JSONDecodeError) as exc:
-        raise ValueError(f"invalid FFT snapshot index: {source / _INDEX}") from exc
-    if not isinstance(metadata, dict):
-        raise ValueError(f"invalid FFT snapshot metadata: {source / _INDEX}")
-    return metadata
 
 
 def _index_safetensors(source: Path) -> dict[str, Any]:

@@ -89,6 +89,7 @@ def run(
             app, api, manage, servers, prepare_assets, sampler_image = resources
             with app.run():
                 try:
+                    registry.put("sampler_image_id", sampler_image.object_id)
                     registry.put(
                         "routes",
                         [
