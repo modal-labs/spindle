@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 StabilityFieldPolicy = Literal["off", "allowed", "default"]
 StabilityField = Literal[
@@ -22,6 +22,14 @@ STABILITY_FIELDS: tuple[StabilityField, ...] = (
 DEFAULT_CAPTURE_TTL_SECONDS = 86_400
 
 
+def _validate_start_len(value: object) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError("routed_experts_start_len must be a non-negative integer")
+    return value
+
+
 class StabilityInfo(BaseModel):
     """Per-field client request for server-side stability info capture.
 
@@ -32,8 +40,14 @@ class StabilityInfo(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     routed_experts: bool | None = None
+    routed_experts_start_len: int | None = None
     sampling_mask: bool | None = None
     sampling_probabilities: bool | None = None
+
+    @field_validator("routed_experts_start_len", mode="before")
+    @classmethod
+    def _check_start_len(cls, value: object) -> int | None:
+        return _validate_start_len(value)
 
 
 class RecipeStabilityConfig(BaseModel):
@@ -63,10 +77,19 @@ class CapturePlan(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     routed_experts: bool = False
+    routed_experts_start_len: int = Field(default=0, ge=0)
     sampling_mask: bool = False
     sampling_probabilities: bool = False
     sampling_mask_top_k: int | None = None
     ttl_seconds: int = Field(default=DEFAULT_CAPTURE_TTL_SECONDS, ge=1)
+
+    @field_validator("routed_experts_start_len", mode="before")
+    @classmethod
+    def _check_start_len(cls, value: object) -> int:
+        validated = _validate_start_len(value)
+        if validated is None:
+            raise ValueError("routed_experts_start_len must be a non-negative integer")
+        return validated
 
     @property
     def any_enabled(self) -> bool:
@@ -100,12 +123,14 @@ def stability_request_is_active(value: StabilityRequest) -> bool:
         return False
     if parsed is True:
         return True
-    return any(getattr(parsed, field) is True for field in STABILITY_FIELDS)
+    return any(getattr(parsed, field) is True for field in STABILITY_FIELDS) or bool(
+        parsed.routed_experts_start_len
+    )
 
 
 def serialize_stability_request(
     value: StabilityRequest,
-) -> bool | dict[str, bool | None]:
+) -> bool | dict[str, bool | int | None]:
     """Wire representation for /api/v1/asample."""
     parsed = parse_stability_request(value)
     if parsed is None:
@@ -129,6 +154,7 @@ def resolve_capture_plan(
         else RecipeStabilityConfig.model_validate(dict(recipe_config or {}))
     )
     if parsed is True:
+        start_len = 0
         resolved = {
             field: getattr(policy, field) == "default" for field in STABILITY_FIELDS
         }
@@ -158,11 +184,20 @@ def resolve_capture_plan(
         if resolved["sampling_probabilities"] and parsed.sampling_mask is False:
             raise ValueError("sampling_probabilities requires sampling_mask")
 
+        start_len = parsed.routed_experts_start_len or 0
+        if start_len > 0 and not resolved["routed_experts"]:
+            if policy.routed_experts == "off":
+                raise ValueError(
+                    "stability info capture for 'routed_experts' is disabled by this deployment"
+                )
+            raise ValueError("routed_experts_start_len requires routed_experts capture")
+
     if resolved["sampling_probabilities"]:
         resolved["sampling_mask"] = True
 
     plan = CapturePlan(
         routed_experts=resolved["routed_experts"],
+        routed_experts_start_len=start_len if resolved["routed_experts"] else 0,
         sampling_mask=resolved["sampling_mask"],
         sampling_probabilities=resolved["sampling_probabilities"],
         sampling_mask_top_k=(
