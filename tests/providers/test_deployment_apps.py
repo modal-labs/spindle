@@ -866,6 +866,37 @@ def test_samplers_keep_sglang_caches_local_unless_the_recipe_moves_them(builders
     assert app.servers["Server"][0]["env"]["SGLANG_CACHE_DIR"] == "/tmp/sglang"
 
 
+def test_build_rollout_app_sets_frontend_app_id_env(builders, monkeypatch):
+    row = deployment()
+    pool = LoraPoolSpec(row.definition_id)
+    monkeypatch.delenv("SPINDLE_FRONTEND_APP_ID", raising=False)
+
+    app_unset, _ = deployment_apps.build_rollout_app(row, pool, image="test")
+    assert "SPINDLE_FRONTEND_APP_ID" not in app_unset.servers["Server"][0]["env"]
+
+    app, _ = deployment_apps.build_rollout_app(
+        row, pool, image="test", frontend_app_id="ap-frontend-123"
+    )
+    assert (
+        app.servers["Server"][0]["env"]["SPINDLE_FRONTEND_APP_ID"] == "ap-frontend-123"
+    )
+    assert "SPINDLE_FRONTEND_APP_ID" not in os.environ
+
+    monkeypatch.setenv("SPINDLE_FRONTEND_APP_ID", "ap-from-env")
+    app_explicit, _ = deployment_apps.build_rollout_app(
+        row, pool, image="test", frontend_app_id="ap-frontend-123"
+    )
+    assert (
+        app_explicit.servers["Server"][0]["env"]["SPINDLE_FRONTEND_APP_ID"]
+        == "ap-frontend-123"
+    )
+    app_from_env, _ = deployment_apps.build_rollout_app(row, pool, image="test")
+    assert (
+        app_from_env.servers["Server"][0]["env"]["SPINDLE_FRONTEND_APP_ID"]
+        == "ap-from-env"
+    )
+
+
 def test_launchers_do_not_reparse_backend_config(builders, monkeypatch):
     row = deployment()
 
