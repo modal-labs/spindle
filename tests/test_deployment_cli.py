@@ -49,6 +49,8 @@ def deployed(monkeypatch):
         fail=None,
         images=[],
         weights=[],
+        rollout_builds=[],
+        frontend_lookups=[],
     )
 
     class FakeApp:
@@ -109,11 +111,18 @@ def deployed(monkeypatch):
         ),
     )
     monkeypatch.setattr(cli.modal, "enable_output", lambda: nullcontext())
-    monkeypatch.setattr(
-        cli,
-        "build_rollout_app",
-        lambda row, pool, platform: (FakeApp(pool.app_name, "pool"), None),
-    )
+
+    def lookup_frontend_app_id(frontend, environment):
+        state.frontend_lookups.append((frontend, environment))
+        return f"ap-{frontend}" if state.platform is not None else None
+
+    monkeypatch.setattr(cli, "frontend_app_id", lookup_frontend_app_id)
+
+    def build_rollout(row, pool, platform, *, frontend_app_id=None):
+        state.rollout_builds.append((pool.app_name, frontend_app_id))
+        return FakeApp(pool.app_name, "pool"), None
+
+    monkeypatch.setattr(cli, "build_rollout_app", build_rollout)
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(
         cli,
@@ -367,8 +376,14 @@ def test_inference_changes_refresh_existing_pools_and_retry_before_frontend(
     assert deployed.configs[0]["recipe"]["inference_max_replicas"] == 8
     deployed.fail = None
     deployed.calls.clear()
+    deployed.rollout_builds.clear()
+    deployed.frontend_lookups.clear()
     cli.deploy([changed])
     assert deployed.calls == ["inference", "pool", "frontend"]
+    assert deployed.frontend_lookups == [
+        (row.recipe.platform["frontend"], row.recipe.platform["modal"]["environment"])
+    ]
+    assert deployed.rollout_builds == [(pool.app_name, "ap-spindle")]
 
 
 @pytest.mark.parametrize(
