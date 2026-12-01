@@ -101,12 +101,14 @@ def load_transformer(base_model: str, family: str) -> MiniMaxH3Transformer3DMode
         snapshot_download(base_model, allow_patterns=[f"{FAMILY_SUBFOLDERS[family]}/*"])
     )
     folder = root / FAMILY_SUBFOLDERS[family]
+    # safetensors maps a bare "cuda" to device 0, not the rank's current device.
+    device = torch.device("cuda", torch.cuda.current_device())
     with init_empty_weights():
         model = MiniMaxH3Transformer3DModel()
     geometry = dict(model.config)
     for shard in sorted(folder.glob("model-*.safetensors")):
         state = convert_minimax_h3_transformer_checkpoint_to_diffusers(
-            load_file(shard, device="cuda"), geometry, qkv_layout="interleaved"
+            load_file(shard, device=str(device)), geometry, qkv_layout="interleaved"
         )
         unexpected = model.load_state_dict(
             state, strict=False, assign=True
@@ -120,7 +122,7 @@ def load_transformer(base_model: str, family: str) -> MiniMaxH3Transformer3DMode
     fp32_modules = tuple(model._keep_in_fp32_modules or ())
     for name, module in model.named_modules():
         dtype = torch.float32 if name.split(".")[0] in fp32_modules else torch.bfloat16
-        module.to(device="cuda", dtype=dtype, non_blocking=True)
+        module.to(device=device, dtype=dtype, non_blocking=True)
     model.requires_grad_(False)
     return model
 

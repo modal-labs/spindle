@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import subprocess
 import time
+import traceback
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -40,6 +41,14 @@ def adapter_gradient(backend: MiniMaxH3LoraBackend) -> torch.Tensor:
 
 
 def worker(rank: int, world: int, commit: str) -> None:
+    try:
+        run_worker(rank, world, commit)
+    except BaseException:
+        print(f"rank {rank} failed:\n{traceback.format_exc()[-1500:]}", flush=True)
+        raise
+
+
+def run_worker(rank: int, world: int, commit: str) -> None:
     from diffusers import ContextParallelConfig
     from tinker import AdamParams, LoraConfig
 
