@@ -111,6 +111,16 @@ async def sample_task(
     last_n = request.get("prompt_logprobs_last_n")
     # SGLang leaves the first scored position empty, so start one token early.
     logprob_start_len = len(prompt) - last_n - 1 if last_n else 0
+    routed_experts_start_len = (
+        capture_plan.routed_experts_start_len
+        if capture_plan is not None and capture_plan.routed_experts
+        else 0
+    )
+    if routed_experts_start_len > len(prompt):
+        raise ValueError(
+            f"routed_experts_start_len ({routed_experts_start_len}) exceeds "
+            f"prompt length ({len(prompt)})"
+        )
     if data_parallel_size < 1:
         raise ValueError("data_parallel_size must be positive")
     request_id = str(task["request_id"])
@@ -171,6 +181,7 @@ async def sample_task(
                     cache_affinity_id=cache_affinity_id,
                     routed_dp_rank=routed_dp_rank,
                     replay_flags=sglang_capture_flags,
+                    routed_experts_start_len=routed_experts_start_len,
                     capture_spec=(
                         {
                             "session_id": capture_session_id,
@@ -246,6 +257,7 @@ async def _sample_one(
     cache_affinity_id: str | None,
     routed_dp_rank: int,
     replay_flags: dict[str, bool],
+    routed_experts_start_len: int = 0,
     capture_spec: dict[str, Any] | None = None,
     prompt_logprobs: bool,
     topk_prompt_logprobs: int,
@@ -276,7 +288,7 @@ async def _sample_one(
     if replay_flags["return_sampling_probabilities"]:
         body["sampling_logprobs_mode"] = "support"
     if replay_flags["return_routed_experts"]:
-        body["routed_experts_start_len"] = 0
+        body["routed_experts_start_len"] = routed_experts_start_len
     if capture_spec is not None:
         body["_spindle_capture"] = capture_spec
     if cache_affinity_id is not None:
@@ -543,8 +555,21 @@ def validate_sample_request(request: dict[str, Any]) -> None:
                 f"{key} has been removed; pass record_stability_info via "
                 "Tinker SDK or spindle.tinker instead"
             )
-    if "record_stability_info" in request:
+    parsed_stability = (
         parse_stability_request(request.get("record_stability_info"))
+        if "record_stability_info" in request
+        else None
+    )
+    if (
+        parsed_stability is not None
+        and parsed_stability.routed_experts_start_len is not None
+    ):
+        prompt_length = sum(map(len, _chunk_tokens(request.get("prompt") or {})))
+        if parsed_stability.routed_experts_start_len > prompt_length:
+            raise ValueError(
+                f"routed_experts_start_len ({parsed_stability.routed_experts_start_len}) "
+                f"exceeds prompt length ({prompt_length})"
+            )
     if int(request.get("num_samples", 1)) < 1:
         raise ValueError("num_samples must be positive")
     if int(request.get("topk_prompt_logprobs") or 0) < 0:

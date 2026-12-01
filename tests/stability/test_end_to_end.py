@@ -412,3 +412,236 @@ def test_stability_sampling_client_unwraps_future_subclass_and_delegates_sample_
         )
     )
     assert result == "async_ok"
+    with pytest.raises(ValueError, match="requires record_stability_info"):
+        wrapped.sample(
+            prompt=types.ModelInput.from_ints([1]),
+            num_samples=1,
+            sampling_params=types.SamplingParams(max_tokens=1),
+            routed_experts_start_len=1,
+        )
+
+
+def test_multiturn_incremental_routed_experts_start_len_end_to_end(
+    tmp_path: Path,
+) -> None:
+    store = InMemoryCaptureStore()
+    seen_commands: list[ForwardBackwardInput] = []
+    seen_start_lens: list[int] = []
+
+    class _CapturingExecutor(TinkerStubExecutor):
+        async def execute_forward_backward_batch(
+            self, executions: tuple[Command, ...]
+        ) -> tuple[object, ...]:
+            for cmd in executions:
+                seen_commands.append(cmd.payload)
+            return await super().execute_forward_backward_batch(executions)
+
+    # Deterministic per-global-position routes: row i fills with (i + 1) across 2x4.
+    def fake_sglang(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert body.get("return_routed_experts") is True
+        start_len = int(body["routed_experts_start_len"])
+        seen_start_lens.append(start_len)
+        prompt = body["input_ids"]
+        response = [20, 21] if len(prompt) == 3 else [40, 41]
+        total_inputs = len(prompt) + len(response) - 1
+        rows = np.stack(
+            [
+                np.full((2, 4), pos + 1, dtype=np.uint8)
+                for pos in range(start_len, total_inputs)
+            ],
+            axis=0,
+        )
+        return httpx.Response(
+            200,
+            json={
+                "meta_info": {
+                    "finish_reason": {"type": "stop"},
+                    "output_token_logprobs": [
+                        [math.log(0.75), response[0]],
+                        [math.log(0.75), response[1]],
+                    ],
+                    "routed_experts": base64.b64encode(rows.tobytes()).decode("ascii"),
+                    "routed_experts_dtype": "uint8",
+                }
+            },
+        )
+
+    sidecar_app = create_sidecar_app(
+        SnapshotBulletin(tmp_path / "bulletin"),
+        "http://sglang",
+        transport=httpx.MockTransport(fake_sglang),
+        capture_store=store,
+        capture_num_layers=2,
+        capture_experts_per_token=4,
+    )
+
+    class _SidecarSampler:
+        async def __call__(self, task: SamplingTask) -> dict:
+            async with (
+                sidecar_app.router.lifespan_context(sidecar_app),
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=sidecar_app),
+                    base_url="http://sidecar",
+                ) as client,
+            ):
+                return await sample_task(
+                    {
+                        "request_id": task.request_id,
+                        "session_id": task.session_id,
+                        "sampling_session_id": task.sampling_session_id,
+                        "payload": task.payload,
+                        "capture_plan": task.capture_plan,
+                    },
+                    "http://sidecar",
+                    client=client,
+                )
+
+    engines = LocalEnginePlatform(
+        "moe-lora",
+        lambda: _CapturingExecutor(),
+        capture_store=store,
+    )
+    definitions = (
+        SimpleNamespace(
+            definition_id="moe-lora",
+            name="moe-lora",
+            model="Qwen/Qwen3-8B",
+            weights_repo="Qwen/Qwen3-8B",
+            parameterization="lora",
+            max_context_length=4096,
+            stability_info={"routed_experts": "default", "ttl_seconds": 3600},
+        ),
+    )
+    control_plane = ControlPlane(
+        InMemoryKeyValueStore(),
+        engines,
+        sampling_tasks=LocalSamplingTaskPlatform(_SidecarSampler()),
+        capture_store=store,
+    )
+    app = create_control_plane_app(
+        control_plane, definitions, api_key="tml-test", retrieve_window=5.0
+    )
+
+    with serve(app) as url:
+        service = SpindleServiceClient(base_url=url, api_key="tml-test")
+        trainer = service.create_lora_training_client(base_model="moe-lora", rank=8)
+        sampler = trainer.save_weights_and_get_sampling_client(
+            name="step-0", record_stability_info=True
+        )
+
+        # Turn 1: prompt [10, 11, 12] -> response [20, 21]; routes captured from 0.
+        turn1 = sampler.sample(
+            prompt=types.ModelInput.from_ints([10, 11, 12]),
+            num_samples=1,
+            sampling_params=types.SamplingParams(max_tokens=2, temperature=1.0),
+        ).result()
+        seq1 = turn1.sequences[0]
+        assert seq1.sequence_id is not None
+
+        # Turn 2: append observation [30, 31]; capture only from the Turn 1 boundary token (index 4).
+        turn2_prompt = [10, 11, 12, 20, 21, 30, 31]
+        turn2 = sampler.sample(
+            prompt=types.ModelInput.from_ints(turn2_prompt),
+            num_samples=1,
+            sampling_params=types.SamplingParams(max_tokens=2, temperature=1.0),
+            routed_experts_start_len=4,
+        ).result()
+        seq2 = turn2.sequences[0]
+        assert seq2.sequence_id is not None
+        assert seen_start_lens == [0, 4]
+
+        # Out-of-bounds start_len (> prompt length) is rejected at /api/v1/asample.
+        with pytest.raises(tinker.APIStatusError) as exc_info:
+            sampler.sample(
+                prompt=types.ModelInput.from_ints([10, 11, 12]),
+                num_samples=1,
+                sampling_params=types.SamplingParams(max_tokens=2, temperature=1.0),
+                routed_experts_start_len=4,
+            ).result()
+        assert exc_info.value.status_code == 400
+
+        # Assemble 2-turn datum using Turn 1 for [0:4) and Turn 2 for [4:8).
+        full_tokens = turn2_prompt + [40, 41]
+        datum = types.Datum(
+            model_input=types.ModelInput.from_ints(full_tokens[:-1]),
+            loss_fn_inputs={
+                "target_tokens": types.TensorData(
+                    data=full_tokens[1:], dtype="int64", shape=[len(full_tokens) - 1]
+                ),
+                "weights": types.TensorData(
+                    data=[1.0] * (len(full_tokens) - 1),
+                    dtype="float32",
+                    shape=[len(full_tokens) - 1],
+                ),
+            },
+            model_input_spans=[
+                types.PromptProvenanceSpan(
+                    sequence_id=seq1.sequence_id, offset=0, length=3
+                ),
+                types.SampledProvenanceSpan(
+                    sequence_id=seq1.sequence_id, offset=0, length=1
+                ),
+                types.PromptProvenanceSpan(
+                    sequence_id=seq2.sequence_id, offset=4, length=3
+                ),
+                types.SampledProvenanceSpan(
+                    sequence_id=seq2.sequence_id, offset=0, length=1
+                ),
+            ],
+            loss_fn_input_spans=[
+                types.PromptProvenanceSpan(
+                    sequence_id=seq1.sequence_id, offset=1, length=2
+                ),
+                types.SampledProvenanceSpan(
+                    sequence_id=seq1.sequence_id, offset=0, length=2
+                ),
+                types.PromptProvenanceSpan(
+                    sequence_id=seq2.sequence_id, offset=5, length=2
+                ),
+                types.SampledProvenanceSpan(
+                    sequence_id=seq2.sequence_id, offset=0, length=2
+                ),
+            ],
+        )
+        trainer.forward_backward([datum], loss_fn="cross_entropy").result()
+        assert len(seen_commands) == 1
+        assembled = seen_commands[0].data[0].loss_fn_inputs["routed_experts"]
+        assert assembled.shape == [8, 2, 4]
+        expected = np.stack(
+            [np.full((2, 4), pos + 1, dtype=np.int64) for pos in range(8)], axis=0
+        )
+        np.testing.assert_array_equal(assembled.to_numpy(), expected)
+
+        # Referencing Turn 2 prompt tokens before routed_experts_start_len=4 fails loudly.
+        bad_datum = types.Datum(
+            model_input=types.ModelInput.from_ints(full_tokens[:-1]),
+            loss_fn_inputs={
+                "target_tokens": types.TensorData(
+                    data=full_tokens[1:], dtype="int64", shape=[len(full_tokens) - 1]
+                ),
+                "weights": types.TensorData(
+                    data=[1.0] * (len(full_tokens) - 1),
+                    dtype="float32",
+                    shape=[len(full_tokens) - 1],
+                ),
+            },
+            model_input_spans=[
+                types.PromptProvenanceSpan(
+                    sequence_id=seq2.sequence_id, offset=0, length=7
+                ),
+                types.SampledProvenanceSpan(
+                    sequence_id=seq2.sequence_id, offset=0, length=1
+                ),
+            ],
+            loss_fn_input_spans=[
+                types.PromptProvenanceSpan(
+                    sequence_id=seq2.sequence_id, offset=1, length=6
+                ),
+                types.SampledProvenanceSpan(
+                    sequence_id=seq2.sequence_id, offset=0, length=2
+                ),
+            ],
+        )
+        with pytest.raises(Exception, match="starts before routed_experts_start_len=4"):
+            trainer.forward_backward([bad_datum], loss_fn="cross_entropy").result()
