@@ -473,6 +473,7 @@ def build_rollout_app(
     platform: dict[str, Any] | None = None,
     *,
     image: modal.Image | None = None,
+    frontend_app_id: str | None = None,
 ) -> tuple[modal.App, modal.Server]:
     """Create one frozen-base LoRA pool or one FFT latest/pinned/base pool."""
     if platform is None:
@@ -521,8 +522,12 @@ def build_rollout_app(
                 )
             ),
             **(
-                {"SPINDLE_FRONTEND_APP_ID": os.environ["SPINDLE_FRONTEND_APP_ID"]}
-                if "SPINDLE_FRONTEND_APP_ID" in os.environ
+                {"SPINDLE_FRONTEND_APP_ID": resolved_frontend_app_id}
+                if (
+                    resolved_frontend_app_id := (
+                        frontend_app_id or os.environ.get("SPINDLE_FRONTEND_APP_ID")
+                    )
+                )
                 else {}
             ),
         },
