@@ -73,7 +73,7 @@ class H3BackendConfig:
     checkpoint_dir: Path
     family: str = "ref2va"
     max_lora_slots: int = 4
-    lora_alpha: float = 32.0
+    lora_alpha: int = 32
     gradient_checkpointing: bool = True
 
     @classmethod
