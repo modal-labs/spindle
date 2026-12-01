@@ -33,7 +33,7 @@ TEXT_ROWS = 512
 VIDEO_ROWS_PER_LATENT_FRAME = (768 // 32) * (1344 // 32)
 AUDIO_ROWS_PER_SECOND = 40
 
-image = (
+base_image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("git")
     .uv_pip_install(
@@ -56,8 +56,8 @@ image = (
         "numpy",
     )
     .env({"HF_HUB_CACHE": "/hf", "HF_HUB_OFFLINE": "1"})
-    .add_local_python_source("spindle", "rops")
 )
+image = base_image.add_local_python_source("spindle", "rops")
 app = modal.App(APP_NAME, image=image)
 hf_cache = modal.Volume.from_name("huggingface-cache")
 rops_volume = modal.Volume.from_name("research-ops", version=2)
