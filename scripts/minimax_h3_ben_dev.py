@@ -1,0 +1,31 @@
+"""The MiniMax-H3 recipe on this agent's own frontend, secrets and volumes in ben-dev.
+
+    uv run spindle deploy scripts/minimax_h3_ben_dev.py
+"""
+
+from spindle.configs.minimax_h3_ref2va_lora import Config as Parent
+
+PREFIX = "ro-spindle-minimax"
+
+
+class Config(Parent):
+    platform = {
+        "frontend": PREFIX,
+        "modal": {"environment": "ben-dev", "region": None},
+        # ben-dev blocks unauthenticated URLs.
+        "requires_proxy_auth": True,
+        "secrets": {
+            "api": f"{PREFIX}-api",
+            # Placeholder tokens: they only reach sampler pools, which this frontend never starts.
+            "sampler_proxy": f"{PREFIX}-proxy",
+            "huggingface": "",
+        },
+        "storage": {
+            "assets": f"{PREFIX}-assets",
+            "checkpoints": f"{PREFIX}-checkpoints",
+            "bulletin": f"{PREFIX}-bulletin",
+        },
+    }
+
+
+config = Config()
