@@ -72,7 +72,7 @@ def e2e(frontend_app_id: str, commit: str) -> None:
     from spindle.providers.modal import kv
 
     os.environ |= {"SPINDLE_FRONTEND_APP_ID": frontend_app_id, "SMOKE_COMMIT": commit}
-    asgi = frontend.server.get_raw_f()
+    asgi = frontend.server._raw_f
     for name, value in list(vars(frontend).items()):
         if isinstance(value, modal.Function):
             setattr(
