@@ -72,7 +72,6 @@ def e2e(frontend_app_id: str, commit: str) -> None:
     from spindle.providers.modal import kv
 
     os.environ |= {"SPINDLE_FRONTEND_APP_ID": frontend_app_id, "SMOKE_COMMIT": commit}
-    asgi = frontend.server._raw_f
     for name, value in list(vars(frontend).items()):
         if isinstance(value, modal.Function):
             setattr(
@@ -81,8 +80,20 @@ def e2e(frontend_app_id: str, commit: str) -> None:
                 modal.Function.from_name(PREFIX, name, environment_name=ENVIRONMENT),
             )
     frontend.current_app_id = kv.current_app_id = lambda: frontend_app_id
+    # The same app the frontend's `server` function builds.
+    asgi = frontend.create_control_plane_app(
+        frontend._plane(),
+        frontend.DEPLOYMENTS,
+        api_key=os.environ["TINKER_API_KEY"],
+        checkpoint_volume=frontend.CHECKPOINT_VOLUME_NAME,
+        apps_status=frontend._apps_status,
+        deploy_apps=frontend._start_app_deploy,
+        stop_apps=frontend._stop_apps,
+        usage_sink=frontend.usage_sink(frontend.APP_NAME),
+        openai_sample=frontend.execute_openai.remote_gen.aio,
+    )
     server = uvicorn.Server(
-        uvicorn.Config(asgi(), host="127.0.0.1", port=PORT, log_level="warning")
+        uvicorn.Config(asgi, host="127.0.0.1", port=PORT, log_level="warning")
     )
     threading.Thread(target=server.run, daemon=True).start()
     while not server.started:
