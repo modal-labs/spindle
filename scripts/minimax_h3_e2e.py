@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import time
@@ -19,8 +20,8 @@ RECIPE = "minimax-h3-ref2va-lora"
 STEPS = 5
 
 
-def main(url: str) -> None:
-    commit = subprocess.run(
+def main(url: str, root: str | None = None) -> None:
+    commit = os.environ.get("SMOKE_COMMIT") or subprocess.run(
         ["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True
     ).stdout.strip()
     common = {"commit": commit, "recipe": RECIPE, "clip_s": 3, "lora_rank": 32}
@@ -28,7 +29,7 @@ def main(url: str) -> None:
     def record(event: str, seconds: float, **extra: object) -> None:
         row = {**common, "event": event, "seconds": round(seconds, 2), **extra}
         print(row, flush=True)
-        log("h3_e2e", row, root=None)
+        log("h3_e2e", row, root=root)
 
     service = tinker.ServiceClient(base_url=url)
     models = {m.model_name for m in service.get_server_capabilities().supported_models}
