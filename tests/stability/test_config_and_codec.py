@@ -118,6 +118,11 @@ def test_parse_serialize_and_active_stability_request() -> None:
     assert stability_request_is_active(StabilityInfo()) is False
     assert stability_request_is_active({"routed_experts": False}) is False
     assert stability_request_is_active({"routed_experts": True}) is True
+    assert stability_request_is_active({"routed_experts_start_len": 0}) is False
+    assert stability_request_is_active({"routed_experts_start_len": 4}) is True
+    assert (
+        stability_request_is_active(StabilityInfo(routed_experts_start_len=4)) is True
+    )
     assert (
         stability_request_is_active(StabilityInfo(sampling_probabilities=True)) is True
     )
@@ -408,21 +413,58 @@ def test_routed_experts_start_len_extract_pack_unpack_and_legacy_header() -> Non
     np.testing.assert_array_equal(captured.routed_experts, routes)
 
     packed = pack_capture(captured, compression="zstd", bitpack_routes=True)
+    assert packed.header["format_version"] == 2
     assert packed.header["routes_meta"]["start_len"] == 3
     restored = unpack_capture(packed.header, dict(packed.chunks))
     assert restored.routed_experts_start_len == 3
     assert restored.routed_experts is not None
     np.testing.assert_array_equal(restored.routed_experts, routes)
 
-    # Legacy headers without routes_meta.start_len default to 0.
-    legacy_header = {
-        **packed.header,
-        "routes_meta": {
-            k: v for k, v in packed.header["routes_meta"].items() if k != "start_len"
-        },
-    }
-    legacy = unpack_capture(legacy_header, dict(packed.chunks))
-    assert legacy.routed_experts_start_len == 0
+    # Full-sequence captures (start_len == 0) stay on format_version 1 and omit start_len.
+    full_plan = CapturePlan(routed_experts=True)
+    assert "routed_experts_start_len" not in full_plan.to_wire_dict()
+    assert plan.to_wire_dict()["routed_experts_start_len"] == 3
+    full_routes = np.arange(6 * 2 * 4, dtype=np.uint8).reshape(6, 2, 4)
+    full_packed = pack_capture(
+        CapturedSequence(
+            sequence_id="req:full",
+            session_id="s-1",
+            created_at=1.0,
+            prompt_tokens=np.asarray(prompt, dtype=np.int64),
+            response_tokens=np.asarray(response, dtype=np.int64),
+            temperature=1.0,
+            routed_experts=full_routes,
+        ),
+        compression="zstd",
+        bitpack_routes=True,
+    )
+    assert full_packed.header["format_version"] == 1
+    assert "start_len" not in full_packed.header["routes_meta"]
+    assert (
+        unpack_capture(
+            full_packed.header, dict(full_packed.chunks)
+        ).routed_experts_start_len
+        == 0
+    )
+
+    # start_len == 1 must not silently drop a row if an older server ignores start_len.
+    with pytest.raises(ValueError, match="expected 5 rows"):
+        extract_captured_sequence(
+            {
+                "routed_experts": base64.b64encode(full_routes.tobytes()).decode(
+                    "ascii"
+                ),
+                "routed_experts_dtype": "uint8",
+            },
+            prompt,
+            response,
+            session_id="s-1",
+            sequence_id="req:stale-server",
+            temperature=1.0,
+            plan=CapturePlan(routed_experts=True, routed_experts_start_len=1),
+            num_layers=2,
+            experts_per_token=4,
+        )
 
     # start_len == len(prompt) with 1 response token produces 0 rows and accepts empty "".
     zero_plan = CapturePlan(routed_experts=True, routed_experts_start_len=len(prompt))

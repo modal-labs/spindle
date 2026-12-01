@@ -729,7 +729,7 @@ def create_control_plane_app(
             )
             plan = resolve_capture_plan(record_stability, recipe_stability)
             if plan is not None:
-                capture_plan = plan.model_dump(mode="json")
+                capture_plan = plan.to_wire_dict()
         request_id = (
             await control_plane.submit_sample(request, capture_plan=capture_plan)
             if capture_plan is not None
