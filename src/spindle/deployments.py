@@ -68,6 +68,11 @@ def _validate_recipe(recipe: BaseConfig) -> None:
         elif isinstance(default, dict):
             if not isinstance(value, dict):
                 raise ValueError(f"{field} must be object")
+        elif isinstance(default, list):
+            if not isinstance(value, list) or not all(
+                isinstance(item, str) for item in value
+            ):
+                raise ValueError(f"{field} must be an array of strings")
 
 
 class DeploymentConfig(BaseModel):
@@ -132,6 +137,8 @@ class DeploymentConfig(BaseModel):
             spindle_version=__version__,
         )
         recipe = deployment.recipe
+        if not recipe.sampling_enabled:
+            return deployment
         if routing is None:
             routing = (
                 "cache_wait"
@@ -176,6 +183,12 @@ class DeploymentConfig(BaseModel):
         return f"{self.recipe.platform['frontend']}-inference-{self.recipe.name}"
 
     @property
+    def app_names(self) -> tuple[str, ...]:
+        if not self.recipe.sampling_enabled:
+            return (self.trainer_app_name,)
+        return (self.trainer_app_name, self.inference_app_name)
+
+    @property
     def weights_repo(self) -> str:
         return self.recipe.model_weights or self.recipe.model
 
@@ -204,8 +217,10 @@ class DeploymentConfig(BaseModel):
             recipe.parameterization,
             recipe.max_context_length,
             recipe.backend,
+            recipe.sampling_enabled,
             recipe.miles_cfg,
             recipe.megatron_cfg,
+            recipe.minimax_h3_cfg,
             recipe.sampler_persistence_concurrency,
             recipe.trainer_gpu,
             recipe.trainer_gpus_per_node,

@@ -16,6 +16,7 @@ import modal
 from huggingface_hub import snapshot_download
 from stitch.pools.modal_flash import ModalFlashPool
 
+from spindle.deployments import DeploymentConfig
 from spindle.control_plane import ControlPlane, create_control_plane_app
 from spindle.control_plane.usage import SessionUsageWriter
 from spindle.control_plane.deployments import DeploymentRoutes, RegistryUnavailable
@@ -210,6 +211,7 @@ async def prepare_model_assets(definition_id: str) -> None:
             definition.weights_repo,
             definition.recipe.weights_revision,
             definition.asset_path,
+            definition.recipe.weights_allow_patterns or None,
         ),
     ]
     if definition.recipe.inference_draft_model:
@@ -218,9 +220,10 @@ async def prepare_model_assets(definition_id: str) -> None:
                 definition.recipe.inference_draft_model,
                 definition.recipe.inference_draft_model_revision,
                 definition.draft_asset_path,
+                None,
             )
         )
-    for repo_id, revision, checkpoint in assets:
+    for repo_id, revision, checkpoint, allow_patterns in assets:
         checkpoint = os.path.normpath(checkpoint)  # noqa: ASYNC240 - lexical normalization, no I/O
         if (
             os.path.commonpath((MODEL_ASSET_ROOT, checkpoint)) != MODEL_ASSET_ROOT
@@ -232,6 +235,7 @@ async def prepare_model_assets(definition_id: str) -> None:
             repo_id=repo_id,
             revision=revision or None,
             local_dir=checkpoint,
+            allow_patterns=allow_patterns,
         )
     await model_assets.commit.aio()
     StartupTimeline(
@@ -299,6 +303,8 @@ def _weights_of(definition) -> str:
     draft = definition.draft_asset_path
     draft_revision = definition.recipe.inference_draft_model_revision
     suffix = f"|draft:{draft}@{draft_revision}" if draft else ""
+    if patterns := definition.recipe.weights_allow_patterns:
+        suffix += f"|files:{','.join(sorted(patterns))}"
     return f"{definition.asset_path}@{definition.recipe.weights_revision}{suffix}"
 
 
@@ -578,6 +584,7 @@ async def _sampler_pool(task: dict, stats: dict) -> SamplerPool:
     if parameterization not in {"full", "lora"}:
         raise ValueError(f"unsupported sampling definition: {definition_id}")
     definition = await module_for(definition_id)
+    require_sampling(definition)
     rollout_world_size = definition.recipe.inference_gpus_per_node
     rollout_tensor_parallel_size = definition.rollout_tensor_parallel_size
     if rollout_world_size % rollout_tensor_parallel_size:
@@ -670,6 +677,13 @@ async def module_for(definition_id: str):
     if definition is None:
         raise KeyError(definition_id)
     return definition
+
+
+def require_sampling(definition: DeploymentConfig) -> None:
+    if not definition.recipe.sampling_enabled:
+        raise ValueError(
+            f"{definition.name} is a training-only deployment and does not serve sampling"
+        )
 
 
 async def parameterization_for(definition_id: str) -> Parameterization | None:
@@ -805,6 +819,8 @@ def _plane():
             return
         if await _start_weights_download(model.engine_definition_id) is not None:
             return
+        if not (await module_for(model.engine_definition_id)).recipe.sampling_enabled:
+            return
         if parameterization == "full":
             await ensure_fft_pool.spawn.aio(_latest_pool(model).as_dict())
         elif await _trainer_booted(kv, model.engine_definition_id):
@@ -818,6 +834,7 @@ def _plane():
         parameterization = await parameterization_for(definition_id)
         if parameterization is None:
             return
+        require_sampling(await module_for(definition_id))
         if (
             session.model_id is None
             and await _start_weights_download(definition_id) is not None
@@ -959,8 +976,7 @@ async def _app_exists(name: str) -> bool | None:
 
 
 async def _apps_status(definition) -> dict[str, str]:
-    names = (definition.trainer_app_name, definition.inference_app_name)
-    found = await asyncio.gather(*(_app_exists(name) for name in names))
+    found = await asyncio.gather(*(_app_exists(name) for name in definition.app_names))
     if all(found):
         return {"apps": "ready"}
     if None in found:
@@ -1060,10 +1076,12 @@ async def deploy_apps(name: str) -> None:
     """Deploy a registered config's missing trainer and inference apps."""
     deployment = await module_for(name)
     try:
-        for role, app_name in (
-            ("trainer", deployment.trainer_app_name),
-            ("inference", deployment.inference_app_name),
-        ):
+        roles = {
+            deployment.trainer_app_name: "trainer",
+            deployment.inference_app_name: "inference",
+        }
+        for app_name in deployment.app_names:
+            role = roles[app_name]
             exists = await _app_exists(app_name)
             if exists is None:
                 raise RuntimeError(f"could not look up {app_name}")

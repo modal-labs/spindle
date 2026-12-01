@@ -300,9 +300,12 @@ exclude = ["src/spindle/proto/*_pb2.py"]
 [tool.ty.analysis]
 # Packages that aren't installed in the dev environment.
 allowed-unresolved-imports = [
+    "accelerate.**",
+    "diffusers.**",
     "megatron.**",
     "miles.**",
     "miles_plugins.**",
+    "peft.**",
     "psutil.**",
     "ray.**",
     "sglang.**",

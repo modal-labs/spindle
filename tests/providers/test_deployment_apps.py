@@ -535,10 +535,12 @@ def test_bundled_configs_pin_their_own_images(path, monkeypatch):
     recipe = load(path)
     declared = vars(type(recipe))
     # A pin inherited from a parent config would move whenever the parent is upgraded.
-    assert declared.get("trainer_image") and declared.get("inference_image")
+    assert declared.get("trainer_image")
+    assert declared.get("inference_image") or not recipe.sampling_enabled
     monkeypatch.setattr(deployment_apps.modal, "is_local", lambda: True)
     deployment_apps.image_for(recipe.backend, recipe.trainer_image)
-    deployment_apps.image_for("sglang", recipe.inference_image)
+    if recipe.sampling_enabled:
+        deployment_apps.image_for("sglang", recipe.inference_image)
 
 
 UNUSED_IMAGE_WHITELIST = {
@@ -671,7 +673,7 @@ def test_pinned_fork_commits_are_on_the_branch_their_module_names(
     [
         name
         for name in (*deployment_apps.TRAINER_IMAGES, *deployment_apps.SAMPLER_IMAGES)
-        if not name.startswith("megatron-")
+        if not name.startswith(("megatron-", "diffusers-"))
     ],
 )
 def test_image_names_match_the_fork_commit_they_install(name):

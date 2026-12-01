@@ -263,6 +263,43 @@ def test_prepare_model_leaves_lora_pool_to_trainer_boot(
     assert spawned == ([pool] if spawns_pool else [])
 
 
+def test_training_only_recipes_start_no_sampler_pool(monkeypatch) -> None:
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    training_only = DeploymentConfig.create(load(config_path("minimax-h3-ref2va-lora")))
+    register_recipes(modal_app, modal_app.deployment_kv(), training_only)
+    weights_ready(monkeypatch, training_only.definition_id)
+    monkeypatch.setattr(modal_app, "ModalSessionKeyValueStores", SimpleNamespace)
+    monkeypatch.setattr(
+        modal_app,
+        "ensure_lora_pool",
+        SimpleNamespace(spawn=SimpleNamespace(aio=AsyncMock())),
+    )
+    plane = modal_app._plane()
+    asyncio.run(
+        plane.prepare_model(
+            SimpleNamespace(
+                engine_definition_id=training_only.definition_id,
+                model_id="session:train:0",
+                spec={},
+            )
+        )
+    )
+    session = SimpleNamespace(
+        engine_definition_id=training_only.definition_id, model_id="session:train:0"
+    )
+    with pytest.raises(ValueError, match="training-only deployment"):
+        asyncio.run(plane.ensure_sampling_pool(session))
+    modal_app.ensure_lora_pool.spawn.aio.assert_not_called()
+
+
+def test_recipes_downloading_different_files_of_one_repo_do_not_share_readiness():
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    ref2va = DeploymentConfig.create(load(config_path("minimax-h3-ref2va-lora")))
+    fl2va = DeploymentConfig.create(load(config_path("minimax-h3-ref2va-lora")))
+    fl2va.recipe.weights_allow_patterns = ["FL2VA/transformer/*"]
+    assert modal_app._weights_of(ref2va) != modal_app._weights_of(fl2va)
+
+
 def weight_downloads(monkeypatch, registry, calls):
     """Stub the detached download; `calls[call_id]` is False once done, or its error."""
     modal_app = importlib.import_module("spindle.providers.modal.app")
@@ -641,8 +678,14 @@ def test_prepare_model_assets_marks_weights_ready_after_commit(monkeypatch) -> N
     registry = InMemoryKeyValueStore()
     events = []
 
-    def download(*, repo_id: str, revision: str | None, local_dir: str) -> None:
-        events.append(("download", repo_id, revision, local_dir))
+    def download(
+        *,
+        repo_id: str,
+        revision: str | None,
+        local_dir: str,
+        allow_patterns: list[str] | None,
+    ) -> None:
+        events.append(("download", repo_id, revision, local_dir, allow_patterns))
 
     async def commit() -> None:
         events.append(("commit",))
@@ -659,7 +702,7 @@ def test_prepare_model_assets_marks_weights_ready_after_commit(monkeypatch) -> N
 
     definition = asyncio.run(modal_app.module_for(FULL_DEFINITION))
     assert events == [
-        ("download", definition.model, None, definition.asset_path),
+        ("download", definition.model, None, definition.asset_path, None),
         ("commit",),
     ]
     key = asyncio.run(modal_app._weights_ready_key(FULL_DEFINITION))

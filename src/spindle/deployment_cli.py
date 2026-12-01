@@ -105,11 +105,18 @@ def apps_to_publish(configs, current_configs, environment, trainers, inference):
             and deployment.trainer_identity() != current.trainer_identity()
         ):
             trainers.add(deployment.name)
+        if not deployment.recipe.sampling_enabled:
+            continue
         if app_is_missing(deployment.inference_app_name, environment) or (
             current is not None
             and deployment.inference_identity() != current.inference_identity()
         ):
             inference.add(deployment.name)
+    inference -= {
+        deployment.name
+        for deployment in configs
+        if not deployment.recipe.sampling_enabled
+    }
     return trainers, inference
 
 
@@ -268,7 +275,11 @@ def deploy(configs, *, refresh_trainers=(), refresh_inference=(), run_steps=None
         build_sampler_image,
         platform["frontend"],
         environment,
-        tuple(deployment.recipe.inference_image for deployment in configs),
+        tuple(
+            deployment.recipe.inference_image
+            for deployment in configs
+            if deployment.recipe.sampling_enabled
+        ),
     )
     if run_steps is not None:
         run_steps(steps, [("Sampler image", in_background(build_image))])

@@ -255,7 +255,7 @@ class DeploymentRoutes:
             )
         except (ArithmeticError, KeyError, TypeError) as exc:
             raise ValueError(f"invalid config: {exc}") from exc
-        for app_name in (deployment.trainer_app_name, deployment.inference_app_name):
+        for app_name in deployment.app_names:
             if len(app_name) > MAX_APP_NAME_LENGTH:
                 raise ValueError(
                     f"name too long: app {app_name!r} would exceed "

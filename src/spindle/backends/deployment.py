@@ -2,10 +2,12 @@
 
 from dataclasses import asdict
 from hashlib import sha256
+from typing import Any
 
 from spindle.backends.megatron_config import parse_backend_config
 from spindle.backends.miles_config import MilesBackendConfig
 from spindle.config_validation import reject_managed_options
+from spindle.configuration import BaseConfig
 
 MILES_MANAGED = {
     "context_parallel_size",
@@ -46,6 +48,9 @@ MILES_MANAGED = {
     "num_gpus_per_node",
 }
 
+H3_OPTIONS = {"family", "max_lora_slots", "lora_alpha", "gradient_checkpointing"}
+H3_FAMILY_FOLDERS = {"fl2va": "FL2VA/transformer", "ref2va": "Ref2VA/transformer"}
+H3_LORA_SLOTS = 4
 
 SGLANG_MANAGED = {
     "model_path",
@@ -107,6 +112,8 @@ def backend_config(spec, asset_path="/assets/pending"):
             raise ValueError("Tinker optim_step requires an Adam optimizer")
         config.validate(spec.trainer_gpus_per_node)
         return {"megatron": asdict(config), "checkpoint_dir": "/checkpoints"}
+    if spec.backend == "minimax_h3":
+        return minimax_h3_config(spec, asset_path)
     if spec.backend != "miles":
         raise ValueError(f"unknown backend: {spec.backend}")
     if spec.parameterization != "lora":
@@ -152,6 +159,36 @@ def backend_config(spec, asset_path="/assets/pending"):
     return settings
 
 
+def minimax_h3_config(spec: BaseConfig, asset_path: str) -> dict[str, Any]:
+    if spec.parameterization != "lora":
+        raise ValueError("MiniMax-H3 requires lora parameterization")
+    if spec.sampling_enabled:
+        raise ValueError(
+            "MiniMax-H3 has no Spindle sampler; set sampling_enabled = False"
+        )
+    if spec.trainer_nodes != 1 or spec.trainer_gpus_per_node != 1:
+        raise ValueError("MiniMax-H3 trains on one GPU")
+    settings = spec.minimax_h3_cfg
+    unknown = set(settings) - H3_OPTIONS
+    if unknown:
+        raise ValueError(f"unknown minimax_h3_cfg options: {sorted(unknown)}")
+    family = settings.get("family", "ref2va")
+    if family not in H3_FAMILY_FOLDERS:
+        raise ValueError(f"unknown MiniMax-H3 family: {family!r}")
+    folder = f"{H3_FAMILY_FOLDERS[family]}/*"
+    if spec.weights_allow_patterns not in ([], [folder]):
+        raise ValueError(
+            f"MiniMax-H3 {family} needs weights_allow_patterns [{folder!r}]"
+        )
+    slots = settings.get("max_lora_slots", H3_LORA_SLOTS)
+    if spec.trainer_max_clients_per_instance > slots:
+        raise ValueError("max_clients_per_instance exceeds max_lora_slots")
+    return {
+        "minimax_h3": {**settings, "hf_checkpoint": asset_path},
+        "checkpoint_dir": "/checkpoints",
+    }
+
+
 def serving_options(spec, draft_model_path=None):
     options = dict(spec.sglang_cfg)
     reject_managed_options(options, SGLANG_MANAGED)
@@ -176,6 +213,8 @@ def resolve_backend_settings(spec, asset_path):
     if spec.inference_draft_model and spec.inference_draft_model == base_model:
         raise ValueError("inference_draft_model must be different from the base model")
     trainer = backend_config(spec, asset_path)
+    if not spec.sampling_enabled:
+        return trainer, {}
     draft_model_path = resolve_draft_asset_path(spec)
     if (
         draft_model_path is None
