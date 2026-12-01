@@ -277,6 +277,18 @@ def test_frontend_deploys_while_the_sampler_image_builds(monkeypatch, deployed):
     assert deployed.images == ["spindle"]
 
 
+def test_training_only_recipes_deploy_no_inference_app(deployed):
+    training_only = DeploymentConfig.create(load(config_path("minimax-h3-ref2va-lora")))
+    cli.deploy([training_only])
+    cli.deploy(
+        [training_only],
+        refresh_trainers=[training_only.name],
+        refresh_inference=[training_only.name],
+    )
+    assert deployed.calls == ["trainer", "frontend", "trainer", "frontend"]
+    assert deployed.apps == {training_only.trainer_app_name}
+
+
 def test_deploy_starts_weight_downloads_on_the_new_frontend(deployed, capsys):
     cli.deploy([deployment()])
     assert deployed.weights == [(deployment().definition_id, True)]

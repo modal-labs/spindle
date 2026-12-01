@@ -46,6 +46,7 @@ MILES_MANAGED = {
     "num_gpus_per_node",
 }
 
+H3_OPTIONS = {"family", "max_lora_slots", "lora_alpha", "gradient_checkpointing"}
 
 SGLANG_MANAGED = {
     "model_path",
@@ -107,6 +108,8 @@ def backend_config(spec, asset_path="/assets/pending"):
             raise ValueError("Tinker optim_step requires an Adam optimizer")
         config.validate(spec.trainer_gpus_per_node)
         return {"megatron": asdict(config), "checkpoint_dir": "/checkpoints"}
+    if spec.backend == "minimax_h3":
+        return minimax_h3_config(spec, asset_path)
     if spec.backend != "miles":
         raise ValueError(f"unknown backend: {spec.backend}")
     if spec.parameterization != "lora":
@@ -152,6 +155,30 @@ def backend_config(spec, asset_path="/assets/pending"):
     return settings
 
 
+def minimax_h3_config(spec, asset_path):
+    if spec.parameterization != "lora":
+        raise ValueError("MiniMax-H3 requires lora parameterization")
+    if spec.sampling_enabled:
+        raise ValueError(
+            "MiniMax-H3 has no Spindle sampler; set sampling_enabled = False"
+        )
+    if spec.trainer_nodes != 1 or spec.trainer_gpus_per_node != 1:
+        raise ValueError("MiniMax-H3 trains on one GPU")
+    settings = spec.minimax_h3_cfg
+    unknown = set(settings) - H3_OPTIONS
+    if unknown:
+        raise ValueError(f"unknown minimax_h3_cfg options: {sorted(unknown)}")
+    if settings.get("family", "ref2va") not in {"fl2va", "ref2va"}:
+        raise ValueError(f"unknown MiniMax-H3 family: {settings['family']!r}")
+    slots = settings.get("max_lora_slots", 4)
+    if spec.trainer_max_clients_per_instance > slots:
+        raise ValueError("max_clients_per_instance exceeds max_lora_slots")
+    return {
+        "minimax_h3": {**settings, "hf_checkpoint": asset_path},
+        "checkpoint_dir": "/checkpoints",
+    }
+
+
 def serving_options(spec, draft_model_path=None):
     options = dict(spec.sglang_cfg)
     reject_managed_options(options, SGLANG_MANAGED)
@@ -176,6 +203,8 @@ def resolve_backend_settings(spec, asset_path):
     if spec.inference_draft_model and spec.inference_draft_model == base_model:
         raise ValueError("inference_draft_model must be different from the base model")
     trainer = backend_config(spec, asset_path)
+    if not spec.sampling_enabled:
+        return trainer, {}
     draft_model_path = resolve_draft_asset_path(spec)
     if (
         draft_model_path is None

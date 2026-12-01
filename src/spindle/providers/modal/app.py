@@ -232,6 +232,7 @@ async def prepare_model_assets(definition_id: str) -> None:
             repo_id=repo_id,
             revision=revision or None,
             local_dir=checkpoint,
+            allow_patterns=definition.recipe.weights_allow_patterns or None,
         )
     await model_assets.commit.aio()
     StartupTimeline(
@@ -578,6 +579,7 @@ async def _sampler_pool(task: dict, stats: dict) -> SamplerPool:
     if parameterization not in {"full", "lora"}:
         raise ValueError(f"unsupported sampling definition: {definition_id}")
     definition = await module_for(definition_id)
+    require_sampling(definition)
     rollout_world_size = definition.recipe.inference_gpus_per_node
     rollout_tensor_parallel_size = definition.rollout_tensor_parallel_size
     if rollout_world_size % rollout_tensor_parallel_size:
@@ -670,6 +672,13 @@ async def module_for(definition_id: str):
     if definition is None:
         raise KeyError(definition_id)
     return definition
+
+
+def require_sampling(definition) -> None:
+    if not definition.recipe.sampling_enabled:
+        raise ValueError(
+            f"{definition.name} is a training-only deployment and does not serve sampling"
+        )
 
 
 async def parameterization_for(definition_id: str) -> Parameterization | None:
@@ -805,6 +814,8 @@ def _plane():
             return
         if await _start_weights_download(model.engine_definition_id) is not None:
             return
+        if not (await module_for(model.engine_definition_id)).recipe.sampling_enabled:
+            return
         if parameterization == "full":
             await ensure_fft_pool.spawn.aio(_latest_pool(model).as_dict())
         elif await _trainer_booted(kv, model.engine_definition_id):
@@ -818,6 +829,7 @@ def _plane():
         parameterization = await parameterization_for(definition_id)
         if parameterization is None:
             return
+        require_sampling(await module_for(definition_id))
         if (
             session.model_id is None
             and await _start_weights_download(definition_id) is not None
@@ -959,8 +971,7 @@ async def _app_exists(name: str) -> bool | None:
 
 
 async def _apps_status(definition) -> dict[str, str]:
-    names = (definition.trainer_app_name, definition.inference_app_name)
-    found = await asyncio.gather(*(_app_exists(name) for name in names))
+    found = await asyncio.gather(*(_app_exists(name) for name in definition.app_names))
     if all(found):
         return {"apps": "ready"}
     if None in found:
@@ -1060,9 +1071,8 @@ async def deploy_apps(name: str) -> None:
     """Deploy a registered config's missing trainer and inference apps."""
     deployment = await module_for(name)
     try:
-        for role, app_name in (
-            ("trainer", deployment.trainer_app_name),
-            ("inference", deployment.inference_app_name),
+        for role, app_name in zip(
+            ("trainer", "inference"), deployment.app_names, strict=False
         ):
             exists = await _app_exists(app_name)
             if exists is None:

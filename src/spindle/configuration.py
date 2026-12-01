@@ -34,9 +34,13 @@ class BaseConfig:
     model_weights = ""
     # Commit of the weights repo to download; empty follows its default branch.
     weights_revision = ""
+    # Glob patterns of weight files to download; empty downloads the whole repo.
+    weights_allow_patterns = []
     max_context_length = 16384
     parameterization = "lora"
     backend = "miles"
+    # False deploys only the trainer: no inference app and no sampler pools.
+    sampling_enabled = True
 
     trainer_gpu = "H100"
     trainer_gpus_per_node = 1
@@ -89,6 +93,7 @@ class BaseConfig:
 
     miles_cfg = {}
     megatron_cfg = {}
+    minimax_h3_cfg = {}
     sglang_cfg = {}
     session_idle_timeout_s = 300
     pool_idle_timeout_s = 300

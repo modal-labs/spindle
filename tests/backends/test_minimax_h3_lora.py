@@ -89,7 +89,10 @@ def backend(
     )
     monkeypatch.setenv("SPINDLE_CHECKPOINT_VOLUME", "checkpoints")
     config = minimax_h3_lora.H3BackendConfig(
-        checkpoint_dir=tmp_path, max_lora_slots=2, gradient_checkpointing=False
+        checkpoint_dir=tmp_path,
+        hf_checkpoint=tmp_path,
+        max_lora_slots=2,
+        gradient_checkpointing=False,
     )
     return minimax_h3_lora.MiniMaxH3LoraBackend(
         config, tiny_transformer(), base_model=BASE_MODEL

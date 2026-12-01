@@ -36,7 +36,6 @@ from diffusers import MiniMaxH3Transformer3DModel
 from diffusers.loaders.single_file_utils import (
     convert_minimax_h3_transformer_checkpoint_to_diffusers,
 )
-from huggingface_hub import snapshot_download
 from peft import LoraConfig as PeftLoraConfig
 from peft.utils import get_peft_model_state_dict, set_peft_model_state_dict
 from safetensors.torch import load_file
@@ -72,6 +71,7 @@ MLP_TARGETS = ("ff.net.0.proj", "ff.net.2")
 @dataclass(frozen=True)
 class H3BackendConfig:
     checkpoint_dir: Path
+    hf_checkpoint: Path
     family: str = "ref2va"
     max_lora_slots: int = 4
     lora_alpha: int = 32
@@ -80,10 +80,12 @@ class H3BackendConfig:
     @classmethod
     def from_env(cls) -> H3BackendConfig:
         value = json.loads(os.environ["SPINDLE_BACKEND_CONFIG"])
-        settings = value.get("minimax_h3", {})
-        if settings.get("family", cls.family) not in FAMILY_SUBFOLDERS:
-            raise ValueError(f"unknown MiniMax-H3 family: {settings['family']!r}")
-        return cls(checkpoint_dir=Path(value["checkpoint_dir"]), **settings)
+        settings = dict(value["minimax_h3"])
+        return cls(
+            checkpoint_dir=Path(value["checkpoint_dir"]),
+            hf_checkpoint=Path(settings.pop("hf_checkpoint")),
+            **settings,
+        )
 
 
 @dataclass
@@ -95,12 +97,9 @@ class AdapterState:
     optimizer_step: int = 0
 
 
-def load_transformer(base_model: str, family: str) -> MiniMaxH3Transformer3DModel:
+def load_transformer(weights_dir: Path, family: str) -> MiniMaxH3Transformer3DModel:
     """Build the diffusers transformer from MiniMax's original checkpoint shards."""
-    root = Path(
-        snapshot_download(base_model, allow_patterns=[f"{FAMILY_SUBFOLDERS[family]}/*"])
-    )
-    folder = root / FAMILY_SUBFOLDERS[family]
+    folder = weights_dir / FAMILY_SUBFOLDERS[family]
     # safetensors maps a bare "cuda" to device 0, not the rank's current device.
     device = torch.device("cuda", torch.cuda.current_device())
     with init_empty_weights():
@@ -485,7 +484,9 @@ def build_executor() -> DistributedExecutor:
     config = H3BackendConfig.from_env()
     base_model = os.environ["SPINDLE_BASE_MODEL"]
     backend = MiniMaxH3LoraBackend(
-        config, load_transformer(base_model, config.family), base_model=base_model
+        config,
+        load_transformer(config.hf_checkpoint, config.family),
+        base_model=base_model,
     )
     return DistributedExecutor(
         backend,
