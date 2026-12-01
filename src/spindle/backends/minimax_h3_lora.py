@@ -6,7 +6,8 @@ the transformer's own inputs plus velocity targets in ``loss_fn_inputs`` and
 an empty ``model_input``:
 
 - float32: ``hidden_states`` [Nv, 96], ``audio_hidden_states`` [Na, 32],
-  ``encoder_hidden_states`` [Nt, 5120], ``timestep`` [K],
+  ``encoder_hidden_states`` [Nt, 5120], ``timestep`` [K] (the clean
+  fraction 1 - sigma of each noise level, as MiniMax's pipelines pass it),
   ``video_target`` [Nv, 96], ``audio_target`` [Na, 32], and optional
   ``video_weight`` [Nv] / ``audio_weight`` [Na] row weights (zero on
   conditioning rows);
