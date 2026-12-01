@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
@@ -134,12 +135,35 @@ def target_suffixes(spec: ModelSpec) -> tuple[str, ...]:
     return suffixes
 
 
-def datum_tensors(datum: Datum, device: torch.device) -> dict[str, torch.Tensor]:
+def row_widths(model: MiniMaxH3Transformer3DModel) -> dict[str, int]:
+    """Trailing sizes of the 2-D inputs; a TensorData built without `shape` arrives flat."""
+    config = model.config
+    video = config.in_channels * math.prod(config.patch_size)
+    audio = config.audio_in_channels
+    return {
+        "hidden_states": video,
+        "video_target": video,
+        "audio_hidden_states": audio,
+        "audio_target": audio,
+        "encoder_hidden_states": config.text_dim,
+        "position_ids": 3,
+    }
+
+
+def datum_tensors(
+    datum: Datum, widths: Mapping[str, int], device: torch.device
+) -> dict[str, torch.Tensor]:
     inputs = datum.loss_fn_inputs
     required = (*BATCHED_INPUTS, *SHARED_INPUTS, "video_target", "audio_target")
     if missing := [key for key in required if key not in inputs]:
         raise ValueError(f"flow_matching datum is missing {missing}")
-    return {key: inputs[key].to_torch().to(device, non_blocking=True) for key in inputs}
+    tensors = {}
+    for key, value in inputs.items():
+        tensor = value.to_torch()
+        if key in widths:
+            tensor = tensor.reshape(-1, widths[key])
+        tensors[key] = tensor.to(device, non_blocking=True)
+    return tensors
 
 
 def flow_matching_losses(
@@ -172,6 +196,7 @@ class MiniMaxH3LoraBackend(Backend):
         self.base_model = base_model
         self.model = model
         self.device = next(model.parameters()).device
+        self.widths = row_widths(model)
         if config.gradient_checkpointing:
             self.model.enable_gradient_checkpointing()
         self.free_slots = [f"slot{i}" for i in reversed(range(config.max_lora_slots))]
@@ -376,7 +401,7 @@ class MiniMaxH3LoraBackend(Backend):
         outputs = []
         totals = {modality: 0.0 for modality, _ in MODALITIES}
         for datum in data:
-            tensors = datum_tensors(datum, self.device)
+            tensors = datum_tensors(datum, self.widths, self.device)
             with (
                 torch.set_grad_enabled(not forward_only),
                 torch.autocast(self.device.type, dtype=torch.bfloat16),
