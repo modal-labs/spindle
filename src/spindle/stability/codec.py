@@ -20,6 +20,10 @@ Compression = Literal["none", "zstd"]
 RouteEncoding = Literal["uint8", "bitpack", "int16", "uint16", "int32"]
 
 FORMAT_VERSION = 1
+INCREMENTAL_ROUTES_FORMAT_VERSION = 2
+SUPPORTED_FORMAT_VERSIONS = frozenset(
+    {FORMAT_VERSION, INCREMENTAL_ROUTES_FORMAT_VERSION}
+)
 DEFAULT_CHUNK_BYTES = 4 * 1024 * 1024
 REPLAY_FIELDS = frozenset(
     {
@@ -320,8 +324,9 @@ def pack_capture(
             "experts_per_token": n_experts,
             "encoding": encoding,
             "bits": bits,
-            "start_len": int(sequence.routed_experts_start_len),
         }
+        if sequence.routed_experts_start_len > 0:
+            routes_meta["start_len"] = int(sequence.routed_experts_start_len)
         bytes_per_row = max(1, (n_layers * n_experts * bits + 7) // 8)
         rows_per_chunk = (
             n_rows
@@ -421,8 +426,12 @@ def pack_capture(
                 )
 
     created_at = float(sequence.created_at)
+    if sequence.routed_experts is not None and sequence.routed_experts_start_len > 0:
+        format_version = INCREMENTAL_ROUTES_FORMAT_VERSION
+    else:
+        format_version = FORMAT_VERSION
     header: dict[str, Any] = {
-        "format_version": FORMAT_VERSION,
+        "format_version": format_version,
         "attempt_id": attempt_id or uuid.uuid4().hex,
         "sequence_id": sequence.sequence_id,
         "session_id": sequence.session_id,
@@ -462,7 +471,7 @@ def unpack_capture(
     fields: Iterable[str] | None = None,
 ) -> CapturedSequence:
     """Reconstruct a CapturedSequence from header metadata and fetched chunks."""
-    if header.get("format_version") != FORMAT_VERSION:
+    if header.get("format_version") not in SUPPORTED_FORMAT_VERSIONS:
         raise ValueError(
             f"unsupported stability capture format: {header.get('format_version')!r}"
         )
@@ -673,7 +682,7 @@ def extract_captured_sequence(
                 "routed_experts capture requires configured num_layers and experts_per_token"
             )
         stride = int(resolved_layers) * int(resolved_experts)
-        if values.size == (n_input + 1) * stride:
+        if start_len == 0 and values.size == (n_input + 1) * stride:
             values = values[: n_input * stride]
         if values.size != n_input * stride:
             raise ValueError(

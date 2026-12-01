@@ -186,7 +186,7 @@ async def sample_task(
                         {
                             "session_id": capture_session_id,
                             "sequence_id": f"{request_id}:{index}",
-                            "plan": capture_plan.model_dump(mode="json"),
+                            "plan": capture_plan.to_wire_dict(),
                             "temperature": float(params.get("temperature", 1.0)),
                         }
                         if capture_plan is not None and capture_session_id
@@ -560,15 +560,23 @@ def validate_sample_request(request: dict[str, Any]) -> None:
         if "record_stability_info" in request
         else None
     )
+    prompt_length: int | None = None
+
+    def _get_prompt_length() -> int:
+        nonlocal prompt_length
+        if prompt_length is None:
+            prompt_length = sum(map(len, _chunk_tokens(request.get("prompt") or {})))
+        return prompt_length
+
     if (
         parsed_stability is not None
         and parsed_stability.routed_experts_start_len is not None
     ):
-        prompt_length = sum(map(len, _chunk_tokens(request.get("prompt") or {})))
-        if parsed_stability.routed_experts_start_len > prompt_length:
+        plen = _get_prompt_length()
+        if parsed_stability.routed_experts_start_len > plen:
             raise ValueError(
                 f"routed_experts_start_len ({parsed_stability.routed_experts_start_len}) "
-                f"exceeds prompt length ({prompt_length})"
+                f"exceeds prompt length ({plen})"
             )
     if int(request.get("num_samples", 1)) < 1:
         raise ValueError("num_samples must be positive")
@@ -589,11 +597,11 @@ def validate_sample_request(request: dict[str, Any]) -> None:
     if not request.get("prompt_logprobs"):
         raise ValueError("prompt_logprobs_last_n requires prompt_logprobs")
     # Token values are checked by the worker, as for every other request.
-    prompt_length = sum(map(len, _chunk_tokens(request.get("prompt") or {})))
-    if type(last_n) is not int or not 1 <= last_n < prompt_length:
+    plen = _get_prompt_length()
+    if type(last_n) is not int or not 1 <= last_n < plen:
         raise ValueError(
             "prompt_logprobs_last_n must be between 1 and the prompt length minus 1, "
-            f"got {last_n} for a {prompt_length}-token prompt"
+            f"got {last_n} for a {plen}-token prompt"
         )
 
 

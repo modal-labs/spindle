@@ -94,6 +94,13 @@ class CapturePlan(BaseModel):
     def any_enabled(self) -> bool:
         return self.routed_experts or self.sampling_mask or self.sampling_probabilities
 
+    def to_wire_dict(self) -> dict[str, Any]:
+        """Serialize for internal task/sidecar wire payloads, omitting default 0 start_len."""
+        exclude = (
+            {"routed_experts_start_len"} if self.routed_experts_start_len == 0 else None
+        )
+        return self.model_dump(mode="json", exclude=exclude)
+
 
 StabilityRequest = bool | Mapping[str, Any] | StabilityInfo | None
 
