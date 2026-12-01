@@ -225,6 +225,24 @@ config = Config()
 
 On a running server, add this as its own config with `spindle add` and pass its name as `base_model`.
 
+## Training-only recipes
+
+Set `sampling_enabled = False` to deploy only a recipe's trainer. Spindle then deploys no inference app and starts no sampler pools, and the `inference_*`, `sglang_cfg` and `inference_image` settings are unused. Training, checkpoints and `save_weights_for_sampler` work as usual. A sampling request fails with `<recipe> is a training-only deployment and does not serve sampling`.
+
+`weights_allow_patterns` limits the base-weight download to matching files, for repos that hold more than the trainer reads. It takes `huggingface_hub` glob patterns, such as `["Ref2VA/transformer/*"]`. Leave it empty to download the whole repo.
+
+### MiniMax-H3
+
+[minimax_h3_ref2va_lora.py](../src/spindle/configs/minimax_h3_ref2va_lora.py) trains LoRA adapters for the MiniMax-H3 video and audio transformer (Ref2VA weights) on one H200, up to four clients per trainer. It is training-only. The trainer runs diffusers and peft on the `diffusers-0.43.0` image.
+
+The client encodes text, video and audio and adds the noise itself. Each `Datum` carries the transformer's inputs and velocity targets in `loss_fn_inputs`, with an empty `model_input`; the [backend docstring](../src/spindle/backends/minimax_h3_lora.py) lists the fields. Call `forward_backward(data, "flow_matching")`. The loss is the mean squared velocity error per modality, summed over modalities and examples.
+
+`minimax_h3_cfg` accepts `family` (`ref2va`, the default, or `fl2va`), `max_lora_slots`, `lora_alpha` and `gradient_checkpointing`. The LoRA `rank` comes from the client; `train_attn` and `train_mlp` choose the attention and feed-forward projections.
+
+On one H200, a step takes about 14 s for a 3 s 768p clip and about 30 s for a 5 s clip, at rank 32. A 10 s clip fits, at about 96 s per step and 122 GiB of GPU memory. A 15 s clip runs out of memory.
+
+`save_weights_for_sampler` saves a PEFT adapter (about 330 MB at rank 32) that diffusers and SGLang's diffusion server can load. Spindle doesn't serve it.
+
 ## Backend options
 
 | Setting | Consumed by |
@@ -232,6 +250,7 @@ On a running server, add this as its own config with `spindle add` and pass its 
 | `trainer_*`, `inference_*` | Modal GPU/CPU/memory allocation, scaling, timeouts and Spindle admission limits |
 | `megatron_cfg` | Existing Megatron `EngineModelConfig`; provider, optimizer and distributed options use its native dictionaries |
 | `miles_cfg` | Existing `MilesBackendConfig`; `cli_options` supplies additional Miles arguments |
+| `minimax_h3_cfg` | MiniMax-H3 LoRA trainer settings; see [MiniMax-H3](#minimax-h3) |
 | `sglang_cfg` | SGLang `ServerArgs` |
 
 Modal and backend libraries validate their own options. Spindle checks integration requirements such as trainer slot capacity, supported training modes, and parallelism agreeing with allocated GPUs. It supplies managed model paths, context length and adapter settings; conflicting backend overrides are rejected.
@@ -250,7 +269,7 @@ Native slots support dense projections, the output head and grouped expert proje
 
 ### Images
 
-`trainer_image` and `inference_image` select the trainer and sampler images. Each takes a built-in name or a `module:attribute` path to a `modal.Image`. The names are listed in [deployment_apps.py](../src/spindle/providers/modal/deployment_apps.py): `miles-v0.1.1-52a7a99`, `miles-v0.1.2-99e1ebe`, `miles-v0.1.2-99e1ebe-glm53`, `miles-v0.1.2-99e1ebe-kpool-glm53`, `miles-v0.2.0-8c5de26`, `miles-v0.2.0-e814245`, `megatron-2d1fa8d` and `megatron-2d1fa8d-fla06` for trainers, and `sglang-v0.5.21-a3e0e17`, `sglang-v0.5.23-c4182b2`, `sglang-v0.5.23-c4182b2-glm53`, `sglang-v0.5.23-e003cf9`, `sglang-v0.5.23-3db151a`, `sglang-v0.5.23-a1e4ba6` and `sglang-v0.5.23-3bcc277` for samplers. A name is the upstream release followed by the short commit of the Spindle fork that the image installs. A suffix such as `-glm53` marks extra model-specific build steps. The Megatron image has no release, so its name has only the Megatron-LM commit. `miles-v0.1.1-52a7a99`, `miles-v0.1.2-99e1ebe`, `miles-v0.1.2-99e1ebe-glm53`, `miles-v0.1.2-99e1ebe-kpool-glm53` and `miles-v0.2.0-8c5de26` support seeded LoRA initialization (`create_lora_training_client(seed=...)`), and `miles-v0.2.0-8c5de26` also adds Beam LoRA support. `miles-v0.1.1-fdd808c`, `miles-v0.1.2-f2f8447` (DeepSeek-V4.1) and `miles-v0.1.2-464efc9-glm53` (GLM-5.3 Flash) are the images Spindle 0.1.7 and earlier trained on. No bundled config uses them, and states saved on them restore on the newer image of the same release. Use a `module:attribute` path for an image you define in your own code.
+`trainer_image` and `inference_image` select the trainer and sampler images. Each takes a built-in name or a `module:attribute` path to a `modal.Image`. The names are listed in [deployment_apps.py](../src/spindle/providers/modal/deployment_apps.py): `miles-v0.1.1-52a7a99`, `miles-v0.1.2-99e1ebe`, `miles-v0.1.2-99e1ebe-glm53`, `miles-v0.1.2-99e1ebe-kpool-glm53`, `miles-v0.2.0-8c5de26`, `miles-v0.2.0-e814245`, `megatron-2d1fa8d`, `megatron-2d1fa8d-fla06` and `diffusers-0.43.0` for trainers, and `sglang-v0.5.21-a3e0e17`, `sglang-v0.5.23-c4182b2`, `sglang-v0.5.23-c4182b2-glm53`, `sglang-v0.5.23-e003cf9`, `sglang-v0.5.23-3db151a`, `sglang-v0.5.23-a1e4ba6` and `sglang-v0.5.23-3bcc277` for samplers. A name is the upstream release followed by the short commit of the Spindle fork that the image installs. A suffix such as `-glm53` marks extra model-specific build steps. The Megatron image has no release, so its name has only the Megatron-LM commit. `diffusers-0.43.0` installs upstream diffusers with no fork. `miles-v0.1.1-52a7a99`, `miles-v0.1.2-99e1ebe`, `miles-v0.1.2-99e1ebe-glm53`, `miles-v0.1.2-99e1ebe-kpool-glm53` and `miles-v0.2.0-8c5de26` support seeded LoRA initialization (`create_lora_training_client(seed=...)`), and `miles-v0.2.0-8c5de26` also adds Beam LoRA support. `miles-v0.1.1-fdd808c`, `miles-v0.1.2-f2f8447` (DeepSeek-V4.1) and `miles-v0.1.2-464efc9-glm53` (GLM-5.3 Flash) are the images Spindle 0.1.7 and earlier trained on. No bundled config uses them, and states saved on them restore on the newer image of the same release. Use a `module:attribute` path for an image you define in your own code.
 
 Every bundled config sets both images itself rather than inheriting them, so upgrading SGLang or Miles for one config doesn't change any other. If you leave a field empty in your own config, it uses the backend default (`miles-v0.1.1-52a7a99`, `megatron-2d1fa8d` or `sglang-v0.5.23-c4182b2`), and that default can change in a later Spindle release. Set both fields to keep a config on the images it was tested with.
 
