@@ -2,10 +2,12 @@
 
 from dataclasses import asdict
 from hashlib import sha256
+from typing import Any
 
 from spindle.backends.megatron_config import parse_backend_config
 from spindle.backends.miles_config import MilesBackendConfig
 from spindle.config_validation import reject_managed_options
+from spindle.configuration import BaseConfig
 
 MILES_MANAGED = {
     "context_parallel_size",
@@ -47,6 +49,8 @@ MILES_MANAGED = {
 }
 
 H3_OPTIONS = {"family", "max_lora_slots", "lora_alpha", "gradient_checkpointing"}
+H3_FAMILY_FOLDERS = {"fl2va": "FL2VA/transformer", "ref2va": "Ref2VA/transformer"}
+H3_LORA_SLOTS = 4
 
 SGLANG_MANAGED = {
     "model_path",
@@ -155,7 +159,7 @@ def backend_config(spec, asset_path="/assets/pending"):
     return settings
 
 
-def minimax_h3_config(spec, asset_path):
+def minimax_h3_config(spec: BaseConfig, asset_path: str) -> dict[str, Any]:
     if spec.parameterization != "lora":
         raise ValueError("MiniMax-H3 requires lora parameterization")
     if spec.sampling_enabled:
@@ -168,9 +172,15 @@ def minimax_h3_config(spec, asset_path):
     unknown = set(settings) - H3_OPTIONS
     if unknown:
         raise ValueError(f"unknown minimax_h3_cfg options: {sorted(unknown)}")
-    if settings.get("family", "ref2va") not in {"fl2va", "ref2va"}:
-        raise ValueError(f"unknown MiniMax-H3 family: {settings['family']!r}")
-    slots = settings.get("max_lora_slots", 4)
+    family = settings.get("family", "ref2va")
+    if family not in H3_FAMILY_FOLDERS:
+        raise ValueError(f"unknown MiniMax-H3 family: {family!r}")
+    folder = f"{H3_FAMILY_FOLDERS[family]}/*"
+    if spec.weights_allow_patterns not in ([], [folder]):
+        raise ValueError(
+            f"MiniMax-H3 {family} needs weights_allow_patterns [{folder!r}]"
+        )
+    slots = settings.get("max_lora_slots", H3_LORA_SLOTS)
     if spec.trainer_max_clients_per_instance > slots:
         raise ValueError("max_clients_per_instance exceeds max_lora_slots")
     return {

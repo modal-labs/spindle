@@ -241,7 +241,9 @@ The client encodes text, video and audio and adds the noise itself. Each `Datum`
 
 On one H200, a step takes about 14 s for a 3 s 768p clip and about 30 s for a 5 s clip, at rank 32. A 10 s clip fits, at about 96 s per step and 122 GiB of GPU memory. A 15 s clip runs out of memory.
 
-`save_weights_for_sampler` saves a PEFT adapter (about 330 MB at rank 32) that diffusers and SGLang's diffusion server can load. Spindle doesn't serve it.
+`save_weights_for_sampler` saves a PEFT adapter (about 330 MB at rank 32) to the bulletin volume. Spindle doesn't serve it. To use it in diffusers, load it into the transformer with `transformer.load_lora_adapter(path, weight_name="adapter_model.safetensors", prefix=None)`.
+
+`save_state` checkpoints restore only on a MiniMax-H3 trainer of the same family, into an adapter with the same rank, `train_attn` and `train_mlp`.
 
 ## Backend options
 

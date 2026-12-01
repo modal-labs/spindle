@@ -17,15 +17,18 @@ from pathlib import Path
 
 import modal
 
-from minimax_h3_ben_dev import config as recipe
 from spindle.deployments import DeploymentConfig
 from spindle.providers.modal.deployment_apps import image_for
 
-deployment = DeploymentConfig.create(recipe)
+# Containers get the computed config as JSON; config sources stay local.
+if modal.is_local():
+    from minimax_h3_ben_dev import config as recipe
+
+    deployment = DeploymentConfig.create(recipe)
 app = modal.App(
     "ro-spindle-minimax-deploycheck",
-    image=image_for(recipe.backend, recipe.trainer_image).add_local_python_source(
-        "rops", "minimax_h3_lora_smoke", "minimax_h3_ben_dev"
+    image=image_for("minimax_h3", "diffusers-0.43.0").add_local_python_source(
+        "rops", "minimax_h3_lora_smoke"
     ),
 )
 volumes = {

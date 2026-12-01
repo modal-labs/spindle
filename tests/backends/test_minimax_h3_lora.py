@@ -17,6 +17,7 @@ from spindle.backends import minimax_h3_lora  # noqa: E402
 from spindle.backends.contract import ForwardBatch, ForwardItem, ModelSpec  # noqa: E402
 from spindle.engine.ingress import decode_forward_backward  # noqa: E402
 from spindle.engine.training_transport import decode_payload, encode_payload  # noqa: E402
+from spindle.providers.modal.checkpoint_storage import _scan_checkpoints  # noqa: E402
 
 BASE_MODEL = "MiniMaxAI/MiniMax-H3"
 TEXT_ROWS, VIDEO_ROWS, AUDIO_ROWS = 3, 8, 2
@@ -153,6 +154,45 @@ def test_checkpoint_round_trip_restores_adapter_and_optimizer(
     assert backend.adapters["run"].optimizer_step == 1
     for name, value in adapter_weights(backend, "run").items():
         torch.testing.assert_close(value, saved[name])
+    [listed] = _scan_checkpoints(str(backend.config.checkpoint_dir), "run")
+    assert listed["path"] == uri
+    assert listed["metadata"]["parameterization"] == {"type": "lora"}
+    assert listed["metadata"]["lora_config"]["rank"] == 4
+
+
+@pytest.mark.parametrize(
+    "lora, restore_optimizer, match",
+    [
+        (LoraConfig(rank=8, seed=1), False, "LoRA settings"),
+        (LoraConfig(rank=4, seed=1, train_mlp=False), False, "LoRA settings"),
+        (LoraConfig(rank=4, seed=1), True, "without optimizer state"),
+    ],
+)
+def test_loading_a_checkpoint_into_a_different_adapter_is_rejected(
+    backend: minimax_h3_lora.MiniMaxH3LoraBackend,
+    lora: LoraConfig,
+    restore_optimizer: bool,
+    match: str,
+) -> None:
+    accept(backend, "saved")
+    backend.capture_checkpoint(
+        "saved", "snap", destination="step0", include_optimizer=False
+    )
+    uri = backend.persist_checkpoint("snap", "step0")
+    backend.accept_model("other", ModelSpec(BASE_MODEL, "lora", lora))
+
+    with pytest.raises(ValueError, match=match):
+        backend.load_checkpoint("other", uri, restore_optimizer=restore_optimizer)
+
+
+def test_rejected_adapters_do_not_use_up_slots(
+    backend: minimax_h3_lora.MiniMaxH3LoraBackend,
+) -> None:
+    neither = LoraConfig(rank=4, train_attn=False, train_mlp=False, train_unembed=False)
+    for index in range(backend.config.max_lora_slots + 1):
+        with pytest.raises(ValueError, match="train_attn or train_mlp"):
+            backend.accept_model(f"bad{index}", ModelSpec(BASE_MODEL, "lora", neither))
+    accept(backend, "good")
 
 
 def test_datum_without_flow_matching_inputs_names_the_missing_fields(

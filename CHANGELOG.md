@@ -7,7 +7,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 ### Added
 
 - A recipe can set `sampling_enabled = False` to deploy only its trainer, with no inference app or sampler pools. Sampling requests then fail with a message naming the recipe. `weights_allow_patterns` limits the base-weight download to the files a trainer reads.
-- `minimax-h3-ref2va-lora` trains LoRA adapters for the MiniMax-H3 video and audio transformer on one H200. Clients send flow-matching examples with `forward_backward(data, "flow_matching")`. It is training-only; `save_weights_for_sampler` saves a PEFT adapter that diffusers and SGLang's diffusion server can load.
+- `minimax-h3-ref2va-lora` trains LoRA adapters for the MiniMax-H3 video and audio transformer on one H200. Clients send flow-matching examples with `forward_backward(data, "flow_matching")`. It is training-only; `save_weights_for_sampler` saves a PEFT adapter that diffusers can load. Once a training-only config is registered, don't redeploy the frontend with an older Spindle: older frontends don't know the setting and would try to start sampler pools for it.
 - A Spindle server serves Tinker's OpenAI-compatible API at `/oai/api/v1/chat/completions` and `/oai/api/v1/completions`, so a stock OpenAI client can sample base models and saved checkpoints. It accepts the API key as a bearer token, streams replies, and returns token IDs on request. It serves LoRA configs; full-parameter configs and scoped runs do not support it yet.
 - Megatron full-parameter training accepts `[T, K]` candidate targets and weights, including mixed candidate counts in one batch, for scoring and custom losses. Candidate scores share one vocabulary softmax in both the chunked output head and tensor-parallel path.
 

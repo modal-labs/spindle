@@ -24,6 +24,7 @@ import copy
 import json
 import math
 import os
+import threading
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -50,6 +51,7 @@ from tinker import (
 from spindle.engine.spmd import DistributedExecutor, initialize_distributed_runtime
 
 from .adapter_publication import CapturedAdapterSnapshot, persist_adapter_snapshot
+from .deployment import H3_FAMILY_FOLDERS, H3_LORA_SLOTS
 from .contract import Backend, ForwardBatch, ModelSpec, SamplerPublication
 
 BATCHED_INPUTS = ("hidden_states", "audio_hidden_states", "encoder_hidden_states")
@@ -63,7 +65,6 @@ SHARED_INPUTS = (
     "text_indices",
 )
 MODALITIES = (("video", "sample"), ("audio", "audio_sample"))
-FAMILY_SUBFOLDERS = {"fl2va": "FL2VA/transformer", "ref2va": "Ref2VA/transformer"}
 ATTENTION_TARGETS = ("attn.to_q", "attn.to_k", "attn.to_v", "attn.to_out.0")
 MLP_TARGETS = ("ff.net.0.proj", "ff.net.2")
 
@@ -73,7 +74,7 @@ class H3BackendConfig:
     checkpoint_dir: Path
     hf_checkpoint: Path
     family: str = "ref2va"
-    max_lora_slots: int = 4
+    max_lora_slots: int = H3_LORA_SLOTS
     lora_alpha: int = 32
     gradient_checkpointing: bool = True
 
@@ -99,7 +100,7 @@ class AdapterState:
 
 def load_transformer(weights_dir: Path, family: str) -> MiniMaxH3Transformer3DModel:
     """Build the diffusers transformer from MiniMax's original checkpoint shards."""
-    folder = weights_dir / FAMILY_SUBFOLDERS[family]
+    folder = weights_dir / H3_FAMILY_FOLDERS[family]
     # safetensors maps a bare "cuda" to device 0, not the rank's current device.
     device = torch.device("cuda", torch.cuda.current_device())
     with init_empty_weights():
@@ -205,6 +206,8 @@ class MiniMaxH3LoraBackend(Backend):
         self.adapters: dict[str, AdapterState] = {}
         self._checkpoint_captures: dict[str, dict[str, Any]] = {}
         self._sampler_captures: dict[str, CapturedAdapterSnapshot] = {}
+        # Volume commit and reload misbehave while the other lane has files open.
+        self._checkpoint_io_lock = threading.Lock()
 
     def accept_model(self, model_id: str, spec: ModelSpec) -> None:
         if spec.parameterization != "lora" or spec.lora_config is None:
@@ -219,25 +222,33 @@ class MiniMaxH3LoraBackend(Backend):
                     f"model {model_id} already has a different specification"
                 )
             return
+        target_modules = self._target_modules(spec)
         if not self.free_slots:
             raise RuntimeError(
                 f"all {self.config.max_lora_slots} LoRA slots are in use"
             )
         slot = self.free_slots.pop()
-        if spec.lora_config.seed is not None:
-            torch.manual_seed(spec.lora_config.seed)
-        self.model.add_adapter(
-            PeftLoraConfig(
-                r=spec.lora_config.rank,
-                lora_alpha=self.config.lora_alpha,
-                target_modules=self._target_modules(spec),
-            ),
-            adapter_name=slot,
-        )
-        params = list(self._adapter_parameters(slot))
-        for param in params:
-            param.data = param.data.float()
-        self.adapters[model_id] = AdapterState(slot, spec, torch.optim.AdamW(params))
+        try:
+            if spec.lora_config.seed is not None:
+                torch.manual_seed(spec.lora_config.seed)
+            self.model.add_adapter(
+                PeftLoraConfig(
+                    r=spec.lora_config.rank,
+                    lora_alpha=self.config.lora_alpha,
+                    target_modules=target_modules,
+                ),
+                adapter_name=slot,
+            )
+            params = list(self._adapter_parameters(slot))
+            for param in params:
+                param.data = param.data.float()
+            optimizer = torch.optim.AdamW(params)
+        except BaseException:
+            if slot in self.model.peft_config:
+                self.model.delete_adapters(slot)
+            self.free_slots.append(slot)
+            raise
+        self.adapters[model_id] = AdapterState(slot, spec, optimizer)
 
     def forward_backward(
         self, batch: ForwardBatch
@@ -292,14 +303,21 @@ class MiniMaxH3LoraBackend(Backend):
         self._checkpoint_captures[snapshot_id] = {
             "destination": destination,
             "path": self.config.checkpoint_dir / destination / model_id,
+            "metadata": {
+                "schema_version": 1,
+                "backend": "minimax_h3",
+                "family": self.config.family,
+                "base_model": self.base_model,
+                "engine_definition_id": os.environ.get("SPINDLE_DEFINITION_ID"),
+                "parameterization": {"type": "lora"},
+                "lora_config": self._saved_lora_config(state.spec),
+                "optimizer_step": state.optimizer_step,
+                "has_optimizer": include_optimizer,
+            },
             "payload": {
                 "adapter": self._adapter_state(state.slot),
                 "optimizer": optimizer_state_on_cpu(state.optimizer)
                 if include_optimizer
-                else None,
-                "optimizer_step": state.optimizer_step,
-                "lora_rank": state.spec.lora_config.rank
-                if state.spec.lora_config
                 else None,
             },
         }
@@ -311,34 +329,46 @@ class MiniMaxH3LoraBackend(Backend):
         if capture["destination"] != destination:
             raise ValueError("snapshot destination does not match its capture")
         path: Path = capture["path"]
-        target = path / "checkpoint.pt"
-        if target.exists() and not overwrite:
-            raise FileExistsError(f"checkpoint already exists: {path}")
-        path.mkdir(parents=True, exist_ok=True)
-        torch.save(capture["payload"], target)
-        modal.Volume.from_name(
-            os.environ["SPINDLE_CHECKPOINT_VOLUME"], version=2
-        ).commit()
+        with self._checkpoint_io_lock:
+            if (path / "metadata.json").exists() and not overwrite:
+                raise FileExistsError(f"checkpoint already exists: {path}")
+            path.mkdir(parents=True, exist_ok=True)
+            # metadata.json goes last: readers treat it as the complete marker.
+            temporary = path / "checkpoint.pt.tmp"
+            torch.save(capture["payload"], temporary)
+            os.replace(temporary, path / "checkpoint.pt")
+            temporary = path / "metadata.json.tmp"
+            temporary.write_text(
+                json.dumps(capture["metadata"], sort_keys=True), encoding="utf-8"
+            )
+            os.replace(temporary, path / "metadata.json")
+            checkpoint_volume().commit()
         return str(path)
 
     def load_checkpoint(
         self, model_id: str, uri: str, *, restore_optimizer: bool = False
     ) -> None:
         state = self._adapter(model_id)
-        modal.Volume.from_name(
-            os.environ["SPINDLE_CHECKPOINT_VOLUME"], version=2
-        ).reload()
-        payload = torch.load(
-            Path(uri) / "checkpoint.pt", map_location="cpu", weights_only=True
-        )
+        with self._checkpoint_io_lock:
+            checkpoint_volume().reload()
+            try:
+                metadata = json.loads(
+                    (Path(uri) / "metadata.json").read_text(encoding="utf-8")
+                )
+            except (FileNotFoundError, json.JSONDecodeError) as exc:
+                raise ValueError(f"invalid MiniMax-H3 checkpoint: {uri}") from exc
+            self._validate_checkpoint(metadata, state.spec, restore_optimizer)
+            payload = torch.load(
+                Path(uri) / "checkpoint.pt", map_location="cpu", weights_only=True
+            )
         set_peft_model_state_dict(
             self.model, payload["adapter"], adapter_name=state.slot
         )
-        if restore_optimizer and payload["optimizer"] is not None:
+        state.optimizer = torch.optim.AdamW(list(self._adapter_parameters(state.slot)))
+        if restore_optimizer:
             state.optimizer.load_state_dict(payload["optimizer"])
-        state.optimizer_step = payload["optimizer_step"]
+        state.optimizer_step = metadata["optimizer_step"] if restore_optimizer else 0
         state.accumulating = False
-        state.optimizer.zero_grad(set_to_none=True)
 
     def capture_sampler_snapshot(
         self, model_id: str, capture_id: str, requested_version: int
@@ -363,7 +393,7 @@ class MiniMaxH3LoraBackend(Backend):
                 "lora_dropout": 0.0,
                 "peft_type": "LORA",
                 "r": lora.rank,
-                "target_modules": sorted(target_suffixes(state.spec)),
+                "target_modules": self._target_modules(state.spec),
             },
             bulletin_root=os.environ["SPINDLE_BULLETIN_ROOT"],
             bulletin_volume=os.environ["SPINDLE_BULLETIN_VOLUME"],
@@ -446,6 +476,47 @@ class MiniMaxH3LoraBackend(Backend):
             for suffix in target_suffixes(spec)
         ]
 
+    def _saved_lora_config(self, spec: ModelSpec) -> dict[str, Any]:
+        lora = spec.lora_config
+        assert lora is not None
+        return {
+            "rank": lora.rank,
+            "alpha": self.config.lora_alpha,
+            "seed": lora.seed,
+            "train_attn": lora.train_attn,
+            "train_mlp": lora.train_mlp,
+            "train_unembed": lora.train_unembed,
+        }
+
+    def _validate_checkpoint(
+        self, metadata: dict[str, Any], spec: ModelSpec, restore_optimizer: bool
+    ) -> None:
+        if metadata.get("schema_version") != 1 or metadata.get("backend") != (
+            "minimax_h3"
+        ):
+            raise ValueError("checkpoint was not saved by the MiniMax-H3 backend")
+        if (metadata.get("base_model"), metadata.get("family")) != (
+            self.base_model,
+            self.config.family,
+        ):
+            raise ValueError(
+                f"checkpoint is for {metadata.get('base_model')} "
+                f"{metadata.get('family')}, not {self.base_model} {self.config.family}"
+            )
+        saved = {
+            key: value
+            for key, value in metadata.get("lora_config", {}).items()
+            if key != "seed"
+        }
+        expected = self._saved_lora_config(spec)
+        del expected["seed"]
+        if saved != expected:
+            raise ValueError(
+                f"checkpoint LoRA settings {saved} do not match this model's {expected}"
+            )
+        if restore_optimizer and not metadata.get("has_optimizer"):
+            raise ValueError("checkpoint was saved without optimizer state")
+
     def _adapter(self, model_id: str) -> AdapterState:
         if model_id not in self.adapters:
             raise KeyError(f"unknown model: {model_id}")
@@ -461,6 +532,10 @@ class MiniMaxH3LoraBackend(Backend):
     def _adapter_state(self, slot: str) -> dict[str, torch.Tensor]:
         state = get_peft_model_state_dict(self.model, adapter_name=slot)
         return {name: tensor.detach().cpu().clone() for name, tensor in state.items()}
+
+
+def checkpoint_volume() -> modal.Volume:
+    return modal.Volume.from_name(os.environ["SPINDLE_CHECKPOINT_VOLUME"], version=2)
 
 
 def optimizer_state_on_cpu(optimizer: torch.optim.Optimizer) -> dict[str, object]:

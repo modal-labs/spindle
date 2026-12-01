@@ -1467,6 +1467,7 @@ def test_minimax_h3_recipe_is_training_only():
         ({"trainer_max_clients_per_instance": 5}, "exceeds max_lora_slots"),
         ({"minimax_h3_cfg__lora_rank": 64}, "unknown minimax_h3_cfg options"),
         ({"minimax_h3_cfg__family": "t2va"}, "unknown MiniMax-H3 family"),
+        ({"minimax_h3_cfg__family": "fl2va"}, "fl2va needs weights_allow_patterns"),
         ({"weights_allow_patterns": "Ref2VA/*"}, "must be an array of strings"),
     ],
 )

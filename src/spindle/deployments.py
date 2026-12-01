@@ -184,7 +184,6 @@ class DeploymentConfig(BaseModel):
 
     @property
     def app_names(self) -> tuple[str, ...]:
-        """The trainer app, then the inference app if this recipe serves sampling."""
         if not self.recipe.sampling_enabled:
             return (self.trainer_app_name,)
         return (self.trainer_app_name, self.inference_app_name)

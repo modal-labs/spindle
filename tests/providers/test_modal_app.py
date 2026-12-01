@@ -292,6 +292,14 @@ def test_training_only_recipes_start_no_sampler_pool(monkeypatch) -> None:
     modal_app.ensure_lora_pool.spawn.aio.assert_not_called()
 
 
+def test_recipes_downloading_different_files_of_one_repo_do_not_share_readiness():
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    ref2va = DeploymentConfig.create(load(config_path("minimax-h3-ref2va-lora")))
+    fl2va = DeploymentConfig.create(load(config_path("minimax-h3-ref2va-lora")))
+    fl2va.recipe.weights_allow_patterns = ["FL2VA/transformer/*"]
+    assert modal_app._weights_of(ref2va) != modal_app._weights_of(fl2va)
+
+
 def weight_downloads(monkeypatch, registry, calls):
     """Stub the detached download; `calls[call_id]` is False once done, or its error."""
     modal_app = importlib.import_module("spindle.providers.modal.app")

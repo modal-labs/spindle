@@ -539,7 +539,8 @@ def test_bundled_configs_pin_their_own_images(path, monkeypatch):
     assert declared.get("inference_image") or not recipe.sampling_enabled
     monkeypatch.setattr(deployment_apps.modal, "is_local", lambda: True)
     deployment_apps.image_for(recipe.backend, recipe.trainer_image)
-    deployment_apps.image_for("sglang", recipe.inference_image)
+    if recipe.sampling_enabled:
+        deployment_apps.image_for("sglang", recipe.inference_image)
 
 
 UNUSED_IMAGE_WHITELIST = {
