@@ -88,7 +88,7 @@ def clip_datum(seconds: int, seed: int = 0) -> Datum:
         )
 
     def ints(values: np.ndarray) -> TensorData:
-        return TensorData(data=values.astype(np.int64), dtype="int64")
+        return TensorData.from_numpy(values.astype(np.int64))
 
     return Datum(
         model_input=ModelInput(chunks=[]),
