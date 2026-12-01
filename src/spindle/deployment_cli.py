@@ -203,9 +203,10 @@ def deploy(configs, *, refresh_trainers=(), refresh_inference=(), run_steps=None
             if pool.frontend == platform["frontend"] and not app_is_missing(
                 pool.app_name, environment
             ):
-                build_rollout_app(deployment, pool, platform)[0].deploy(
-                    environment_name=environment, tag=deployment_tag()
-                )
+                app_id = frontend_app_id(platform["frontend"], environment)
+                build_rollout_app(deployment, pool, platform, frontend_app_id=app_id)[
+                    0
+                ].deploy(environment_name=environment, tag=deployment_tag())
 
     def register():
         # An older frontend serves recipes without a registry; carry them over.
