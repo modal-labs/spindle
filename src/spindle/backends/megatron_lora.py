@@ -49,10 +49,8 @@ from .megatron_runtime.lora.optimizer import (
     restore_optimizer_state_for_adapter,
     run_optimizer_step,
 )
-from .megatron_runtime.lora.peft import (
-    capture_adapter_snapshot,
-    persist_adapter_snapshot,
-)
+from .adapter_publication import persist_adapter_snapshot
+from .megatron_runtime.lora.peft import capture_adapter_snapshot
 
 
 @dataclass
