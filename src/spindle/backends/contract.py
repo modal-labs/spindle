@@ -22,6 +22,7 @@ LossFn = Literal[
     "mis",
     "score_centered",
     "score_centered_mis",
+    "flow_matching",
 ]
 
 
