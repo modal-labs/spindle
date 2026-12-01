@@ -507,6 +507,15 @@ def test_stability_sampling_client_unwraps_future_subclass_and_delegates_sample_
                 sampling_params=types.SamplingParams(max_tokens=1),
                 routed_experts_start_len=1,
             )
+        with pytest.raises(ValueError, match="requires record_stability_info"):
+            asyncio.run(
+                wrapped.sample_async(
+                    prompt=types.ModelInput.from_ints([1]),
+                    num_samples=1,
+                    sampling_params=types.SamplingParams(max_tokens=1),
+                    routed_experts_start_len=1,
+                )
+            )
 
 
 def test_multiturn_incremental_routed_experts_start_len_end_to_end(
@@ -598,7 +607,12 @@ def test_multiturn_incremental_routed_experts_start_len_end_to_end(
             weights_repo="Qwen/Qwen3-8B",
             parameterization="lora",
             max_context_length=4096,
-            stability_info={"routed_experts": "default", "ttl_seconds": 3600},
+            stability_info={
+                "routed_experts": "default",
+                "sampling_mask": "allowed",
+                "sampling_probabilities": "allowed",
+                "ttl_seconds": 3600,
+            },
         ),
     )
     control_plane = ControlPlane(
@@ -615,25 +629,29 @@ def test_multiturn_incremental_routed_experts_start_len_end_to_end(
         service = SpindleServiceClient(base_url=url, api_key="tml-test")
         trainer = service.create_lora_training_client(base_model="moe-lora", rank=8)
         sampler = trainer.save_weights_and_get_sampling_client(
-            name="step-0", record_stability_info=True
+            record_stability_info=StabilityInfo(
+                routed_experts=True, routed_experts_start_len=4
+            )
         )
 
-        # Turn 1: prompt [10, 11, 12] -> response [20, 21]; routes captured from 0.
-        turn1 = sampler.sample(
-            prompt=types.ModelInput.from_ints([10, 11, 12]),
-            num_samples=1,
-            sampling_params=types.SamplingParams(max_tokens=2, temperature=1.0),
-        ).result()
+        # Turn 1: override non-zero client default back to 0 via sample_async.
+        turn1 = asyncio.run(
+            sampler.sample_async(
+                prompt=types.ModelInput.from_ints([10, 11, 12]),
+                num_samples=1,
+                sampling_params=types.SamplingParams(max_tokens=2, temperature=1.0),
+                routed_experts_start_len=0,
+            )
+        )
         seq1 = turn1.sequences[0]
         assert seq1.sequence_id is not None
 
-        # Turn 2: append observation [30, 31]; capture only from the Turn 1 boundary token (index 4).
+        # Turn 2: append observation [30, 31]; capture from the Turn 1 boundary token (index 4).
         turn2_prompt = [10, 11, 12, 20, 21, 30, 31]
         turn2 = sampler.sample(
             prompt=types.ModelInput.from_ints(turn2_prompt),
             num_samples=1,
             sampling_params=types.SamplingParams(max_tokens=2, temperature=1.0),
-            routed_experts_start_len=4,
         ).result()
         seq2 = turn2.sequences[0]
         assert seq2.sequence_id is not None
@@ -731,5 +749,43 @@ def test_multiturn_incremental_routed_experts_start_len_end_to_end(
                 ),
             ],
         )
-        with pytest.raises(Exception, match="starts before routed_experts_start_len=4"):
+        with pytest.raises(
+            tinker.RequestFailedError, match="starts before routed_experts_start_len=4"
+        ):
             trainer.forward_backward([bad_datum], loss_fn="cross_entropy").result()
+
+        # Bare record_stability_info=True rejects non-zero routed_experts_start_len.
+        bare_sampler = trainer.save_weights_and_get_sampling_client(
+            record_stability_info=True
+        )
+        with pytest.raises(
+            ValueError,
+            match=r"requires explicit StabilityInfo\(routed_experts=True, \.\.\.\)",
+        ):
+            bare_sampler.sample(
+                prompt=types.ModelInput.from_ints(turn2_prompt),
+                num_samples=1,
+                sampling_params=types.SamplingParams(max_tokens=2, temperature=1.0),
+                routed_experts_start_len=4,
+            )
+        bare_sampler.sample(
+            prompt=types.ModelInput.from_ints(turn2_prompt),
+            num_samples=1,
+            sampling_params=types.SamplingParams(max_tokens=2, temperature=1.0),
+            routed_experts_start_len=0,
+        ).result()
+        assert seen_start_lens == [0, 4, 0]
+
+        # Explicit StabilityInfo without routed_experts=True does not auto-enable routed_experts.
+        probs_only_sampler = trainer.save_weights_and_get_sampling_client(
+            record_stability_info=StabilityInfo(sampling_probabilities=True)
+        )
+        with pytest.raises(
+            tinker.BadRequestError, match="requires routed_experts capture"
+        ):
+            probs_only_sampler.sample(
+                prompt=types.ModelInput.from_ints(turn2_prompt),
+                num_samples=1,
+                sampling_params=types.SamplingParams(max_tokens=2, temperature=1.0),
+                routed_experts_start_len=4,
+            ).result()

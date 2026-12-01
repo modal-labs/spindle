@@ -331,6 +331,9 @@ def _assemble_datum(
                     raise ValueError(
                         f"sequence {seq.sequence_id!r} is missing recorded 'routed_experts'"
                     )
+                if span.length == 0:
+                    route_parts.append(seq.routed_experts[:0])
+                    continue
                 start = (
                     span.offset
                     if isinstance(span, PromptProvenanceSpan)
@@ -339,7 +342,7 @@ def _assemble_datum(
                 end = start + span.length
                 route_start = start - seq.routed_experts_start_len
                 route_end = end - seq.routed_experts_start_len
-                if span.length > 0 and route_start < 0:
+                if route_start < 0:
                     raise ValueError(
                         f"routed_experts span [{start}:{end}) starts before "
                         f"routed_experts_start_len={seq.routed_experts_start_len} "
