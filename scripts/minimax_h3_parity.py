@@ -19,7 +19,14 @@ from pathlib import Path
 import modal
 import torch
 
-from minimax_h3_lora_smoke import BASE_MODEL, VOLUMES, base_image, clip_datum, log
+from minimax_h3_lora_smoke import (
+    BASE_MODEL,
+    VOLUMES,
+    weights_dir,
+    base_image,
+    clip_datum,
+    log,
+)
 
 DIFFSYNTH_COMMIT = "974cfa37f27ac55eba3b6d10efa21f876900572d"
 DIFFSYNTH_DIT = "/opt/diffsynth/diffsynth/models/minimax_h3_dit.py"
@@ -117,7 +124,7 @@ def parity(commit: str, seconds: int = 1) -> None:
             )
         )
         try:
-            model = minimax_h3_lora.load_transformer(BASE_MODEL, "ref2va")
+            model = minimax_h3_lora.load_transformer(weights_dir(), "ref2va")
         finally:
             minimax_h3_lora.convert_minimax_h3_transformer_checkpoint_to_diffusers = (
                 convert

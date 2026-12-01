@@ -25,7 +25,14 @@ if TYPE_CHECKING:
 
     from spindle.backends.minimax_h3_lora import MiniMaxH3LoraBackend
 
-from minimax_h3_lora_smoke import BASE_MODEL, VOLUMES, clip_datum, image, log
+from minimax_h3_lora_smoke import (
+    BASE_MODEL,
+    VOLUMES,
+    weights_dir,
+    clip_datum,
+    image,
+    log,
+)
 
 app = modal.App(
     "ro-spindle-minimax-cp",
@@ -66,9 +73,11 @@ def run_worker(rank: int, world: int, commit: str) -> None:
     }
     torch.cuda.set_device(rank)
     dist.init_process_group("nccl", rank=rank, world_size=world)
-    model = load_transformer(BASE_MODEL, "ref2va")
+    model = load_transformer(weights_dir(), "ref2va")
     backend = MiniMaxH3LoraBackend(
-        H3BackendConfig(checkpoint_dir=Path("/unused")), model, base_model=BASE_MODEL
+        H3BackendConfig(checkpoint_dir=Path("/unused"), hf_checkpoint=weights_dir()),
+        model,
+        base_model=BASE_MODEL,
     )
     backend.accept_model(
         "cp", ModelSpec(BASE_MODEL, "lora", LoraConfig(rank=32, seed=0))

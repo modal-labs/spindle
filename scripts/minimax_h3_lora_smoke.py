@@ -64,6 +64,12 @@ rops_volume = modal.Volume.from_name("research-ops", version=2)
 VOLUMES = {"/hf": hf_cache.read_only(), ROPS: rops_volume}
 
 
+def weights_dir() -> Path:
+    from huggingface_hub import snapshot_download
+
+    return Path(snapshot_download(BASE_MODEL, allow_patterns=["Ref2VA/transformer/*"]))
+
+
 def clip_datum(seconds: int, seed: int = 0) -> Datum:
     """A flow-matching datum laid out like a 768x1344 clip: [text | audio | video]."""
     rng = np.random.default_rng(seed)
@@ -203,9 +209,12 @@ def smoke(run_id: str, commit: str, loss_steps: int = 30) -> None:
     }
     torch.cuda.set_device(0)
     start = time.perf_counter()
-    model = load_transformer(BASE_MODEL, "ref2va")
+    model = load_transformer(weights_dir(), "ref2va")
     load_s = time.perf_counter() - start
-    config = H3BackendConfig(checkpoint_dir=Path(f"{ARTIFACTS}/{run_id}/checkpoints"))
+    config = H3BackendConfig(
+        checkpoint_dir=Path(f"{ARTIFACTS}/{run_id}/checkpoints"),
+        hf_checkpoint=weights_dir(),
+    )
     backend = MiniMaxH3LoraBackend(config, model, base_model=BASE_MODEL)
     spec = ModelSpec(BASE_MODEL, "lora", LoraConfig(rank=32, seed=0))
     backend.accept_model("smoke", spec)
