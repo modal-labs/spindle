@@ -331,18 +331,33 @@ def _assemble_datum(
                     raise ValueError(
                         f"sequence {seq.sequence_id!r} is missing recorded 'routed_experts'"
                     )
+                if span.length == 0:
+                    route_parts.append(seq.routed_experts[:0])
+                    continue
                 start = (
                     span.offset
                     if isinstance(span, PromptProvenanceSpan)
                     else int(seq.prompt_tokens.size) + span.offset
                 )
                 end = start + span.length
-                if end > seq.routed_experts.shape[0]:
+                route_start = start - seq.routed_experts_start_len
+                route_end = end - seq.routed_experts_start_len
+                if route_start < 0:
                     raise ValueError(
-                        f"routed_experts span [{start}:{end}) exceeds recorded length "
-                        f"{seq.routed_experts.shape[0]} for sequence {seq.sequence_id!r}"
+                        f"routed_experts span [{start}:{end}) starts before "
+                        f"routed_experts_start_len={seq.routed_experts_start_len} "
+                        f"for sequence {seq.sequence_id!r}"
                     )
-                route_parts.append(seq.routed_experts[start:end])
+                if route_end > seq.routed_experts.shape[0]:
+                    recorded_end = (
+                        seq.routed_experts_start_len + seq.routed_experts.shape[0]
+                    )
+                    raise ValueError(
+                        f"routed_experts span [{start}:{end}) exceeds recorded range "
+                        f"[{seq.routed_experts_start_len}:{recorded_end}) "
+                        f"for sequence {seq.sequence_id!r}"
+                    )
+                route_parts.append(seq.routed_experts[route_start:route_end])
             routes = np.concatenate(route_parts, axis=0)
             inputs["routed_experts"] = _int_tensor(routes)
 
