@@ -126,6 +126,86 @@ def check(adapter: str, commit: str, short_edge: int, steps: int) -> None:
     volumes["/rops"].commit()
 
 
+def render_quality(num_gpus: int, commit: str) -> None:
+    """MiniMax's published setting (768p, 5 s, 50 steps), base model, timed twice."""
+    from sglang.multimodal_gen import DiffGenerator
+
+    from rops.results import log_row
+
+    scratch = Path("/root/scratch")
+    scratch.mkdir(exist_ok=True)
+    reference = scratch / "reference.png"
+    reference_image(reference)
+    print("enter: loading generator", flush=True)
+    start = time.perf_counter()
+    extra = {"ulysses_degree": num_gpus} if num_gpus > 1 else {}
+    generator = DiffGenerator.from_pretrained(
+        model_path=ASSETS, model_variant="ref2va", num_gpus=num_gpus, **extra
+    )
+    load_s = time.perf_counter() - start
+    times = []
+    for attempt in range(2):
+        start = time.perf_counter()
+        result = generator.generate(
+            sampling_params_kwargs={
+                "prompt": "A red ball bounces across a sandy floor under a blue sky.",
+                "seed": 0,
+                "num_inference_steps": 50,
+                "task": "ref2va",
+                "conditions": [
+                    {"type": "image", "uri": str(reference), "role": "reference"}
+                ],
+                "target": {
+                    "short_edge": 768,
+                    "aspect_ratio": "16:9",
+                    "duration_seconds": 5.0,
+                },
+                "reference_resize_mode": "match",
+                "output_path": str(scratch),
+                "output_file_name": f"q{attempt}",
+            }
+        )
+        times.append(round(time.perf_counter() - start, 1))
+    out = Path("/rops/artifacts/spindle/minimax/samples")
+    out.mkdir(parents=True, exist_ok=True)
+    video = Path(result.output_file_path).read_bytes()
+    (out / f"quality_768_50_{num_gpus}gpu.mp4").write_bytes(video)
+    row = {
+        "commit": commit,
+        "num_gpus": num_gpus,
+        "short_edge": 768,
+        "steps": 50,
+        "duration_s": 5.0,
+        "load_s": round(load_s, 1),
+        "first_s": times[0],
+        "second_s": times[1],
+        "mp4_bytes": len(video),
+    }
+    print(row, flush=True)
+    log_row("spindle", "h3_sampler_quality", row, root="/rops")
+    volumes["/rops"].commit()
+
+
+@app.function(gpu="H200", cpu=16, memory=262144, volumes=volumes, timeout=3600)
+def quality_1(commit: str) -> None:
+    render_quality(1, commit)
+
+
+@app.function(gpu="H200:4", cpu=32, memory=524288, volumes=volumes, timeout=3600)
+def quality_4(commit: str) -> None:
+    render_quality(4, commit)
+
+
+@app.local_entrypoint()
+def quality() -> None:
+    commit = subprocess.run(
+        ["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True
+    ).stdout.strip()
+    calls = [quality_1.spawn(commit), quality_4.spawn(commit)]
+    for call in calls:
+        call.get()
+
+
 @app.local_entrypoint()
 def main(adapter: str, short_edge: int = 384, steps: int = 20) -> None:
     commit = subprocess.run(
