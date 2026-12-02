@@ -83,9 +83,12 @@ def add_video_sampler(
         scaledown_window=recipe.inference_scaledown_window_s,
         startup_timeout=recipe.inference_startup_timeout_s,
         timeout=3600,
+        # Restoring the loaded, warmed-up GPU state skips the weight load and warm-up.
+        enable_memory_snapshot=True,
+        experimental_options={"enable_gpu_snapshot": True},
     )
     class VideoSampler:
-        @modal.enter()
+        @modal.enter(snap=True)
         def start(self) -> None:
             # SGLang is installed only in the sampler image.
             from sglang.multimodal_gen import DiffGenerator

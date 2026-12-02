@@ -9,6 +9,8 @@ PREFIX = "ro-spindle-minimax"
 
 
 class Config(Parent):
+    # Short, so cold-start measurements don't wait five minutes.
+    inference_scaledown_window_s = 60
     platform = {
         "frontend": PREFIX,
         "modal": {"environment": "ben-dev", "region": None},
