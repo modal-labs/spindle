@@ -7,6 +7,7 @@ request at a time and switches adapters between requests.
 from __future__ import annotations
 
 import asyncio
+import logging
 import tempfile
 import time
 from pathlib import Path
@@ -21,6 +22,7 @@ from spindle.inference.video import video_requests, video_sequence
 
 VIDEO_SAMPLER = "VideoSampler"
 ADAPTER_NICKNAME = "adapter"
+UNKNOWN_ADAPTER = object()
 
 
 def add_video_sampler(
@@ -31,7 +33,7 @@ def add_video_sampler(
     gpu: str | list[str],
     volumes: dict[str, modal.Volume],
     secrets: list[modal.Secret],
-) -> None:
+) -> modal.Cls:
     recipe = deployment.recipe
     settings = deployment.inference_settings
 
@@ -58,7 +60,7 @@ def add_video_sampler(
             self.bulletin = SnapshotBulletin(
                 "/bulletin", refresh=volumes["/bulletin"].reload
             )
-            self.adapter: VersionRef | None = None
+            self.adapter: object = None
             self.generator = DiffGenerator.from_pretrained(
                 model_path=deployment.asset_path,
                 model_variant=settings["model_variant"],
@@ -67,19 +69,22 @@ def add_video_sampler(
 
         @modal.method()
         async def sample(self, task: dict[str, Any]) -> dict[str, Any]:
-            start = time.perf_counter()
-            await self._use_adapter(task)
-            adapter_s = time.perf_counter() - start
             sequences, seconds = [], []
             with tempfile.TemporaryDirectory(prefix="spindle-video-") as scratch:
-                for request in video_requests(
+                requests = video_requests(
                     task["payload"], settings["model_variant"], Path(scratch)
-                ):
+                )
+                start = time.perf_counter()
+                await self._use_adapter(task)
+                adapter_s = time.perf_counter() - start
+                for request in requests:
                     start = time.perf_counter()
                     video = await asyncio.to_thread(self._generate, request)
                     seconds.append(round(time.perf_counter() - start, 2))
                     sequences.append(video_sequence(video))
-            print(f"video sample adapter={adapter_s:.1f}s generate={seconds}s")
+            logging.getLogger(__name__).info(
+                "video sample: adapter %.1f s, render %s s", adapter_s, seconds
+            )
             return {"type": "sample", "sequences": sequences}
 
         def _generate(self, request: dict[str, Any]) -> bytes:
@@ -95,11 +100,13 @@ def add_video_sampler(
             )
             if ref == self.adapter:
                 return
+            # A switch that fails partway can leave some layers on either adapter.
+            self.adapter = UNKNOWN_ADAPTER
             if ref is None:
                 await asyncio.to_thread(self.generator.unmerge_lora_weights)
             else:
                 await self.bulletin.refresh()
-                path = self.bulletin.resolve(ref)
+                path = await asyncio.to_thread(self.bulletin.resolve, ref)
                 await asyncio.to_thread(
                     self.generator.set_lora,
                     ADAPTER_NICKNAME,
@@ -107,3 +114,5 @@ def add_video_sampler(
                     merge_mode="dynamic",
                 )
             self.adapter = ref
+
+    return VideoSampler

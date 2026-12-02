@@ -19,6 +19,8 @@ VIDEO_OPTIONS = {
     "aspect_ratio",
     "num_inference_steps",
 }
+# Clips render one after another on one GPU, within one request's timeout.
+MAX_VIDEO_SAMPLES = 4
 DEFAULT_OPTIONS = {
     "duration_seconds": 5.0,
     "short_edge": 768,
@@ -59,9 +61,14 @@ def video_requests(
         **_conditions(family, images),
         "output_path": str(scratch),
     }
+    num_samples = int(payload.get("num_samples", 1))
+    if num_samples > MAX_VIDEO_SAMPLES:
+        raise ValueError(
+            f"video sampling renders at most {MAX_VIDEO_SAMPLES} samples per request"
+        )
     return [
         {**request, "seed": seed + index, "output_file_name": f"sample{index}"}
-        for index in range(int(payload.get("num_samples", 1)))
+        for index in range(num_samples)
     ]
 
 
@@ -73,6 +80,8 @@ def _prompt_and_options(text: str) -> tuple[str, dict[str, Any]]:
     if not text.lstrip().startswith("{"):
         return text, DEFAULT_OPTIONS
     request = json.loads(text)
+    if "prompt" not in request:
+        raise ValueError('a JSON video prompt needs a "prompt" key')
     unknown = set(request) - VIDEO_OPTIONS - {"prompt"}
     if unknown:
         raise ValueError(

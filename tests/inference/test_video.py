@@ -74,6 +74,8 @@ def test_fl2va_images_are_first_and_last_frames(
             {"prompt": {"chunks": [{"type": "encoded_text", "tokens": [151643]}]}},
             "must be UTF-8 bytes",
         ),
+        (payload(json.dumps({"short_edge": 384})), 'needs a "prompt" key'),
+        (payload("a ball", num_samples=5), "at most 4 samples"),
     ],
 )
 def test_malformed_video_prompts_say_what_to_fix(

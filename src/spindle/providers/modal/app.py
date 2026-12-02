@@ -489,27 +489,28 @@ async def execute_sample(task: dict) -> dict:
     with sample_trace(task, stats):
         definition = await module_for(str(task["engine_definition_id"]))
         if definition.samples_video:
-            require_sampling(definition)
+            await _ensure_weights_ready(definition.definition_id)
             stats["pool_app_name"] = definition.inference_app_name
             sampler = modal.Cls.from_name(
-                definition.inference_app_name, VIDEO_SAMPLER
+                definition.inference_app_name,
+                VIDEO_SAMPLER,
+                environment_name=PLATFORM["modal"]["environment"],
             )()
             result = await sampler.sample.remote.aio(task)
-            _meter_sample(task, stats)
-            return result
-        pool = await _sampler_pool(task, stats)
-        result = await sample_task(
-            task,
-            pool.gateway,
-            data_parallel_size=pool.data_parallel_size,
-            headers=proxy_auth_headers(),
-            client=_pool_http_client(),
-            context_length=pool.definition.max_context_length,
-            stop_token_ids_only=pool.stop_token_ids_only,
-            router=pool.router,
-            on_wait=pool.on_wait,
-            stats=stats,
-        )
+        else:
+            pool = await _sampler_pool(task, stats)
+            result = await sample_task(
+                task,
+                pool.gateway,
+                data_parallel_size=pool.data_parallel_size,
+                headers=proxy_auth_headers(),
+                client=_pool_http_client(),
+                context_length=pool.definition.max_context_length,
+                stop_token_ids_only=pool.stop_token_ids_only,
+                router=pool.router,
+                on_wait=pool.on_wait,
+                stats=stats,
+            )
     _meter_sample(task, stats)
     return result
 
@@ -852,12 +853,12 @@ def _plane():
             return
         definition = await module_for(definition_id)
         require_sampling(definition)
-        if definition.samples_video:
-            return
         if (
             session.model_id is None
             and await _start_weights_download(definition_id) is not None
         ):
+            return
+        if definition.samples_video:
             return
         if parameterization == "lora":
             await _ready_lora_pool(LoraPoolSpec(definition_id, APP_NAME))

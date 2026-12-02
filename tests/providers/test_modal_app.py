@@ -298,34 +298,54 @@ def test_minimax_h3_recipes_start_no_sampler_pool(monkeypatch, sampling) -> None
     modal_app.ensure_lora_pool.spawn.aio.assert_not_called()
 
 
-def test_video_samples_run_in_the_recipe_inference_app(monkeypatch) -> None:
+def test_video_samples_wait_for_weights_then_run_in_the_inference_app(
+    monkeypatch,
+) -> None:
     modal_app = importlib.import_module("spindle.providers.modal.app")
     definition = DeploymentConfig.create(load(config_path("minimax-h3-ref2va-lora")))
     register_recipes(modal_app, modal_app.deployment_kv(), definition)
+    registry = InMemoryKeyValueStore()
+    events = []
     calls = []
 
+    async def start(definition_id: str) -> float | None:
+        if "wait" in events:
+            return None
+        await registry.put(
+            await modal_app._weights_call_key(definition_id),
+            {
+                "call_id": "fc-1",
+                "started_at": 1.0,
+                "weights": await modal_app._weights_id(definition_id),
+            },
+        )
+        return 1.0
+
+    async def finished():
+        events.append("wait")
+
+    async def sample(task: dict) -> dict:
+        events.append("sample")
+        return {"type": "sample"}
+
     class Sampler:
-        def __init__(self, app_name: str, name: str) -> None:
-            self.sample = SimpleNamespace(
-                remote=SimpleNamespace(aio=AsyncMock(return_value={"type": "sample"}))
-            )
-            calls.append((app_name, name, self.sample.remote.aio))
+        def __init__(self, app_name: str, name: str, environment_name: str) -> None:
+            self.sample = SimpleNamespace(remote=SimpleNamespace(aio=sample))
+            calls.append((app_name, name))
 
         def __call__(self) -> "Sampler":
             return self
 
+    monkeypatch.setattr(modal_app, "shared_kv", lambda: registry)
+    monkeypatch.setattr(modal_app, "_start_weights_download", start)
     monkeypatch.setattr(modal_app.modal.Cls, "from_name", Sampler)
-    task = {
-        "engine_definition_id": definition.definition_id,
-        "model_id": "model-a",
-        "publish_version": 3,
-        "latest": False,
-    }
+    call = SimpleNamespace(get=SimpleNamespace(aio=finished))
+    task = base_task(definition.definition_id)
 
-    assert asyncio.run(modal_app.execute_sample.local(task)) == {"type": "sample"}
-    [(app_name, name, sample)] = calls
-    assert (app_name, name) == (definition.inference_app_name, "VideoSampler")
-    sample.assert_awaited_once_with(task)
+    with patch.object(modal.FunctionCall, "from_id", return_value=call):
+        assert asyncio.run(modal_app.execute_sample.local(task)) == {"type": "sample"}
+    assert events == ["wait", "sample"]
+    assert calls == [(definition.inference_app_name, "VideoSampler")]
     with pytest.raises(ValueError, match="samples videos through"):
         asyncio.run(modal_app._sampler_pool(task, {}))
 

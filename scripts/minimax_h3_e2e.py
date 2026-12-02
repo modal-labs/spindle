@@ -85,9 +85,10 @@ def main(url: str, root: str | None = None) -> None:
             tinker.types.EncodedTextChunk(tokens=list(json.dumps(VIDEO).encode())),
         ]
     )
-    for attempt in ("cold", "warm"):
+    base = service.create_sampling_client(base_model=RECIPE)
+    for attempt, client in (("cold", sampling), ("warm", sampling), ("base", base)):
         start = time.perf_counter()
-        response = sampling.sample(
+        response = client.sample(
             prompt, num_samples=1, sampling_params=tinker.SamplingParams(seed=0)
         ).result()
         seconds = time.perf_counter() - start
