@@ -43,7 +43,7 @@ else:
 image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("git")
-    .pip_install(*CORE_PACKAGES, TINKER_PACKAGE, "numpy")
+    .pip_install(*CORE_PACKAGES, TINKER_PACKAGE, "numpy", "pillow")
     .pip_install(STITCH_PACKAGE, "huggingface-hub")
     .env({FRONTEND_SETTINGS_ENV: SETTINGS_JSON, "SPINDLE_APP_NAME": PREFIX})
     .add_local_python_source("spindle", ignore=ignore_config_source)

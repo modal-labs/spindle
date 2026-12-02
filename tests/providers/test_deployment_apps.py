@@ -673,7 +673,7 @@ def test_pinned_fork_commits_are_on_the_branch_their_module_names(
     [
         name
         for name in (*deployment_apps.TRAINER_IMAGES, *deployment_apps.SAMPLER_IMAGES)
-        if not name.startswith(("megatron-", "diffusers-"))
+        if not name.startswith(("megatron-", "diffusers-", "sglang-diffusion-"))
     ],
 )
 def test_image_names_match_the_fork_commit_they_install(name):

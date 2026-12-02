@@ -16,7 +16,7 @@ class Config(Parent):
         "requires_proxy_auth": True,
         "secrets": {
             "api": f"{PREFIX}-api",
-            # Placeholder tokens: they only reach sampler pools, which this frontend never starts.
+            # Placeholder tokens: they only reach HTTP sampler pools; H3 samples through Modal function calls.
             "sampler_proxy": f"{PREFIX}-proxy",
             "huggingface": "",
         },

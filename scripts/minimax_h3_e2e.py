@@ -6,24 +6,37 @@
 
 from __future__ import annotations
 
+import io
+import json
 import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import tinker
+from PIL import Image, ImageDraw
 from tinker import AdamParams
 
 from minimax_h3_lora_smoke import clip_datum, log
 
 RECIPE = "minimax-h3-ref2va-lora"
 STEPS = 5
+VIDEO = {
+    "prompt": "A red ball bounces across a sandy floor under a blue sky.",
+    "duration_seconds": 4.0,
+    "short_edge": 384,
+    "num_inference_steps": 20,
+}
 
 
 def main(url: str, root: str | None = None) -> None:
-    commit = os.environ.get("SMOKE_COMMIT") or subprocess.run(
-        ["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True
-    ).stdout.strip()
+    commit = (
+        os.environ.get("SMOKE_COMMIT")
+        or subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True
+        ).stdout.strip()
+    )
     common = {"commit": commit, "recipe": RECIPE, "clip_s": 3, "lora_rank": 32}
 
     def record(event: str, seconds: float, **extra: object) -> None:
@@ -61,23 +74,49 @@ def main(url: str, root: str | None = None) -> None:
     start = time.perf_counter()
     restored = service.create_training_client_from_state(state)
     record("load_state", time.perf_counter() - start)
-    before = training.forward(
-        [datum], "flow_matching"
-    ).result().metrics["loss:sum"]
+    before = training.forward([datum], "flow_matching").result().metrics["loss:sum"]
     after = restored.forward([datum], "flow_matching").result().metrics["loss:sum"]
     record("restored_loss_match", 0, loss=before, restored_loss=after)
 
-    start = time.perf_counter()
-    try:
-        service.create_sampling_client(base_model=RECIPE).sample(
-            tinker.ModelInput.from_ints([1, 2, 3]),
-            num_samples=1,
-            sampling_params=tinker.SamplingParams(max_tokens=1),
+    sampling = service.create_sampling_client(model_path=sampler)
+    prompt = tinker.ModelInput(
+        chunks=[
+            tinker.types.ImageChunk(data=reference_png(), format="png"),
+            tinker.types.EncodedTextChunk(tokens=list(json.dumps(VIDEO).encode())),
+        ]
+    )
+    for attempt in ("cold", "warm"):
+        start = time.perf_counter()
+        response = sampling.sample(
+            prompt, num_samples=1, sampling_params=tinker.SamplingParams(seed=0)
         ).result()
-        message = "sampling unexpectedly succeeded"
-    except Exception as exc:
-        message = str(exc)[:300]
-    record("sample_rejected", time.perf_counter() - start, message=message)
+        seconds = time.perf_counter() - start
+        video = bytes(response.sequences[0].tokens)
+        out = Path(root or ".") / "artifacts/spindle/minimax/samples"
+        out.mkdir(parents=True, exist_ok=True)
+        path = out / f"e2e_{commit}_{attempt}.mp4"
+        path.write_bytes(video)
+        record(
+            f"sample_{attempt}",
+            seconds,
+            mp4_bytes=len(video),
+            mp4_header=video[4:8].decode("latin-1"),
+            path=str(path),
+            **{
+                k: VIDEO[k]
+                for k in ("duration_seconds", "short_edge", "num_inference_steps")
+            },
+        )
+
+
+def reference_png() -> bytes:
+    image = Image.new("RGB", (512, 512), (40, 70, 160))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((0, 380, 512, 512), fill=(200, 180, 120))
+    draw.ellipse((196, 220, 316, 340), fill=(220, 30, 30))
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
 
 
 if __name__ == "__main__":

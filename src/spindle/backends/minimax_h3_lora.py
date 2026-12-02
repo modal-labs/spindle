@@ -100,7 +100,7 @@ class AdapterState:
 
 def load_transformer(weights_dir: Path, family: str) -> MiniMaxH3Transformer3DModel:
     """Build the diffusers transformer from MiniMax's original checkpoint shards."""
-    folder = weights_dir / H3_FAMILY_FOLDERS[family]
+    folder = weights_dir / H3_FAMILY_FOLDERS[family] / "transformer"
     # safetensors maps a bare "cuda" to device 0, not the rank's current device.
     device = torch.device("cuda", torch.cuda.current_device())
     with init_empty_weights():

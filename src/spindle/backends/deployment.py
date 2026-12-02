@@ -49,7 +49,7 @@ MILES_MANAGED = {
 }
 
 H3_OPTIONS = {"family", "max_lora_slots", "lora_alpha", "gradient_checkpointing"}
-H3_FAMILY_FOLDERS = {"fl2va": "FL2VA/transformer", "ref2va": "Ref2VA/transformer"}
+H3_FAMILY_FOLDERS = {"fl2va": "FL2VA", "ref2va": "Ref2VA"}
 H3_LORA_SLOTS = 4
 
 SGLANG_MANAGED = {
@@ -162,10 +162,6 @@ def backend_config(spec, asset_path="/assets/pending"):
 def minimax_h3_config(spec: BaseConfig, asset_path: str) -> dict[str, Any]:
     if spec.parameterization != "lora":
         raise ValueError("MiniMax-H3 requires lora parameterization")
-    if spec.sampling_enabled:
-        raise ValueError(
-            "MiniMax-H3 has no Spindle sampler; set sampling_enabled = False"
-        )
     if spec.trainer_nodes != 1 or spec.trainer_gpus_per_node != 1:
         raise ValueError("MiniMax-H3 trains on one GPU")
     settings = spec.minimax_h3_cfg
@@ -175,16 +171,20 @@ def minimax_h3_config(spec: BaseConfig, asset_path: str) -> dict[str, Any]:
     family = settings.get("family", "ref2va")
     if family not in H3_FAMILY_FOLDERS:
         raise ValueError(f"unknown MiniMax-H3 family: {family!r}")
-    folder = f"{H3_FAMILY_FOLDERS[family]}/*"
-    if spec.weights_allow_patterns not in ([], [folder]):
+    folder = H3_FAMILY_FOLDERS[family]
+    # Training reads only the transformer; sampling also needs the encoders and VAEs.
+    patterns = [[], [f"{folder}/*"]]
+    if not spec.sampling_enabled:
+        patterns.append([f"{folder}/transformer/*"])
+    if spec.weights_allow_patterns not in patterns:
         raise ValueError(
-            f"MiniMax-H3 {family} needs weights_allow_patterns [{folder!r}]"
+            f"MiniMax-H3 {family} needs weights_allow_patterns in {patterns[1:]}"
         )
     slots = settings.get("max_lora_slots", H3_LORA_SLOTS)
     if spec.trainer_max_clients_per_instance > slots:
         raise ValueError("max_clients_per_instance exceeds max_lora_slots")
     return {
-        "minimax_h3": {**settings, "hf_checkpoint": asset_path},
+        "minimax_h3": {**settings, "family": family, "hf_checkpoint": asset_path},
         "checkpoint_dir": "/checkpoints",
     }
 
@@ -215,6 +215,11 @@ def resolve_backend_settings(spec, asset_path):
     trainer = backend_config(spec, asset_path)
     if not spec.sampling_enabled:
         return trainer, {}
+    if spec.backend == "minimax_h3":
+        return trainer, {
+            "model_variant": trainer["minimax_h3"]["family"],
+            "num_gpus": spec.inference_gpus_per_node,
+        }
     draft_model_path = resolve_draft_asset_path(spec)
     if (
         draft_model_path is None

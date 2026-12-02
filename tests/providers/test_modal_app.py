@@ -263,11 +263,14 @@ def test_prepare_model_leaves_lora_pool_to_trainer_boot(
     assert spawned == ([pool] if spawns_pool else [])
 
 
-def test_training_only_recipes_start_no_sampler_pool(monkeypatch) -> None:
+@pytest.mark.parametrize("sampling", [False, True])
+def test_minimax_h3_recipes_start_no_sampler_pool(monkeypatch, sampling) -> None:
     modal_app = importlib.import_module("spindle.providers.modal.app")
-    training_only = DeploymentConfig.create(load(config_path("minimax-h3-ref2va-lora")))
-    register_recipes(modal_app, modal_app.deployment_kv(), training_only)
-    weights_ready(monkeypatch, training_only.definition_id)
+    spec = load(config_path("minimax-h3-ref2va-lora"))
+    spec.sampling_enabled = sampling
+    definition = DeploymentConfig.create(spec)
+    register_recipes(modal_app, modal_app.deployment_kv(), definition)
+    weights_ready(monkeypatch, definition.definition_id)
     monkeypatch.setattr(modal_app, "ModalSessionKeyValueStores", SimpleNamespace)
     monkeypatch.setattr(
         modal_app,
@@ -278,18 +281,53 @@ def test_training_only_recipes_start_no_sampler_pool(monkeypatch) -> None:
     asyncio.run(
         plane.prepare_model(
             SimpleNamespace(
-                engine_definition_id=training_only.definition_id,
+                engine_definition_id=definition.definition_id,
                 model_id="session:train:0",
                 spec={},
             )
         )
     )
     session = SimpleNamespace(
-        engine_definition_id=training_only.definition_id, model_id="session:train:0"
+        engine_definition_id=definition.definition_id, model_id="session:train:0"
     )
-    with pytest.raises(ValueError, match="training-only deployment"):
+    if sampling:
         asyncio.run(plane.ensure_sampling_pool(session))
+    else:
+        with pytest.raises(ValueError, match="training-only deployment"):
+            asyncio.run(plane.ensure_sampling_pool(session))
     modal_app.ensure_lora_pool.spawn.aio.assert_not_called()
+
+
+def test_video_samples_run_in_the_recipe_inference_app(monkeypatch) -> None:
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    definition = DeploymentConfig.create(load(config_path("minimax-h3-ref2va-lora")))
+    register_recipes(modal_app, modal_app.deployment_kv(), definition)
+    calls = []
+
+    class Sampler:
+        def __init__(self, app_name: str, name: str) -> None:
+            self.sample = SimpleNamespace(
+                remote=SimpleNamespace(aio=AsyncMock(return_value={"type": "sample"}))
+            )
+            calls.append((app_name, name, self.sample.remote.aio))
+
+        def __call__(self) -> "Sampler":
+            return self
+
+    monkeypatch.setattr(modal_app.modal.Cls, "from_name", Sampler)
+    task = {
+        "engine_definition_id": definition.definition_id,
+        "model_id": "model-a",
+        "publish_version": 3,
+        "latest": False,
+    }
+
+    assert asyncio.run(modal_app.execute_sample.local(task)) == {"type": "sample"}
+    [(app_name, name, sample)] = calls
+    assert (app_name, name) == (definition.inference_app_name, "VideoSampler")
+    sample.assert_awaited_once_with(task)
+    with pytest.raises(ValueError, match="samples videos through"):
+        asyncio.run(modal_app._sampler_pool(task, {}))
 
 
 def test_recipes_downloading_different_files_of_one_repo_do_not_share_readiness():
