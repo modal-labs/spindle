@@ -232,9 +232,7 @@ class ModalEnginePlatform:
         self,
         record: EngineInstanceRecord,
     ) -> EngineInstanceRecord:
-        # Pre-revision trainer apps overwrite `engine_instance.revision` with their Modal image ID.
-        if not record.revision.startswith("im-"):
-            return record
+        # Unrefreshed trainer apps may overwrite `engine_instance.revision` with a legacy ID or hash.
         spawned = await self.kv.get(revision_key(record.instance_id))
         if isinstance(spawned, str) and spawned:
             return record.model_copy(update={"revision": spawned})

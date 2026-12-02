@@ -281,25 +281,33 @@ def test_modal_engine_platform_records_and_filters_by_revision() -> None:
     asyncio.run(run())
 
 
-def test_pre_revision_trainer_image_id_uses_stored_spawn_revision() -> None:
+@pytest.mark.parametrize(
+    "overwritten_revision",
+    ["im-old-trainer-app", "0123456789abcdef"],
+)
+def test_stored_spawn_revision_overrides_trainer_record(
+    overwritten_revision: str,
+) -> None:
     async def run() -> None:
         kv = InMemoryKeyValueStore()
+        spawned_rev = "fedcba9876543210"
+        expected_rev = spawned_rev
 
         async def spawn(_definition_id: str, instance_id: str) -> tuple[str, str]:
-            return f"call-{instance_id}", "rev-current"
+            return f"call-{instance_id}", spawned_rev
 
         async def revision_for(_definition_id: str) -> str:
-            return "rev-current"
+            return expected_rev
 
         platform = ModalEnginePlatform(kv, spawn, revision_for)
         with patch.object(platform, "_call_finished", AsyncMock(return_value=False)):
             spawned = await platform.spawn_instance(DEFINITION)
-            assert await kv.get(revision_key(spawned.instance_id)) == "rev-current"
-            # Simulate an unrefreshed trainer app overwriting revision with its Modal image ID.
+            assert await kv.get(revision_key(spawned.instance_id)) == spawned_rev
+            # Simulate an unrefreshed trainer app overwriting revision with an older format or hash.
             overwritten = EngineInstanceRecord(
                 instance_id=spawned.instance_id,
                 definition_id=DEFINITION,
-                revision="im-old-trainer-app",
+                revision=overwritten_revision,
                 state="running",
                 call_id=f"call-{spawned.instance_id}",
             )
@@ -310,7 +318,7 @@ def test_pre_revision_trainer_image_id_uses_stored_spawn_revision() -> None:
             pre_upgrade = EngineInstanceRecord(
                 instance_id="engine-pre-upgrade",
                 definition_id=DEFINITION,
-                revision="im-pre-upgrade",
+                revision=overwritten_revision,
                 state="running",
                 call_id="call-pre-upgrade",
             )
@@ -319,17 +327,21 @@ def test_pre_revision_trainer_image_id_uses_stored_spawn_revision() -> None:
             )
 
             assert (await platform.get_instance(spawned.instance_id)).revision == (
-                "rev-current"
+                spawned_rev
             )
             assert (await platform.get_instance("engine-pre-upgrade")).revision == (
-                "im-pre-upgrade"
+                overwritten_revision
             )
             assert [
                 i.instance_id for i in await platform.active_instances(DEFINITION)
             ] == [spawned.instance_id]
+
+            # Once the frontend's expected revision changes, the running instance is stale.
+            expected_rev = "1111222233334444"
+            assert await platform.active_instances(DEFINITION) == ()
             assert (
                 await platform.set_instance_state(spawned.instance_id, "draining")
-            ).revision == "rev-current"
+            ).revision == spawned_rev
 
         with patch.object(modal.FunctionCall, "from_id", return_value=AsyncMock()):
             await platform.stop_instance(spawned.instance_id)
