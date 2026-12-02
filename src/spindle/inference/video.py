@@ -9,6 +9,7 @@ sequence's tokens are the bytes of one MP4 file.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -70,6 +71,12 @@ def video_requests(
         {**request, "seed": seed + index, "output_file_name": f"sample{index}"}
         for index in range(num_samples)
     ]
+
+
+def sampler_slot(model_id: str | None, version: int | None, slots: int) -> int:
+    """The sampler container for an adapter version, so repeat requests skip the adapter switch."""
+    key = "base" if model_id is None else f"{model_id}/{version}"
+    return int.from_bytes(hashlib.sha256(key.encode()).digest()[:8], "big") % slots
 
 
 def video_sequence(video: bytes) -> dict[str, Any]:

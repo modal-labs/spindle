@@ -24,6 +24,7 @@ from spindle.control_plane.keys import model_key, placement_key, trainer_demand_
 from spindle.control_plane.queues import RECENT_WINDOW_S, prune_queue_events
 from spindle.control_plane.records import ModelRecord
 from spindle.inference.sampling import keepalive_transport, openai_task, sample_task
+from spindle.inference.video import sampler_slot
 from spindle.providers.contracts import (
     Parameterization,
     SamplingTask,
@@ -491,11 +492,16 @@ async def execute_sample(task: dict) -> dict:
         if definition.samples_video:
             await _ensure_weights_ready(definition.definition_id)
             stats["pool_app_name"] = definition.inference_app_name
+            slot = sampler_slot(
+                task.get("model_id"),
+                task.get("publish_version"),
+                definition.recipe.inference_max_replicas,
+            )
             sampler = modal.Cls.from_name(
                 definition.inference_app_name,
                 VIDEO_SAMPLER,
                 environment_name=PLATFORM["modal"]["environment"],
-            )()
+            )(slot=slot)
             result = await sampler.sample.remote.aio(task)
         else:
             pool = await _sampler_pool(task, stats)

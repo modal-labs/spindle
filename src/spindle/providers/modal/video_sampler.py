@@ -1,10 +1,10 @@
 """MiniMax-H3 sampler: SGLang diffusion as a Modal class in the inference app.
 
 SGLang applies one LoRA adapter at a time, so each container serves one
-request at a time and switches adapters between requests.
+request at a time and switches adapters between requests. The class has
+`inference_max_replicas` slots of one container each, and the frontend sends
+every request for an adapter version to the same slot.
 """
-
-from __future__ import annotations
 
 import asyncio
 import base64
@@ -79,7 +79,8 @@ def add_video_sampler(
         volumes={**volumes},
         secrets=secrets,
         min_containers=recipe.inference_min_replicas,
-        max_containers=recipe.inference_max_replicas,
+        # Each slot is one container; the frontend spreads adapters over the slots.
+        max_containers=1,
         scaledown_window=recipe.inference_scaledown_window_s,
         startup_timeout=recipe.inference_startup_timeout_s,
         timeout=3600,
@@ -88,6 +89,8 @@ def add_video_sampler(
         experimental_options={"enable_gpu_snapshot": True},
     )
     class VideoSampler:
+        slot: int = modal.parameter(default=0)
+
         @modal.enter(snap=True)
         def start(self) -> None:
             # SGLang is installed only in the sampler image.

@@ -14,6 +14,7 @@ import pytest
 from spindle.control_plane.keys import model_key, placement_key, trainer_demand_key
 from spindle.control_plane.records import ModelRecord
 from spindle.configuration import BaseConfig
+from spindle.inference.video import sampler_slot
 from spindle.deployments import DeploymentConfig, config_path, load
 from spindle.errors import RecordNotFound
 from spindle.providers.local import InMemoryKeyValueStore
@@ -333,7 +334,8 @@ def test_video_samples_wait_for_weights_then_run_in_the_inference_app(
             self.sample = SimpleNamespace(remote=SimpleNamespace(aio=sample))
             calls.append((app_name, name))
 
-        def __call__(self) -> "Sampler":
+        def __call__(self, slot: int) -> "Sampler":
+            calls.append(slot)
             return self
 
     monkeypatch.setattr(modal_app, "shared_kv", lambda: registry)
@@ -345,7 +347,10 @@ def test_video_samples_wait_for_weights_then_run_in_the_inference_app(
     with patch.object(modal.FunctionCall, "from_id", return_value=call):
         assert asyncio.run(modal_app.execute_sample.local(task)) == {"type": "sample"}
     assert events == ["wait", "sample"]
-    assert calls == [(definition.inference_app_name, "VideoSampler")]
+    assert calls == [
+        (definition.inference_app_name, "VideoSampler"),
+        sampler_slot(None, None, definition.recipe.inference_max_replicas),
+    ]
     with pytest.raises(ValueError, match="samples videos through"):
         asyncio.run(modal_app._sampler_pool(task, {}))
 
