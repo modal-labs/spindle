@@ -9,7 +9,7 @@ PREFIX = "ro-spindle-minimax"
 
 
 class Config(Parent):
-    # Short, so cold-start measurements don't wait five minutes.
+    # Idle samplers cost an H200 each; release them quickly in this test setup.
     inference_scaledown_window_s = 60
     platform = {
         "frontend": PREFIX,
