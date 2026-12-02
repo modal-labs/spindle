@@ -254,7 +254,7 @@ response = sampling_client.sample(prompt, num_samples=1, sampling_params=tinker.
 open("sample.mp4", "wb").write(bytes(response.sequences[0].tokens))
 ```
 
-The sampler is a Modal class in the recipe's inference app. It scales to zero after `inference_scaledown_window_s`, and each container generates one video at a time, switching adapters between requests. SAMPLER_TIMINGS
+The sampler is a Modal class in the recipe's inference app. It scales to zero after `inference_scaledown_window_s`, and each container generates one video at a time, switching adapters between requests. On one H200, a 4 s clip at `short_edge` 384 with 20 steps takes about 17 s to generate once the sampler is warm. A cold sampler takes about 4 minutes for its first video: about 2.5 minutes to start and load 144 GB of weights, 20 to 70 s to apply the adapter and 50 s for a first generation that includes warm-up.
 
 To use an adapter in diffusers instead, load it into the transformer with `transformer.load_lora_adapter(path, weight_name="adapter_model.safetensors", prefix=None)`.
 
