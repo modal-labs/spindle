@@ -18,7 +18,7 @@ class Config(BaseConfig):
     trainer_cpu = 16
     trainer_memory_mib = 262144
     trainer_max_clients_per_instance = 4
-    minimax_h3_cfg = {"family": "ref2va", "max_lora_slots": 4}
+    minimax_h3_cfg = {"family": "ref2va", "max_lora_slots": 4, "large_sampler_gpus": 4}
     inference_image = "sglang-diffusion-0.5.23"
     inference_gpu = "H200"
     inference_cpu = 16

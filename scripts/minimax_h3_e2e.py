@@ -22,15 +22,16 @@ from minimax_h3_lora_smoke import clip_datum, log
 
 RECIPE = "minimax-h3-ref2va-lora"
 STEPS = 5
-VIDEO = {
-    "prompt": "A red ball bounces across a sandy floor under a blue sky.",
-    "duration_seconds": 4.0,
-    "short_edge": 384,
-    "num_inference_steps": 20,
+PROMPT = "A red ball bounces across a sandy floor under a blue sky."
+VIDEOS = {
+    "preview": {"duration_seconds": 4.0, "short_edge": 384, "num_inference_steps": 20},
+    "large": {"duration_seconds": 5.0, "short_edge": 768, "num_inference_steps": 50},
 }
+VIDEO = {"prompt": PROMPT, **VIDEOS["preview"]}
 
 
-def main(url: str, root: str | None = None) -> None:
+def main(url: str, root: str | None = None, size: str = "preview") -> None:
+    video = {"prompt": PROMPT, **VIDEOS[size]}
     commit = (
         os.environ.get("SMOKE_COMMIT")
         or subprocess.run(
@@ -82,29 +83,33 @@ def main(url: str, root: str | None = None) -> None:
     prompt = tinker.ModelInput(
         chunks=[
             tinker.types.ImageChunk(data=reference_png(), format="png"),
-            tinker.types.EncodedTextChunk(tokens=list(json.dumps(VIDEO).encode())),
+            tinker.types.EncodedTextChunk(tokens=list(json.dumps(video).encode())),
         ]
     )
     base = service.create_sampling_client(base_model=RECIPE)
-    for attempt, client in (("cold", sampling), ("warm", sampling), ("base", base)):
+    attempts = [("cold", sampling), ("warm", sampling), ("base", base)]
+    # A large base-model sample would cold-start a second four-GPU slot.
+    if video["short_edge"] >= 768:
+        attempts = attempts[:2]
+    for attempt, client in attempts:
         start = time.perf_counter()
         response = client.sample(
             prompt, num_samples=1, sampling_params=tinker.SamplingParams(seed=0)
         ).result()
         seconds = time.perf_counter() - start
-        video = bytes(response.sequences[0].tokens)
+        mp4 = bytes(response.sequences[0].tokens)
         out = Path(root or ".") / "artifacts/spindle/minimax/samples"
         out.mkdir(parents=True, exist_ok=True)
-        path = out / f"e2e_{commit}_{attempt}.mp4"
-        path.write_bytes(video)
+        path = out / f"e2e_{commit}_{attempt}_{video['short_edge']}.mp4"
+        path.write_bytes(mp4)
         record(
-            f"sample_{attempt}",
+            f"sample_{attempt}" + ("_large" if video["short_edge"] >= 768 else ""),
             seconds,
-            mp4_bytes=len(video),
-            mp4_header=video[4:8].decode("latin-1"),
+            mp4_bytes=len(mp4),
+            mp4_header=mp4[4:8].decode("latin-1"),
             path=str(path),
             **{
-                k: VIDEO[k]
+                k: video[k]
                 for k in ("duration_seconds", "short_edge", "num_inference_steps")
             },
         )

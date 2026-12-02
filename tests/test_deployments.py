@@ -1457,7 +1457,9 @@ def test_minimax_h3_recipe_trains_and_optionally_samples_video(sampling):
     )
     assert deployment.samples_video is sampling
     assert deployment.inference_settings == (
-        {"model_variant": "ref2va", "num_gpus": 1} if sampling else {}
+        {"model_variant": "ref2va", "gpu_snapshot": False, "large_gpus": 4}
+        if sampling
+        else {}
     )
     assert deployment.app_names == (
         (deployment.trainer_app_name, deployment.inference_app_name)
@@ -1484,6 +1486,10 @@ def test_minimax_h3_recipe_trains_and_optionally_samples_video(sampling):
         ({"trainer_max_clients_per_instance": 5}, "exceeds max_lora_slots"),
         ({"minimax_h3_cfg__lora_rank": 64}, "unknown minimax_h3_cfg options"),
         ({"minimax_h3_cfg__family": "t2va"}, "unknown MiniMax-H3 family"),
+        (
+            {"minimax_h3_cfg__large_sampler_gpus": 3},
+            "large_sampler_gpus must be one of",
+        ),
         ({"minimax_h3_cfg__family": "fl2va"}, "fl2va needs weights_allow_patterns"),
         ({"weights_allow_patterns": "Ref2VA/*"}, "must be an array of strings"),
     ],

@@ -64,14 +64,17 @@ app = modal.App(f"{PREFIX}-e2e", image=image)
     },
     secrets=[modal.Secret.from_name(f"{PREFIX}-api")],
 )
-def e2e(frontend_app_id: str, commit: str) -> None:
+def e2e(frontend_app_id: str, commit: str, video: str) -> None:
     import uvicorn
 
     import minimax_h3_e2e
     from spindle.providers.modal import app as frontend
     from spindle.providers.modal import kv
 
-    os.environ |= {"SPINDLE_FRONTEND_APP_ID": frontend_app_id, "SMOKE_COMMIT": commit}
+    os.environ |= {
+        "SPINDLE_FRONTEND_APP_ID": frontend_app_id,
+        "SMOKE_COMMIT": commit,
+    }
     for name, value in list(vars(frontend).items()):
         if isinstance(value, modal.Function):
             setattr(
@@ -99,16 +102,16 @@ def e2e(frontend_app_id: str, commit: str) -> None:
     while not server.started:
         time.sleep(0.1)
     try:
-        minimax_h3_e2e.main(f"http://127.0.0.1:{PORT}", root="/rops")
+        minimax_h3_e2e.main(f"http://127.0.0.1:{PORT}", root="/rops", size=video)
     finally:
         modal.Volume.from_name("research-ops", version=2).commit()
         server.should_exit = True
 
 
 @app.local_entrypoint()
-def main() -> None:
+def main(video: str = "preview") -> None:
     commit = subprocess.run(
         ["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True
     ).stdout.strip()
     frontend_app_id = modal.App.lookup(PREFIX, environment_name=ENVIRONMENT).app_id
-    e2e.remote(frontend_app_id, commit)
+    e2e.remote(frontend_app_id, commit, video)

@@ -299,8 +299,9 @@ def test_minimax_h3_recipes_start_no_sampler_pool(monkeypatch, sampling) -> None
     modal_app.ensure_lora_pool.spawn.aio.assert_not_called()
 
 
+@pytest.mark.parametrize("short_edge, gpu", [(384, None), (768, "H200:4")])
 def test_video_samples_wait_for_weights_then_run_in_the_inference_app(
-    monkeypatch,
+    monkeypatch, short_edge: int, gpu: str | None
 ) -> None:
     modal_app = importlib.import_module("spindle.providers.modal.app")
     definition = DeploymentConfig.create(load(config_path("minimax-h3-ref2va-lora")))
@@ -334,6 +335,10 @@ def test_video_samples_wait_for_weights_then_run_in_the_inference_app(
             self.sample = SimpleNamespace(remote=SimpleNamespace(aio=sample))
             calls.append((app_name, name))
 
+        def with_options(self, gpu: str) -> "Sampler":
+            calls.append(gpu)
+            return self
+
         def __call__(self, slot: int) -> "Sampler":
             calls.append(slot)
             return self
@@ -342,13 +347,19 @@ def test_video_samples_wait_for_weights_then_run_in_the_inference_app(
     monkeypatch.setattr(modal_app, "_start_weights_download", start)
     monkeypatch.setattr(modal_app.modal.Cls, "from_name", Sampler)
     call = SimpleNamespace(get=SimpleNamespace(aio=finished))
-    task = base_task(definition.definition_id)
+    prompt = json.dumps({"prompt": "a ball", "short_edge": short_edge}).encode()
+    task = base_task(definition.definition_id) | {
+        "payload": {
+            "prompt": {"chunks": [{"type": "encoded_text", "tokens": list(prompt)}]}
+        }
+    }
 
     with patch.object(modal.FunctionCall, "from_id", return_value=call):
         assert asyncio.run(modal_app.execute_sample.local(task)) == {"type": "sample"}
     assert events == ["wait", "sample"]
     assert calls == [
         (definition.inference_app_name, "VideoSampler"),
+        *([gpu] if gpu else []),
         sampler_slot(None, None, definition.recipe.inference_max_replicas),
     ]
     with pytest.raises(ValueError, match="samples videos through"):
