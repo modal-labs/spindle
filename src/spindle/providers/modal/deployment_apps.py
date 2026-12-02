@@ -65,6 +65,7 @@ from .megatron_image import image as megatron_image
 from .ray_cluster import start_trainer_cluster
 from .serve import run_engine_with_backend
 from .usage import USAGE_ROOT, sample_meter, start_usage_meter, usage_volume
+from .video_sampler import add_video_sampler
 
 # Named images are frozen: add a new name instead of editing one. See docs/deployment-configs.md#images.
 # Each entry notes the fork PR that last changed its commit.
@@ -108,6 +109,8 @@ SAMPLER_IMAGES = {
     # https://github.com/modal-projects/sglang/pull/110 NemotronH hybrid prefill CUDA graphs on SM100, opt-in as upstream (on top of #105)
     # https://github.com/modal-projects/sglang/pull/106 B200 Triton configs for the virtual-expert MoE LoRA stages
     "sglang-v0.5.23-3bcc277": rollout_image.image_06_3bcc277,
+    # Upstream SGLang v0.5.23 diffusion runtime for MiniMax-H3; no Spindle fork
+    "sglang-diffusion-0.5.23": minimax_h3_image.sampler_image,
 }
 # Used only by configs that leave trainer_image or inference_image empty.
 DEFAULT_IMAGES = {
@@ -320,7 +323,11 @@ def run_trainer(
         assets.reload()
         ray_address = None
         startup.mark("assets_reloaded")
-    if recipe.parameterization == "lora" and recipe.sampling_enabled:
+    if (
+        recipe.parameterization == "lora"
+        and recipe.sampling_enabled
+        and not deployment.samples_video
+    ):
         _warm_lora_pool(platform["frontend"], deployment.definition_id)
         startup.mark("lora_pool_warm_requested")
     env = {
@@ -547,6 +554,16 @@ def build_inference_app(
         tags=app_tags("inference-provisioner", model=deployment.recipe.model),
     )
     inference_name = deployment.name
+    if deployment.samples_video:
+        recipe = deployment.recipe
+        add_video_sampler(
+            app,
+            deployment,
+            image=image_for("sglang", recipe.inference_image),
+            gpu=gpu_request(recipe.inference_gpu, recipe.inference_gpus_per_node),
+            volumes=volumes_for(platform),
+            secrets=secrets_for(platform),
+        )
 
     @app.function(name="provision", image=image, serialized=True, timeout=1800)
     def provision(config_json: str, pool_data: dict[str, Any]) -> str:

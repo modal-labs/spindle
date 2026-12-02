@@ -263,11 +263,14 @@ def test_prepare_model_leaves_lora_pool_to_trainer_boot(
     assert spawned == ([pool] if spawns_pool else [])
 
 
-def test_training_only_recipes_start_no_sampler_pool(monkeypatch) -> None:
+@pytest.mark.parametrize("sampling", [False, True])
+def test_minimax_h3_recipes_start_no_sampler_pool(monkeypatch, sampling) -> None:
     modal_app = importlib.import_module("spindle.providers.modal.app")
-    training_only = DeploymentConfig.create(load(config_path("minimax-h3-ref2va-lora")))
-    register_recipes(modal_app, modal_app.deployment_kv(), training_only)
-    weights_ready(monkeypatch, training_only.definition_id)
+    spec = load(config_path("minimax-h3-ref2va-lora"))
+    spec.sampling_enabled = sampling
+    definition = DeploymentConfig.create(spec)
+    register_recipes(modal_app, modal_app.deployment_kv(), definition)
+    weights_ready(monkeypatch, definition.definition_id)
     monkeypatch.setattr(modal_app, "ModalSessionKeyValueStores", SimpleNamespace)
     monkeypatch.setattr(
         modal_app,
@@ -278,18 +281,73 @@ def test_training_only_recipes_start_no_sampler_pool(monkeypatch) -> None:
     asyncio.run(
         plane.prepare_model(
             SimpleNamespace(
-                engine_definition_id=training_only.definition_id,
+                engine_definition_id=definition.definition_id,
                 model_id="session:train:0",
                 spec={},
             )
         )
     )
     session = SimpleNamespace(
-        engine_definition_id=training_only.definition_id, model_id="session:train:0"
+        engine_definition_id=definition.definition_id, model_id="session:train:0"
     )
-    with pytest.raises(ValueError, match="training-only deployment"):
+    if sampling:
         asyncio.run(plane.ensure_sampling_pool(session))
+    else:
+        with pytest.raises(ValueError, match="training-only deployment"):
+            asyncio.run(plane.ensure_sampling_pool(session))
     modal_app.ensure_lora_pool.spawn.aio.assert_not_called()
+
+
+def test_video_samples_wait_for_weights_then_run_in_the_inference_app(
+    monkeypatch,
+) -> None:
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    definition = DeploymentConfig.create(load(config_path("minimax-h3-ref2va-lora")))
+    register_recipes(modal_app, modal_app.deployment_kv(), definition)
+    registry = InMemoryKeyValueStore()
+    events = []
+    calls = []
+
+    async def start(definition_id: str) -> float | None:
+        if "wait" in events:
+            return None
+        await registry.put(
+            await modal_app._weights_call_key(definition_id),
+            {
+                "call_id": "fc-1",
+                "started_at": 1.0,
+                "weights": await modal_app._weights_id(definition_id),
+            },
+        )
+        return 1.0
+
+    async def finished():
+        events.append("wait")
+
+    async def sample(task: dict) -> dict:
+        events.append("sample")
+        return {"type": "sample"}
+
+    class Sampler:
+        def __init__(self, app_name: str, name: str, environment_name: str) -> None:
+            self.sample = SimpleNamespace(remote=SimpleNamespace(aio=sample))
+            calls.append((app_name, name))
+
+        def __call__(self) -> "Sampler":
+            return self
+
+    monkeypatch.setattr(modal_app, "shared_kv", lambda: registry)
+    monkeypatch.setattr(modal_app, "_start_weights_download", start)
+    monkeypatch.setattr(modal_app.modal.Cls, "from_name", Sampler)
+    call = SimpleNamespace(get=SimpleNamespace(aio=finished))
+    task = base_task(definition.definition_id)
+
+    with patch.object(modal.FunctionCall, "from_id", return_value=call):
+        assert asyncio.run(modal_app.execute_sample.local(task)) == {"type": "sample"}
+    assert events == ["wait", "sample"]
+    assert calls == [(definition.inference_app_name, "VideoSampler")]
+    with pytest.raises(ValueError, match="samples videos through"):
+        asyncio.run(modal_app._sampler_pool(task, {}))
 
 
 def test_recipes_downloading_different_files_of_one_repo_do_not_share_readiness():

@@ -1446,10 +1446,24 @@ def test_native_mtp_reuses_the_resolved_target_checkpoint(weights):
     assert row.inference_settings["speculative_draft_model_path"] == row.asset_path
 
 
-def test_minimax_h3_recipe_is_training_only():
-    deployment = DeploymentConfig.create(recipe("minimax-h3-ref2va-lora"))
-    assert deployment.inference_settings == {}
-    assert deployment.app_names == (deployment.trainer_app_name,)
+@pytest.mark.parametrize("sampling", [True, False])
+def test_minimax_h3_recipe_trains_and_optionally_samples_video(sampling):
+    deployment = DeploymentConfig.create(
+        recipe(
+            "minimax-h3-ref2va-lora",
+            sampling_enabled=sampling,
+            weights_allow_patterns=["Ref2VA/*" if sampling else "Ref2VA/transformer/*"],
+        )
+    )
+    assert deployment.samples_video is sampling
+    assert deployment.inference_settings == (
+        {"model_variant": "ref2va", "num_gpus": 1} if sampling else {}
+    )
+    assert deployment.app_names == (
+        (deployment.trainer_app_name, deployment.inference_app_name)
+        if sampling
+        else (deployment.trainer_app_name,)
+    )
     assert deployment.trainer_settings == {
         "minimax_h3": {
             "family": "ref2va",
@@ -1463,7 +1477,10 @@ def test_minimax_h3_recipe_is_training_only():
 @pytest.mark.parametrize(
     "changes, match",
     [
-        ({"sampling_enabled": True}, "set sampling_enabled = False"),
+        (
+            {"weights_allow_patterns": ["Ref2VA/transformer/*"]},
+            "ref2va needs weights_allow_patterns",
+        ),
         ({"trainer_max_clients_per_instance": 5}, "exceeds max_lora_slots"),
         ({"minimax_h3_cfg__lora_rank": 64}, "unknown minimax_h3_cfg options"),
         ({"minimax_h3_cfg__family": "t2va"}, "unknown MiniMax-H3 family"),

@@ -82,6 +82,7 @@ from .lora_pool import (
 from .sampling import ModalSamplingTaskPlatform
 from .sampler_storage import BULLETIN_ROOT, ModalSamplerStorage
 from .usage import USAGE_ROOT, sample_meter, usage_sink, usage_volume
+from .video_sampler import VIDEO_SAMPLER
 from .router_image import with_router
 from .trainer_reconciler import (
     TRANSIENT_POLL_ERRORS,
@@ -486,19 +487,30 @@ async def _ready_lora_pool(spec: LoraPoolSpec) -> str:
 async def execute_sample(task: dict) -> dict:
     stats: dict = {}
     with sample_trace(task, stats):
-        pool = await _sampler_pool(task, stats)
-        result = await sample_task(
-            task,
-            pool.gateway,
-            data_parallel_size=pool.data_parallel_size,
-            headers=proxy_auth_headers(),
-            client=_pool_http_client(),
-            context_length=pool.definition.max_context_length,
-            stop_token_ids_only=pool.stop_token_ids_only,
-            router=pool.router,
-            on_wait=pool.on_wait,
-            stats=stats,
-        )
+        definition = await module_for(str(task["engine_definition_id"]))
+        if definition.samples_video:
+            await _ensure_weights_ready(definition.definition_id)
+            stats["pool_app_name"] = definition.inference_app_name
+            sampler = modal.Cls.from_name(
+                definition.inference_app_name,
+                VIDEO_SAMPLER,
+                environment_name=PLATFORM["modal"]["environment"],
+            )()
+            result = await sampler.sample.remote.aio(task)
+        else:
+            pool = await _sampler_pool(task, stats)
+            result = await sample_task(
+                task,
+                pool.gateway,
+                data_parallel_size=pool.data_parallel_size,
+                headers=proxy_auth_headers(),
+                client=_pool_http_client(),
+                context_length=pool.definition.max_context_length,
+                stop_token_ids_only=pool.stop_token_ids_only,
+                router=pool.router,
+                on_wait=pool.on_wait,
+                stats=stats,
+            )
     _meter_sample(task, stats)
     return result
 
@@ -585,6 +597,10 @@ async def _sampler_pool(task: dict, stats: dict) -> SamplerPool:
         raise ValueError(f"unsupported sampling definition: {definition_id}")
     definition = await module_for(definition_id)
     require_sampling(definition)
+    if definition.samples_video:
+        raise ValueError(
+            f"{definition.name} samples videos through /api/v1/asample only"
+        )
     rollout_world_size = definition.recipe.inference_gpus_per_node
     rollout_tensor_parallel_size = definition.rollout_tensor_parallel_size
     if rollout_world_size % rollout_tensor_parallel_size:
@@ -819,7 +835,8 @@ def _plane():
             return
         if await _start_weights_download(model.engine_definition_id) is not None:
             return
-        if not (await module_for(model.engine_definition_id)).recipe.sampling_enabled:
+        definition = await module_for(model.engine_definition_id)
+        if not definition.recipe.sampling_enabled or definition.samples_video:
             return
         if parameterization == "full":
             await ensure_fft_pool.spawn.aio(_latest_pool(model).as_dict())
@@ -834,11 +851,14 @@ def _plane():
         parameterization = await parameterization_for(definition_id)
         if parameterization is None:
             return
-        require_sampling(await module_for(definition_id))
+        definition = await module_for(definition_id)
+        require_sampling(definition)
         if (
             session.model_id is None
             and await _start_weights_download(definition_id) is not None
         ):
+            return
+        if definition.samples_video:
             return
         if parameterization == "lora":
             await _ready_lora_pool(LoraPoolSpec(definition_id, APP_NAME))

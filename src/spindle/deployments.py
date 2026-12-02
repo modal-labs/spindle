@@ -137,7 +137,7 @@ class DeploymentConfig(BaseModel):
             spindle_version=__version__,
         )
         recipe = deployment.recipe
-        if not recipe.sampling_enabled:
+        if not recipe.sampling_enabled or deployment.samples_video:
             return deployment
         if routing is None:
             routing = (
@@ -187,6 +187,11 @@ class DeploymentConfig(BaseModel):
         if not self.recipe.sampling_enabled:
             return (self.trainer_app_name,)
         return (self.trainer_app_name, self.inference_app_name)
+
+    @property
+    def samples_video(self) -> bool:
+        """The inference app serves videos itself instead of deploying sampler pools."""
+        return self.recipe.sampling_enabled and self.recipe.backend == "minimax_h3"
 
     @property
     def weights_repo(self) -> str:

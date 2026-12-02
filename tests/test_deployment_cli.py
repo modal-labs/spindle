@@ -278,7 +278,9 @@ def test_frontend_deploys_while_the_sampler_image_builds(monkeypatch, deployed):
 
 
 def test_training_only_recipes_deploy_no_inference_app(deployed):
-    training_only = DeploymentConfig.create(load(config_path("minimax-h3-ref2va-lora")))
+    spec = load(config_path("minimax-h3-ref2va-lora"))
+    spec.sampling_enabled = False
+    training_only = DeploymentConfig.create(spec)
     cli.deploy([training_only])
     cli.deploy(
         [training_only],
