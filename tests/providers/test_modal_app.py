@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 import modal
 import pytest
 
+from spindle.control_plane.deployments import mark_registry_changed
 from spindle.control_plane.keys import model_key, placement_key, trainer_demand_key
 from spindle.control_plane.records import ModelRecord
 from spindle.configuration import BaseConfig
@@ -94,16 +95,23 @@ def test_trainer_slots_come_from_the_loaded_recipe() -> None:
 
 
 @pytest.mark.parametrize(
-    ("state", "available"),
-    [("starting", True), ("draining", True), ("running", False)],
+    ("state", "stale", "available"),
+    [
+        ("starting", False, True),
+        ("draining", False, True),
+        ("running", False, False),
+        ("running", True, True),
+    ],
 )
 def test_transitional_trainer_at_cap_keeps_capacity_pending(
-    monkeypatch, state, available
+    monkeypatch, state, stale, available
 ) -> None:
     modal_app = importlib.import_module("spindle.providers.modal.app")
+    module = asyncio.run(modal_app.module_for(LORA_DEFINITION))
     instance = SimpleNamespace(
         definition_id=LORA_DEFINITION,
         state=state,
+        revision="stale-rev" if stale else module.trainer_revision(),
         terminal=False,
     )
 
@@ -120,7 +128,7 @@ def test_transitional_trainer_at_cap_keeps_capacity_pending(
     monkeypatch.setattr(modal_app, "ModalSessionKeyValueStores", SimpleNamespace)
     monkeypatch.setattr(modal_app, "ModalEnginePlatform", lambda *args: engines)
     monkeypatch.setattr(modal_app, "kick_trainer_reconciler", kick)
-    asyncio.run(modal_app.module_for(LORA_DEFINITION)).recipe.trainer_max_instances = 1
+    module.recipe.trainer_max_instances = 1
 
     plane = modal_app._plane()
     assert asyncio.run(plane.reconcile_trainers(LORA_DEFINITION)) is available
@@ -543,6 +551,9 @@ def test_call_running_treats_poll_errors_as_still_running(outcome, running) -> N
 def test_trainers_wait_for_the_weight_download(monkeypatch) -> None:
     modal_app = importlib.import_module("spindle.providers.modal.app")
     weight_downloads(monkeypatch, InMemoryKeyValueStore(), {})
+    expected_revision = asyncio.run(
+        modal_app.module_for(LORA_DEFINITION)
+    ).trainer_revision()
     reconciled = []
     completed = []
 
@@ -550,7 +561,7 @@ def test_trainers_wait_for_the_weight_download(monkeypatch) -> None:
         return {LORA_DEFINITION: "token"}
 
     async def reconcile(*args, **kwargs):
-        reconciled.append(args[2])
+        reconciled.append((args[2], kwargs["revision"], kwargs["scale_up"]))
 
     async def complete(definition_id, token):
         completed.append(definition_id)
@@ -566,10 +577,116 @@ def test_trainers_wait_for_the_weight_download(monkeypatch) -> None:
     monkeypatch.setattr(modal_app, "kick_trainer_reconciler", nothing)
 
     asyncio.run(modal_app.trainer_reconciler.local())
-    assert (reconciled, completed) == ([], [LORA_DEFINITION])
+    assert (reconciled, completed) == (
+        [(LORA_DEFINITION, expected_revision, False)],
+        [LORA_DEFINITION],
+    )
     weights_ready(monkeypatch, LORA_DEFINITION)
     asyncio.run(modal_app.trainer_reconciler.local())
-    assert reconciled == [LORA_DEFINITION]
+    assert reconciled == [
+        (LORA_DEFINITION, expected_revision, False),
+        (LORA_DEFINITION, expected_revision, True),
+    ]
+
+
+def test_start_weights_download_kicks_reconciler_and_refreshes_registry(
+    monkeypatch,
+) -> None:
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    registry = InMemoryKeyValueStore()
+    spawned = weight_downloads(monkeypatch, registry, {})
+    kicked = []
+
+    async def kick(definition_id: str) -> None:
+        kicked.append(definition_id)
+
+    monkeypatch.setattr(modal_app, "kick_trainer_reconciler", kick)
+    monkeypatch.setattr(modal_app.DEPLOYMENTS, "_version_store", None)
+
+    async def run() -> None:
+        original = await modal_app.module_for(LORA_DEFINITION)
+        updated = DeploymentConfig.create(
+            BaseConfig(**{**vars(original.recipe), "weights_revision": "rev-new"})
+        )
+        await modal_app.deployment_kv().put(
+            updated.name, updated.model_dump(mode="json")
+        )
+        await mark_registry_changed(modal_app.shared_kv())
+        # Within VERSION_CHECK_S, check=True still sees the updated weights_revision.
+        assert await modal_app.start_weights_download.local(LORA_DEFINITION) is True
+        assert (
+            await modal_app.module_for(LORA_DEFINITION)
+        ).recipe.weights_revision == "rev-new"
+
+    asyncio.run(run())
+    assert spawned == [LORA_DEFINITION]
+    assert kicked == [LORA_DEFINITION]
+
+
+def test_prepare_model_assets_kicks_all_siblings_sharing_weights(monkeypatch) -> None:
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    registry = InMemoryKeyValueStore()
+    sibling = same_weights_as_lora(monkeypatch)
+    other = DeploymentConfig.create(load(config_path("qwen3-8b-lora-32k")))
+    register_recipes(modal_app, modal_app.deployment_kv(), other)
+    kicked = []
+
+    async def commit() -> None:
+        return None
+
+    async def kick(definition_id: str) -> None:
+        kicked.append(definition_id)
+
+    monkeypatch.setattr(
+        "spindle.providers.modal.app.snapshot_download", lambda **_: None
+    )
+    monkeypatch.setattr(modal_app, "shared_kv", lambda: RoutedTestStore(registry))
+    monkeypatch.setattr(
+        modal_app,
+        "model_assets",
+        SimpleNamespace(commit=SimpleNamespace(aio=commit)),
+    )
+    monkeypatch.setattr(modal_app, "kick_trainer_reconciler", kick)
+
+    asyncio.run(modal_app.prepare_model_assets.local(LORA_DEFINITION))
+    assert set(kicked) == {LORA_DEFINITION, sibling}
+    assert FULL_DEFINITION not in kicked
+    assert other.definition_id not in kicked
+
+
+def test_spawn_engine_with_revision_snapshots_config_once(monkeypatch) -> None:
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    first = DeploymentConfig.create(load(config_path("qwen35-9b-lora-16k")))
+    second = first.model_copy(deep=True)
+    second.recipe.trainer_env = {**second.recipe.trainer_env, "BUMP": "1"}
+    configs = iter([first, second])
+    spawned = []
+
+    async def module_for(_definition_id: str):
+        return next(configs)
+
+    async def no_error(_definition_id: str):
+        return None
+
+    async def spawn(instance_id: str, config_json: str, frontend_app_id: str):
+        spawned.append((instance_id, config_json, frontend_app_id))
+        return SimpleNamespace(object_id="fc-1")
+
+    monkeypatch.setattr(modal_app, "module_for", module_for)
+    monkeypatch.setattr(modal_app, "deployment_error", no_error)
+    monkeypatch.setattr(modal_app, "current_app_id", lambda: "ap-frontend")
+    monkeypatch.setattr(
+        modal.Function,
+        "from_name",
+        lambda *_a, **_kw: SimpleNamespace(spawn=SimpleNamespace(aio=spawn)),
+    )
+
+    call_id, revision = asyncio.run(
+        modal_app._spawn_engine_with_revision(first.definition_id, "engine-1")
+    )
+    assert call_id == "fc-1"
+    assert revision == first.trainer_revision()
+    assert spawned == [("engine-1", first.model_dump_json(), "ap-frontend")]
 
 
 @pytest.mark.parametrize("downloading", [True, False])

@@ -18,6 +18,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ### Fixed
 
+- Rolling deploys now track trainer revisions by recipe settings rather than Modal image ID, so updating a recipe drains stale running trainers, cancels queued stale trainers immediately, and routes new training runs onto fresh trainers. Scaling `trainer_max_instances` keeps healthy running trainers in place.
 - Named sampling checkpoints persist their metadata only on the configured bulletin volume, rather than duplicating it in the artifacts Dict. A fresh deployment using that volume can open their Tinker paths without the original artifacts Dict or trainer session.
 
 ## 0.1.9 - 2026-11-19

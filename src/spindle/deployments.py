@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -214,7 +215,6 @@ class DeploymentConfig(BaseModel):
             recipe.trainer_cpu,
             recipe.trainer_memory_mib,
             recipe.trainer_disk_mib,
-            recipe.trainer_max_instances,
             recipe.trainer_max_clients_per_instance,
             recipe.trainer_max_clients_per_batch,
             recipe.trainer_timeout_s,
@@ -223,6 +223,10 @@ class DeploymentConfig(BaseModel):
             self.trainer_settings,
             self.spindle_version,
         )
+
+    def trainer_revision(self) -> str:
+        payload = json.dumps(self.trainer_identity(), sort_keys=True, default=str)
+        return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
     def inference_identity(self) -> tuple:
         recipe = self.recipe

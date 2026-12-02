@@ -12,6 +12,7 @@ from spindle.providers.modal.engines import (
     call_key,
     current_instance_key,
     instance_key,
+    revision_key,
 )
 
 DEFINITION = "qwen3_test"
@@ -244,5 +245,131 @@ def test_spawn_instance_records_spawn_time() -> None:
         assert record["started_at"] is None
         assert record["ready_at"] is None
         assert record["startup"] is None
+
+    asyncio.run(run())
+
+
+def test_modal_engine_platform_records_and_filters_by_revision() -> None:
+    async def run() -> None:
+        kv = InMemoryKeyValueStore()
+        current_rev = "rev-old"
+
+        async def spawn(_definition_id: str, instance_id: str) -> str:
+            return f"call-{instance_id}"
+
+        async def revision_for(_definition_id: str) -> str:
+            return current_rev
+
+        platform = ModalEnginePlatform(kv, spawn, revision_for)
+        with patch.object(platform, "_call_finished", AsyncMock(return_value=False)):
+            old = await platform.spawn_instance(DEFINITION)
+            assert old.revision == "rev-old"
+            await platform.set_instance_state(old.instance_id, "running")
+            assert [
+                i.instance_id for i in await platform.active_instances(DEFINITION)
+            ] == [old.instance_id]
+
+            # After a rolling deploy changes revision, stale trainers stop receiving new placements.
+            current_rev = "rev-new"
+            assert await platform.active_instances(DEFINITION) == ()
+            new = await platform.spawn_instance(DEFINITION)
+            assert new.revision == "rev-new"
+            assert [
+                i.instance_id for i in await platform.active_instances(DEFINITION)
+            ] == [new.instance_id]
+
+    asyncio.run(run())
+
+
+def test_pre_revision_trainer_image_id_uses_stored_spawn_revision() -> None:
+    async def run() -> None:
+        kv = InMemoryKeyValueStore()
+
+        async def spawn(_definition_id: str, instance_id: str) -> tuple[str, str]:
+            return f"call-{instance_id}", "rev-current"
+
+        async def revision_for(_definition_id: str) -> str:
+            return "rev-current"
+
+        platform = ModalEnginePlatform(kv, spawn, revision_for)
+        with patch.object(platform, "_call_finished", AsyncMock(return_value=False)):
+            spawned = await platform.spawn_instance(DEFINITION)
+            assert await kv.get(revision_key(spawned.instance_id)) == "rev-current"
+            # Simulate an unrefreshed trainer app overwriting revision with its Modal image ID.
+            overwritten = EngineInstanceRecord(
+                instance_id=spawned.instance_id,
+                definition_id=DEFINITION,
+                revision="im-old-trainer-app",
+                state="running",
+                call_id=f"call-{spawned.instance_id}",
+            )
+            await kv.put(
+                instance_key(spawned.instance_id), overwritten.model_dump(mode="json")
+            )
+            # A pre-upgrade trainer has no engine_revision key and must still look stale.
+            pre_upgrade = EngineInstanceRecord(
+                instance_id="engine-pre-upgrade",
+                definition_id=DEFINITION,
+                revision="im-pre-upgrade",
+                state="running",
+                call_id="call-pre-upgrade",
+            )
+            await kv.put(
+                instance_key("engine-pre-upgrade"), pre_upgrade.model_dump(mode="json")
+            )
+
+            assert (await platform.get_instance(spawned.instance_id)).revision == (
+                "rev-current"
+            )
+            assert (await platform.get_instance("engine-pre-upgrade")).revision == (
+                "im-pre-upgrade"
+            )
+            assert [
+                i.instance_id for i in await platform.active_instances(DEFINITION)
+            ] == [spawned.instance_id]
+            assert (
+                await platform.set_instance_state(spawned.instance_id, "draining")
+            ).revision == "rev-current"
+
+        with patch.object(modal.FunctionCall, "from_id", return_value=AsyncMock()):
+            await platform.stop_instance(spawned.instance_id)
+        assert await kv.get(revision_key(spawned.instance_id)) is None
+
+    asyncio.run(run())
+
+
+def test_ensure_instance_replaces_stale_revision_and_uses_spawned_revision() -> None:
+    async def run() -> None:
+        kv = InMemoryKeyValueStore()
+        current_rev = "rev-1"
+        spawn_rev = "rev-1"
+
+        async def spawn(_definition_id: str, instance_id: str) -> tuple[str, str]:
+            return f"call-{instance_id}", spawn_rev
+
+        async def revision_for(_definition_id: str) -> str:
+            return current_rev
+
+        platform = ModalEnginePlatform(kv, spawn, revision_for)
+        with patch.object(platform, "_call_finished", AsyncMock(return_value=False)):
+            first = await platform.ensure_instance(DEFINITION)
+            assert first.revision == "rev-1"
+            assert (await platform.ensure_instance(DEFINITION)).instance_id == (
+                first.instance_id
+            )
+
+            # A rolling deploy changes the expected revision; ensure_instance spawns a new one.
+            current_rev = "rev-2"
+            spawn_rev = "rev-2"
+            second = await platform.ensure_instance(DEFINITION)
+            assert second.instance_id != first.instance_id
+            assert second.revision == "rev-2"
+
+            # Spawned revision from spawn() wins over a concurrent revision_for() change.
+            current_rev = "rev-3"
+            spawn_rev = "rev-2"
+            third = await platform.spawn_instance(DEFINITION)
+            assert third.revision == "rev-2"
+            assert await kv.get(revision_key(third.instance_id)) == "rev-2"
 
     asyncio.run(run())

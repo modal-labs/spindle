@@ -18,7 +18,6 @@ from typing import Any, TypedDict, cast
 
 import modal
 import modal.experimental
-from modal.config import config
 
 from spindle.deployments import DeploymentConfig
 from spindle.inference.serving import (
@@ -56,7 +55,7 @@ from .kernel_cache import (
     KERNEL_CACHE_ROOT,
     kernel_cache_volume,
 )
-from .kv import shared_kv
+from .kv import deployment_kv, shared_kv
 from .lora_pool import LoraPoolSpec
 from .lora_pool import deploy_pool as deploy_lora
 from .megatron_image import fla_image as megatron_fla_image
@@ -225,6 +224,32 @@ def deployment_env(values: Mapping[str, str]) -> dict[str, str]:
     return dict(values)
 
 
+def _stale_trainer_revision(
+    saved: DeploymentConfig,
+    frontend_app_id: str,
+    platform: dict[str, Any],
+) -> str | None:
+    if not frontend_app_id:
+        return None
+    try:
+        live_row = deployment_kv(
+            frontend_app_id,
+            platform["modal"]["environment"],
+        ).read(saved.definition_id)
+        if live_row is None:
+            return None
+        live = DeploymentConfig.from_registry(live_row)
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "live registry check failed for %s; proceeding with trainer start",
+            saved.definition_id,
+            exc_info=True,
+        )
+        return None
+    live_revision = live.trainer_revision()
+    return None if live_revision == saved.trainer_revision() else live_revision
+
+
 def build_trainer_app(
     deployment: DeploymentConfig,
     platform: dict[str, Any] | None = None,
@@ -254,6 +279,27 @@ def build_trainer_app(
         if saved.name != trainer_name:
             raise ValueError("trainer settings do not match the deployed app")
         os.environ["SPINDLE_FRONTEND_APP_ID"] = frontend_app_id
+        # Only rank 0 checks the live registry so multi-node ranks never split-brain.
+        is_head = (
+            saved.recipe.trainer_nodes <= 1
+            or modal.experimental.get_cluster_info().rank == 0
+        )
+        if is_head:
+            live_revision = _stale_trainer_revision(saved, frontend_app_id, platform)
+            if live_revision is not None:
+                logging.getLogger(__name__).info(
+                    "skipping stale trainer call %s for %s (call=%s live=%s)",
+                    instance_id,
+                    saved.definition_id,
+                    saved.trainer_revision(),
+                    live_revision,
+                )
+                if saved.recipe.trainer_nodes > 1:
+                    # Raise so Modal terminates worker ranks instead of idling in wait_for_head.
+                    raise RuntimeError(
+                        f"stale trainer call {instance_id} for {saved.definition_id}"
+                    )
+                return
         log_scheduled_gpus("trainer")
         run_trainer(saved, instance_id, platform)
 
@@ -343,7 +389,7 @@ def run_trainer(
         shared_kv(),  # ty: ignore[invalid-argument-type]
         executor,
         definition_id=deployment.definition_id,
-        revision=config["image_id"],
+        revision=deployment.trainer_revision(),
         instance_id=instance_id,
         backend_env=env,
         nproc=1 if recipe.backend == "miles" else recipe.trainer_gpus_per_node,
