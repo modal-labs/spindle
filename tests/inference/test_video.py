@@ -6,7 +6,12 @@ from tinker.proto.response_conv import deserialize_sample_response
 from tinker.types import ImageChunk
 
 from spindle.proto.responses import encode_result
-from spindle.inference.video import DEFAULT_OPTIONS, video_requests, video_sequence
+from spindle.inference.video import (
+    DEFAULT_OPTIONS,
+    sampler_slot,
+    video_requests,
+    video_sequence,
+)
 
 PNG = b"\x89PNG fake image"
 
@@ -91,3 +96,11 @@ def test_sampled_mp4_bytes_survive_the_protobuf_response() -> None:
     assert body is not None
     [sequence] = deserialize_sample_response(body).sequences
     assert bytes(sequence.tokens) == video
+
+
+def test_each_adapter_version_keeps_one_sampler_slot() -> None:
+    versions = [("run-a", 1), ("run-a", 2), ("run-b", 1), (None, None)]
+    slots = [sampler_slot(model_id, version, 4) for model_id, version in versions]
+    assert slots == [sampler_slot(m, v, 4) for m, v in versions]
+    assert all(0 <= slot < 4 for slot in slots)
+    assert len({sampler_slot(f"run-{i}", 1, 4) for i in range(32)}) == 4

@@ -23,7 +23,7 @@ class Config(BaseConfig):
     inference_gpu = "H200"
     inference_cpu = 16
     inference_memory_mib = 262144
-    inference_max_replicas = 1
+    inference_max_replicas = 2
 
 
 config = Config()
