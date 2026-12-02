@@ -20,6 +20,8 @@ VIDEO_OPTIONS = {
     "aspect_ratio",
     "num_inference_steps",
 }
+# MiniMax's published canvas; requests this large use the multi-GPU sampler if any.
+LARGE_SHORT_EDGE = 768
 # Clips render one after another on one GPU, within one request's timeout.
 MAX_VIDEO_SAMPLES = 4
 DEFAULT_OPTIONS = {
@@ -71,6 +73,17 @@ def video_requests(
         {**request, "seed": seed + index, "output_file_name": f"sample{index}"}
         for index in range(num_samples)
     ]
+
+
+def is_large_video(payload: dict[str, Any]) -> bool:
+    text = bytes(
+        token
+        for chunk in payload["prompt"].get("chunks") or ()
+        if chunk.get("type") == "encoded_text"
+        for token in chunk["tokens"]
+    )
+    _, options = _prompt_and_options(text.decode("utf-8"))
+    return int(options["short_edge"]) >= LARGE_SHORT_EDGE
 
 
 def sampler_slot(model_id: str | None, version: int | None, slots: int) -> int:

@@ -13,7 +13,7 @@ import logging
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import modal
 from stitch.types import VersionRef
@@ -21,7 +21,12 @@ from stitch.types import VersionRef
 from spindle.backends.deployment import H3_FAMILY_FOLDERS
 from spindle.deployments import DeploymentConfig
 from spindle.inference.bulletin import SnapshotBulletin
-from spindle.inference.video import video_requests, video_sequence
+from spindle.inference.video import (
+    is_large_video,
+    sampler_slot,
+    video_requests,
+    video_sequence,
+)
 
 VIDEO_SAMPLER = "VideoSampler"
 WARM_UP_PROMPT = json.dumps(
@@ -34,6 +39,30 @@ WARM_UP_PROMPT = json.dumps(
 ).encode()
 ADAPTER_NICKNAME = "adapter"
 UNKNOWN_ADAPTER = object()
+
+
+def video_sampler_for(
+    definition: DeploymentConfig, task: dict[str, Any]
+) -> modal.cls.Obj:
+    """The sampler container for this request: its adapter's slot, at its size."""
+    recipe = definition.recipe
+    sampler = modal.Cls.from_name(
+        definition.inference_app_name,
+        VIDEO_SAMPLER,
+        environment_name=cast(dict[str, Any], recipe.platform)["modal"]["environment"],
+    )
+    large_gpus = definition.inference_settings["large_gpus"]
+    if large_gpus and is_large_video(task["payload"]):
+        gpu = recipe.inference_gpu
+        sampler = sampler.with_options(
+            gpu=f"{gpu}:{large_gpus}"
+            if isinstance(gpu, str)
+            else [f"{name}:{large_gpus}" for name in gpu]
+        )
+    slot = sampler_slot(
+        task.get("model_id"), task.get("publish_version"), recipe.inference_max_replicas
+    )
+    return sampler(slot=slot)
 
 
 def write_zero_adapter(path: Path, hidden: int) -> None:
@@ -84,27 +113,34 @@ def add_video_sampler(
         scaledown_window=recipe.inference_scaledown_window_s,
         startup_timeout=recipe.inference_startup_timeout_s,
         timeout=3600,
-        # Restoring the loaded, warmed-up GPU state skips the weight load and warm-up.
-        enable_memory_snapshot=True,
-        experimental_options={"enable_gpu_snapshot": True},
+        # Restoring the loaded, warmed-up GPU state skips the weight load and warm-up,
+        # but a snapshot is made per slot, GPU worker type and deploy.
+        enable_memory_snapshot=settings["gpu_snapshot"],
+        experimental_options={"enable_gpu_snapshot": True}
+        if settings["gpu_snapshot"]
+        else {},
     )
     class VideoSampler:
         slot: int = modal.parameter(default=0)
 
-        @modal.enter(snap=True)
+        @modal.enter(snap=settings["gpu_snapshot"])
         def start(self) -> None:
-            # SGLang is installed only in the sampler image.
+            # SGLang and torch are installed only in the sampler image.
+            import torch
             from sglang.multimodal_gen import DiffGenerator
 
             self.bulletin = SnapshotBulletin(
                 "/bulletin", refresh=volumes["/bulletin"].reload
             )
             self.adapter: object = None
+            # One class serves both sizes: large requests use a variant with more GPUs.
+            gpus = torch.cuda.device_count()
             start = time.perf_counter()
             self.generator = DiffGenerator.from_pretrained(
                 model_path=deployment.asset_path,
                 model_variant=settings["model_variant"],
-                num_gpus=settings["num_gpus"],
+                num_gpus=gpus,
+                **({"ulysses_degree": gpus} if gpus > 1 else {}),
             )
             loaded = time.perf_counter()
             self._warm_up()

@@ -49,6 +49,9 @@ MILES_MANAGED = {
 }
 
 H3_OPTIONS = {"family", "max_lora_slots", "lora_alpha", "gradient_checkpointing"}
+H3_SAMPLER_OPTIONS = {"sampler_gpu_snapshot", "large_sampler_gpus"}
+# Ulysses splits H3's 56 attention heads evenly over the GPUs.
+H3_LARGE_SAMPLER_GPUS = (0, 2, 4, 8)
 H3_FAMILY_FOLDERS = {"fl2va": "FL2VA", "ref2va": "Ref2VA"}
 H3_LORA_SLOTS = 4
 
@@ -164,8 +167,12 @@ def minimax_h3_config(spec: BaseConfig, asset_path: str) -> dict[str, Any]:
         raise ValueError("MiniMax-H3 requires lora parameterization")
     if spec.trainer_nodes != 1 or spec.trainer_gpus_per_node != 1:
         raise ValueError("MiniMax-H3 trains on one GPU")
-    settings = spec.minimax_h3_cfg
-    unknown = set(settings) - H3_OPTIONS
+    settings = {
+        key: value
+        for key, value in spec.minimax_h3_cfg.items()
+        if key not in H3_SAMPLER_OPTIONS
+    }
+    unknown = set(spec.minimax_h3_cfg) - H3_OPTIONS - H3_SAMPLER_OPTIONS
     if unknown:
         raise ValueError(f"unknown minimax_h3_cfg options: {sorted(unknown)}")
     family = settings.get("family", "ref2va")
@@ -179,6 +186,10 @@ def minimax_h3_config(spec: BaseConfig, asset_path: str) -> dict[str, Any]:
     if spec.weights_allow_patterns not in patterns:
         raise ValueError(
             f"MiniMax-H3 {family} needs weights_allow_patterns in {patterns[1:]}"
+        )
+    if spec.minimax_h3_cfg.get("large_sampler_gpus", 0) not in H3_LARGE_SAMPLER_GPUS:
+        raise ValueError(
+            f"minimax_h3_cfg.large_sampler_gpus must be one of {H3_LARGE_SAMPLER_GPUS}"
         )
     slots = settings.get("max_lora_slots", H3_LORA_SLOTS)
     if spec.trainer_max_clients_per_instance > slots:
@@ -218,7 +229,8 @@ def resolve_backend_settings(spec, asset_path):
     if spec.backend == "minimax_h3":
         return trainer, {
             "model_variant": trainer["minimax_h3"]["family"],
-            "num_gpus": spec.inference_gpus_per_node,
+            "gpu_snapshot": bool(spec.minimax_h3_cfg.get("sampler_gpu_snapshot")),
+            "large_gpus": spec.minimax_h3_cfg.get("large_sampler_gpus", 0),
         }
     draft_model_path = resolve_draft_asset_path(spec)
     if (
