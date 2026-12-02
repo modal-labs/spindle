@@ -7,6 +7,8 @@ request at a time and switches adapters between requests.
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import logging
 import tempfile
 import time
@@ -16,13 +18,44 @@ from typing import Any
 import modal
 from stitch.types import VersionRef
 
+from spindle.backends.deployment import H3_FAMILY_FOLDERS
 from spindle.deployments import DeploymentConfig
 from spindle.inference.bulletin import SnapshotBulletin
 from spindle.inference.video import video_requests, video_sequence
 
 VIDEO_SAMPLER = "VideoSampler"
+WARM_UP_PROMPT = json.dumps(
+    {
+        "prompt": "A grey square.",
+        "duration_seconds": 4,
+        "short_edge": 256,
+        "num_inference_steps": 2,
+    }
+).encode()
 ADAPTER_NICKNAME = "adapter"
 UNKNOWN_ADAPTER = object()
+
+
+def write_zero_adapter(path: Path, hidden: int) -> None:
+    """A rank-1 PEFT adapter whose update is zero, on one attention projection."""
+    # torch is installed only in the sampler image, not the frontend's.
+    import torch
+    from safetensors.torch import save_file
+
+    path.mkdir()
+    module = "transformer_blocks.0.attn.to_out.0"
+    save_file(
+        {
+            f"{module}.lora_A.weight": torch.zeros(1, hidden, dtype=torch.bfloat16),
+            f"{module}.lora_B.weight": torch.zeros(hidden, 1, dtype=torch.bfloat16),
+        },
+        str(path / "adapter_model.safetensors"),
+    )
+    (path / "adapter_config.json").write_text(
+        json.dumps(
+            {"peft_type": "LORA", "r": 1, "lora_alpha": 1, "target_modules": [module]}
+        )
+    )
 
 
 def add_video_sampler(
@@ -61,11 +94,53 @@ def add_video_sampler(
                 "/bulletin", refresh=volumes["/bulletin"].reload
             )
             self.adapter: object = None
+            start = time.perf_counter()
             self.generator = DiffGenerator.from_pretrained(
                 model_path=deployment.asset_path,
                 model_variant=settings["model_variant"],
                 num_gpus=settings["num_gpus"],
             )
+            loaded = time.perf_counter()
+            self._warm_up()
+            logging.getLogger(__name__).info(
+                "video sampler: loaded in %.1f s, warmed up in %.1f s",
+                loaded - start,
+                time.perf_counter() - loaded,
+            )
+
+        def _warm_up(self) -> None:
+            """Pay the first render's setup and SGLang's LoRA layer conversion before serving."""
+            # PIL is installed only in the sampler image.
+            from PIL import Image
+
+            folder = H3_FAMILY_FOLDERS[settings["model_variant"]]
+            config = Path(deployment.asset_path, folder, "transformer", "config.json")
+            hidden = json.loads(config.read_text())["hidden_size"]
+            with tempfile.TemporaryDirectory(prefix="spindle-warmup-") as scratch:
+                adapter = Path(scratch, "adapter")
+                write_zero_adapter(adapter, hidden)
+                self.generator.set_lora(
+                    ADAPTER_NICKNAME, str(adapter), merge_mode="dynamic"
+                )
+                self.generator.unmerge_lora_weights()
+                image = Path(scratch, "reference.png")
+                Image.new("RGB", (256, 256), (128, 128, 128)).save(image)
+                payload = {
+                    "prompt": {
+                        "chunks": [
+                            {
+                                "type": "image",
+                                "format": "png",
+                                "data": base64.b64encode(image.read_bytes()).decode(),
+                            },
+                            {"type": "encoded_text", "tokens": list(WARM_UP_PROMPT)},
+                        ]
+                    }
+                }
+                for request in video_requests(
+                    payload, settings["model_variant"], Path(scratch)
+                ):
+                    self._generate(request)
 
         @modal.method()
         async def sample(self, task: dict[str, Any]) -> dict[str, Any]:
