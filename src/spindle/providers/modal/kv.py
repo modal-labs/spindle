@@ -58,6 +58,7 @@ KEY_STORES = {
     "registry_version": "engines",
     "registry_claim": "engines",
     "engine_call": "engines",
+    "engine_revision": "engines",
     "engine_current": "engines",
     "trainer_plan": "engines",
     "trainer_reconcile": "engines",

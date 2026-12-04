@@ -1444,3 +1444,20 @@ def test_native_mtp_reuses_the_resolved_target_checkpoint(weights):
     )
     assert row.draft_asset_path is None
     assert row.inference_settings["speculative_draft_model_path"] == row.asset_path
+
+
+def test_trainer_revision_tracks_model_and_trainer_env():
+    base = resolved(recipe(model="org/model-a", trainer_env={"A": "1"}))
+    changed_model = resolved(recipe(model="org/model-b", trainer_env={"A": "1"}))
+    changed_env = resolved(recipe(model="org/model-a", trainer_env={"A": "2"}))
+    changed_inf = resolved(
+        recipe(model="org/model-a", trainer_env={"A": "1"}, inference_env={"B": "2"})
+    )
+    changed_max = resolved(
+        recipe(model="org/model-a", trainer_env={"A": "1"}, trainer_max_instances=8)
+    )
+    assert base.trainer_revision() != changed_model.trainer_revision()
+    assert base.trainer_revision() != changed_env.trainer_revision()
+    assert base.trainer_revision() == changed_inf.trainer_revision()
+    assert base.trainer_revision() == changed_max.trainer_revision()
+    assert base.trainer_identity() == changed_max.trainer_identity()

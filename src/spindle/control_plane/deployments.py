@@ -204,9 +204,9 @@ class DeploymentRoutes:
         """The recipe under this exact id from the last registry read, without I/O."""
         return self._exact(self._definitions, definition_id)
 
-    async def get(self, definition_id: str) -> Routable | None:
-        found = self._exact(await self._load(), definition_id)
-        if found is None and self.kv is not None:
+    async def get(self, definition_id: str, *, check: bool = False) -> Routable | None:
+        found = self._exact(await self._load(check=check), definition_id)
+        if found is None and not check and self.kv is not None:
             found = self._exact(await self._load(check=True), definition_id)
         return found
 

@@ -1,6 +1,7 @@
 import asyncio
 
 from spindle.control_plane import ControlPlane, FutureResolutionStatus
+from spindle.providers.contracts import EngineInstance
 from spindle.providers.local import (
     InMemoryKeyValueStore,
     LocalEnginePlatform,
@@ -356,5 +357,100 @@ def test_trainer_reconciler_scales_without_a_cap() -> None:
             resolution.status == FutureResolutionStatus.COMPLETE
             for resolution in resolutions
         )
+
+    asyncio.run(run())
+
+
+def test_trainer_reconciler_cancels_stale_starting_instances_immediately() -> None:
+    async def run() -> None:
+        kv = InMemoryKeyValueStore()
+        engines = LocalEnginePlatform(
+            DEFINITION, EchoExecutor, max_models=1, revision="old"
+        )
+        stale = await engines.spawn_instance(DEFINITION)
+        await engines.set_instance_state(stale.instance_id, "starting")
+        plane = ControlPlane(kv, engines)
+        session = await plane.create_session()
+        await plane.create_model(
+            session_id=session.session_id,
+            model_seq_id=0,
+            definition_id=DEFINITION,
+            spec={},
+        )
+        engines.revision = "new"
+
+        plan = await reconcile_trainers(
+            kv,
+            engines,
+            DEFINITION,
+            revision="new",
+            maximum_instances=1,
+        )
+
+        live = [
+            instance
+            for instance in await engines.list_instances()
+            if not instance.terminal
+        ]
+        assert plan.active_instances == 1
+        assert plan.converged
+        assert [instance.revision for instance in live] == ["new"]
+
+    asyncio.run(run())
+
+
+def test_trainer_reconciler_drains_instead_of_killing_stale_starting_that_boots() -> (
+    None
+):
+    async def run() -> None:
+        kv = InMemoryKeyValueStore()
+        engines = LocalEnginePlatform(
+            DEFINITION, EchoExecutor, max_models=1, revision="old"
+        )
+        stale = await engines.spawn_instance(DEFINITION)
+        await engines.set_instance_state(stale.instance_id, "starting")
+        plane = ControlPlane(kv, engines)
+        session = await plane.create_session()
+        creation = await plane.create_model(
+            session_id=session.session_id,
+            model_seq_id=0,
+            definition_id=DEFINITION,
+            spec={},
+        )
+        engines.revision = "new"
+
+        real_get_instance = engines.get_instance
+        booted = False
+        model_id = None
+
+        async def boot_before_cancel(instance_id: str) -> EngineInstance | None:
+            nonlocal booted, model_id
+            if instance_id == stale.instance_id and not booted:
+                booted = True
+                # Simulate the trainer booting and accepting the model before cancel runs.
+                await engines.set_instance_state(stale.instance_id, "running")
+                engines.revision = "old"
+                resolved = await plane.retrieve(creation.request_id)
+                assert resolved.status == FutureResolutionStatus.COMPLETE
+                assert isinstance(resolved.result, dict)
+                model_id = resolved.result["model_id"]
+                engines.revision = "new"
+            return await real_get_instance(instance_id)
+
+        engines.get_instance = boot_before_cancel  # type: ignore[method-assign]
+
+        plan = await reconcile_trainers(
+            kv,
+            engines,
+            DEFINITION,
+            revision="new",
+            maximum_instances=1,
+        )
+
+        instance = await real_get_instance(stale.instance_id)
+        assert instance is not None
+        assert instance.state == "draining"
+        assert await engines.client(stale.instance_id).model_ids() == (model_id,)
+        assert plan.draining_instances == 1
 
     asyncio.run(run())
