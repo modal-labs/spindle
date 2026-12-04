@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 import dataclasses
 import inspect
+import os
+import re
 import time
+from types import TracebackType
+from urllib.parse import urlparse
 
 import tinker
 from tinker import (
@@ -29,6 +34,241 @@ from .stability import (
 _API_FUTURE_ACCEPTS_POLLER = (
     "futures_poller" in inspect.signature(_APIFuture.__init__).parameters
 )
+_PROXY_AUTH_API_KEY = "tml-modal-proxy-auth"
+_MODAL_PROXY_ENV_PAIRS = (
+    ("MODAL_PROXY_KEY", "MODAL_PROXY_SECRET"),
+    ("MODAL_PROXY_TOKEN_ID", "MODAL_PROXY_TOKEN_SECRET"),
+)
+_MODAL_ENVIRONMENT_ENV_VARS = ("MODAL_ENVIRONMENT_NAME", "MODAL_ENVIRONMENT")
+_TRUSTED_MODAL_SUFFIXES = (".modal.run", ".modal.direct")
+_PROXY_HEADER_NAMES = frozenset({"modal-key", "modal-secret", "modal-environment-name"})
+_DNS_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+
+def _first_env(*names: str) -> str | None:
+    for name in names:
+        value = os.environ.get(name)
+        if value is not None:
+            stripped = value.strip()
+            if stripped:
+                return stripped
+    return None
+
+
+def _resolve_base_url(base_url: object) -> str | None:
+    if base_url is not None:
+        raw = str(base_url).strip()
+        if raw:
+            return raw
+    return _first_env("TINKER_BASE_URL")
+
+
+def _header_param_name(client_cls: type[object]) -> str:
+    params = inspect.signature(client_cls.__init__).parameters
+    if "default_headers_overrides" in params:
+        return "default_headers_overrides"
+    return "default_headers"
+
+
+def _is_trusted_modal_origin(url: str) -> bool:
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
+        return False
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    if not parsed.netloc or "@" in parsed.netloc or "\\" in parsed.netloc:
+        return False
+    if port not in (None, 443):
+        return False
+    raw_host = (parsed.hostname or "").lower()
+    if not raw_host:
+        return False
+    hostname = raw_host.removesuffix(".")
+    if not any(hostname.endswith(suffix) for suffix in _TRUSTED_MODAL_SUFFIXES):
+        return False
+    labels = hostname.split(".")
+    return len(labels) >= 3 and all(_DNS_LABEL_RE.fullmatch(label) for label in labels)
+
+
+def _resolve_ambient_proxy_credentials() -> tuple[str, str] | None:
+    for key_var, secret_var in _MODAL_PROXY_ENV_PAIRS:
+        key = _first_env(key_var)
+        secret = _first_env(secret_var)
+        if key is not None or secret is not None:
+            if not key or not secret:
+                raise ValueError(
+                    f"Modal proxy authentication requires both {key_var} and {secret_var} "
+                    "to be set together"
+                )
+            return key, secret
+    return None
+
+
+def modal_proxy_headers(
+    *,
+    modal_key: str | None = None,
+    modal_secret: str | None = None,
+    modal_environment: str | None = None,
+    allow_env_credentials: bool = True,
+) -> dict[str, str]:
+    """Build Modal proxy auth headers from explicit values or MODAL_PROXY_* env vars."""
+    if modal_key is not None and not modal_key.strip():
+        raise ValueError("modal_key must be non-empty when provided")
+    if modal_secret is not None and not modal_secret.strip():
+        raise ValueError("modal_secret must be non-empty when provided")
+
+    explicit_creds = modal_key is not None or modal_secret is not None
+    if explicit_creds:
+        if modal_key is None or modal_secret is None:
+            raise ValueError(
+                "Both modal_key and modal_secret must be provided when passing explicit "
+                "Modal proxy credentials"
+            )
+        key = modal_key.strip()
+        secret = modal_secret.strip()
+    else:
+        ambient = (
+            _resolve_ambient_proxy_credentials() if allow_env_credentials else None
+        )
+        if ambient is None:
+            if not allow_env_credentials:
+                raise ValueError(
+                    "Explicit modal_key and modal_secret are required when "
+                    "allow_env_credentials=False"
+                )
+            raise ValueError(
+                "Modal proxy authentication requires both modal_key "
+                "(or MODAL_PROXY_KEY / MODAL_PROXY_TOKEN_ID) and modal_secret "
+                "(or MODAL_PROXY_SECRET / MODAL_PROXY_TOKEN_SECRET)"
+            )
+        key, secret = ambient
+
+    if modal_environment is not None:
+        env: str | None = modal_environment.strip()
+        if not env:
+            raise ValueError("modal_environment must be non-empty when provided")
+    elif not explicit_creds and allow_env_credentials:
+        env = _first_env(*_MODAL_ENVIRONMENT_ENV_VARS)
+    else:
+        env = None
+
+    headers = {"Modal-Key": key, "Modal-Secret": secret}
+    if env:
+        headers["Modal-Environment-Name"] = env
+    return headers
+
+
+def _header_value(headers: Mapping[object, object], name: str) -> str | None:
+    target = name.lower()
+    matched: str | None = None
+    for key, value in headers.items():
+        if isinstance(key, str) and key.lower() == target and isinstance(value, str):
+            stripped = value.strip()
+            if stripped:
+                matched = stripped
+    return matched
+
+
+def _apply_modal_proxy_auth(
+    kwargs: Mapping[str, object],
+    *,
+    modal_key: str | None = None,
+    modal_secret: str | None = None,
+    modal_environment: str | None = None,
+    header_param: str | None = None,
+) -> dict[str, object]:
+    explicit_modal = any(
+        value is not None for value in (modal_key, modal_secret, modal_environment)
+    )
+    has_ambient_proxy = any(
+        _first_env(name) is not None for pair in _MODAL_PROXY_ENV_PAIRS for name in pair
+    )
+    if not explicit_modal and not has_ambient_proxy:
+        return dict(kwargs)
+
+    effective_url = _resolve_base_url(kwargs.get("base_url"))
+    is_trusted_modal = effective_url is not None and _is_trusted_modal_origin(
+        effective_url
+    )
+    if not explicit_modal and not is_trusted_modal:
+        return dict(kwargs)
+
+    if effective_url is None:
+        raise ValueError(
+            "base_url (or TINKER_BASE_URL) is required when using Modal proxy authentication"
+        )
+
+    resolved = dict(kwargs)
+    resolved["base_url"] = effective_url
+
+    raw_default_headers = resolved.pop("default_headers", None)
+    raw_override_headers = resolved.pop("default_headers_overrides", None)
+    if raw_default_headers is not None and raw_override_headers is not None:
+        raise ValueError(
+            "Pass at most one of default_headers or default_headers_overrides"
+        )
+    if raw_override_headers is not None:
+        raw_headers_name = "default_headers_overrides"
+        raw_headers = raw_override_headers
+    else:
+        raw_headers_name = "default_headers"
+        raw_headers = raw_default_headers
+
+    if raw_headers is None:
+        existing_headers: dict[object, object] = {}
+    elif isinstance(raw_headers, Mapping):
+        existing_headers = dict(raw_headers)
+    else:
+        raise TypeError(f"{raw_headers_name} must be a mapping")
+
+    effective_key = (
+        modal_key
+        if modal_key is not None
+        else _header_value(existing_headers, "Modal-Key")
+    )
+    effective_secret = (
+        modal_secret
+        if modal_secret is not None
+        else _header_value(existing_headers, "Modal-Secret")
+    )
+    effective_environment = (
+        modal_environment
+        if modal_environment is not None
+        else _header_value(existing_headers, "Modal-Environment-Name")
+    )
+
+    if not is_trusted_modal and (effective_key is None or effective_secret is None):
+        raise ValueError(
+            "Custom base_url requires explicit modal_key and modal_secret "
+            "(ambient MODAL_PROXY_* env vars are only sent to trusted HTTPS Modal origins)"
+        )
+
+    proxy_headers = modal_proxy_headers(
+        modal_key=effective_key,
+        modal_secret=effective_secret,
+        modal_environment=effective_environment,
+        allow_env_credentials=is_trusted_modal,
+    )
+
+    merged_headers: dict[object, object] = {
+        key: value
+        for key, value in existing_headers.items()
+        if not (isinstance(key, str) and key.lower() in _PROXY_HEADER_NAMES)
+    }
+    merged_headers.update(proxy_headers)
+    target_param = header_param or _header_param_name(TinkerServiceClient)
+    resolved[target_param] = merged_headers
+
+    api_key = resolved.get("api_key")
+    has_api_key = bool(api_key.strip()) if isinstance(api_key, str) else bool(api_key)
+    if not has_api_key and _first_env("TINKER_API_KEY") is None:
+        resolved["api_key"] = _PROXY_AUTH_API_KEY
+
+    return resolved
 
 
 def _unwrap_client(client: object) -> TinkerSamplingClient:
@@ -293,15 +533,49 @@ class TrainingClient:
 
 
 class ServiceClient:
-    """Drop-in ServiceClient wrapper supporting Spindle-exclusive StabilityInfo capture.
+    """Drop-in ServiceClient wrapper supporting Modal proxy auth and StabilityInfo capture.
 
-    Stock Tinker SDK clients already support ``record_stability_info=True`` out of the
-    box; use ``spindle.tinker`` when requesting Spindle-exclusive stability fields
-    (``routed_experts``, ``sampling_mask``, ``sampling_probabilities``).
+    Attaches Modal proxy-auth headers automatically for trusted HTTPS Modal origins
+    when ``MODAL_PROXY_*`` environment variables are set, or when ``modal_key`` /
+    ``modal_secret`` are passed explicitly. Stock Tinker SDK clients already support
+    ``record_stability_info=True`` out of the box; use ``spindle.tinker`` when
+    requesting Spindle-exclusive stability fields (``routed_experts``,
+    ``sampling_mask``, ``sampling_probabilities``).
     """
 
-    def __init__(self, *args: object, **kwargs: object) -> None:
-        self._client = TinkerServiceClient(*args, **kwargs)  # ty: ignore[invalid-argument-type]
+    def __init__(
+        self,
+        *args: object,
+        modal_key: str | None = None,
+        modal_secret: str | None = None,
+        modal_environment: str | None = None,
+        **kwargs: object,
+    ) -> None:
+        resolved_kwargs = _apply_modal_proxy_auth(
+            kwargs,
+            modal_key=modal_key,
+            modal_secret=modal_secret,
+            modal_environment=modal_environment,
+            header_param=_header_param_name(TinkerServiceClient),
+        )
+        self._client = TinkerServiceClient(*args, **resolved_kwargs)  # ty: ignore[invalid-argument-type]
+
+    def __enter__(self) -> ServiceClient:
+        enter = getattr(self._client, "__enter__", None)
+        if callable(enter):
+            enter()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> object:
+        exit_fn = getattr(self._client, "__exit__", None)
+        if callable(exit_fn):
+            return exit_fn(exc_type, exc_val, exc_tb)
+        return None
 
     def __getattr__(self, name: str) -> object:
         if name.startswith("_"):
@@ -468,6 +742,7 @@ __all__ = [
     "TrainingClient",
     "create_sampling_client",
     "create_sampling_client_async",
+    "modal_proxy_headers",
     "save_weights_and_get_sampling_client",
     "save_weights_and_get_sampling_client_async",
 ]
