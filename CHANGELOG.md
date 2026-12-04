@@ -13,6 +13,10 @@ A Spindle server now serves Tinker's OpenAI-compatible API, so a stock OpenAI cl
 - A guess-the-number reference workload trains through the stock Tinker SDK and records game reward, success rate, timings and sampling/training KL. Its typed workload settings include the tokenizer pins and total steps. An optional save/train-ahead/restore schedule tests checkpoint continuation with optimizer state. Plots distinguish retained and discarded updates. An evaluation-only mode repeats the same seeded step-0 evaluation and plots its distribution across image pairs.
 - The shared-server example serves Kimi K3, GLM-5.3 Flash, Nemotron 3.5 Super VL and Beam.
 
+### Added
+
+- Miles v0.2.0 native LoRA has experimental shared-prefix training behind `miles_cfg.shared_prefix_training`. It is disabled by default; `glm53-flash-lora-shared-prefix-64k` provides the opt-in GLM Flash configuration on one 8×B300 node using `miles-v0.2.0-7da41f2`. Set `miles_cfg.shared_prefix_check_forward=True` to compare native and shared forwards during validation or debugging.
+
 ### Changed
 
 - The Beam LoRA recipe trains at 64K context. `beam-501b-a23b-lora-5k` becomes `beam-501b-a23b-lora-64k`, on the same hardware and images, and its trainer uses fused attention. The reference-run index adds a 41-update run of the 64K recipe.
