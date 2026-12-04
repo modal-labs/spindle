@@ -22,7 +22,11 @@ def test_all_packaged_recipes_validate_offline(path):
     config = backend_config(spec)
     assert config[spec.backend]["hf_checkpoint"] == "/assets/pending"
     serving_options(spec)
-    if spec.parameterization == "lora":
+    if (
+        spec.parameterization == "lora"
+        and spec.backend == "miles"
+        and spec.sampling_enabled
+    ):
         resolved = DeploymentConfig.create(spec)
         # Legacy Megatron selectors also match vision layers in current Bridge.
         # Samplers match the path after a wildcard as a module-name suffix, and

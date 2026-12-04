@@ -14,6 +14,7 @@ import pytest
 from spindle.control_plane.keys import model_key, placement_key, trainer_demand_key
 from spindle.control_plane.records import ModelRecord
 from spindle.configuration import BaseConfig
+from spindle.inference.video import sampler_slot
 from spindle.deployments import DeploymentConfig, config_path, load
 from spindle.errors import RecordNotFound
 from spindle.providers.local import InMemoryKeyValueStore
@@ -261,6 +262,116 @@ def test_prepare_model_leaves_lora_pool_to_trainer_boot(
     asyncio.run(run())
     pool = LoraPoolSpec(LORA_DEFINITION).as_dict()
     assert spawned == ([pool] if spawns_pool else [])
+
+
+@pytest.mark.parametrize("sampling", [False, True])
+def test_minimax_h3_recipes_start_no_sampler_pool(monkeypatch, sampling) -> None:
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    spec = load(config_path("minimax-h3-ref2va-lora"))
+    spec.sampling_enabled = sampling
+    definition = DeploymentConfig.create(spec)
+    register_recipes(modal_app, modal_app.deployment_kv(), definition)
+    weights_ready(monkeypatch, definition.definition_id)
+    monkeypatch.setattr(modal_app, "ModalSessionKeyValueStores", SimpleNamespace)
+    monkeypatch.setattr(
+        modal_app,
+        "ensure_lora_pool",
+        SimpleNamespace(spawn=SimpleNamespace(aio=AsyncMock())),
+    )
+    plane = modal_app._plane()
+    asyncio.run(
+        plane.prepare_model(
+            SimpleNamespace(
+                engine_definition_id=definition.definition_id,
+                model_id="session:train:0",
+                spec={},
+            )
+        )
+    )
+    session = SimpleNamespace(
+        engine_definition_id=definition.definition_id, model_id="session:train:0"
+    )
+    if sampling:
+        asyncio.run(plane.ensure_sampling_pool(session))
+    else:
+        with pytest.raises(ValueError, match="training-only deployment"):
+            asyncio.run(plane.ensure_sampling_pool(session))
+    modal_app.ensure_lora_pool.spawn.aio.assert_not_called()
+
+
+@pytest.mark.parametrize("short_edge, gpu", [(384, None), (768, "H200:4")])
+def test_video_samples_wait_for_weights_then_run_in_the_inference_app(
+    monkeypatch, short_edge: int, gpu: str | None
+) -> None:
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    definition = DeploymentConfig.create(load(config_path("minimax-h3-ref2va-lora")))
+    register_recipes(modal_app, modal_app.deployment_kv(), definition)
+    registry = InMemoryKeyValueStore()
+    events = []
+    calls = []
+
+    async def start(definition_id: str) -> float | None:
+        if "wait" in events:
+            return None
+        await registry.put(
+            await modal_app._weights_call_key(definition_id),
+            {
+                "call_id": "fc-1",
+                "started_at": 1.0,
+                "weights": await modal_app._weights_id(definition_id),
+            },
+        )
+        return 1.0
+
+    async def finished():
+        events.append("wait")
+
+    async def sample(task: dict) -> dict:
+        events.append("sample")
+        return {"type": "sample"}
+
+    class Sampler:
+        def __init__(self, app_name: str, name: str, environment_name: str) -> None:
+            self.sample = SimpleNamespace(remote=SimpleNamespace(aio=sample))
+            calls.append((app_name, name))
+
+        def with_options(self, gpu: str) -> "Sampler":
+            calls.append(gpu)
+            return self
+
+        def __call__(self, slot: int) -> "Sampler":
+            calls.append(slot)
+            return self
+
+    monkeypatch.setattr(modal_app, "shared_kv", lambda: registry)
+    monkeypatch.setattr(modal_app, "_start_weights_download", start)
+    monkeypatch.setattr(modal_app.modal.Cls, "from_name", Sampler)
+    call = SimpleNamespace(get=SimpleNamespace(aio=finished))
+    prompt = json.dumps({"prompt": "a ball", "short_edge": short_edge}).encode()
+    task = base_task(definition.definition_id) | {
+        "payload": {
+            "prompt": {"chunks": [{"type": "encoded_text", "tokens": list(prompt)}]}
+        }
+    }
+
+    with patch.object(modal.FunctionCall, "from_id", return_value=call):
+        assert asyncio.run(modal_app.execute_sample.local(task)) == {"type": "sample"}
+    assert events == ["wait", "sample"]
+    assert calls == [
+        (definition.inference_app_name, "VideoSampler"),
+        *([gpu] if gpu else []),
+        sampler_slot(None, None, definition.recipe.inference_max_replicas),
+    ]
+    with pytest.raises(ValueError, match="samples videos through"):
+        asyncio.run(modal_app._sampler_pool(task, {}))
+
+
+def test_recipes_downloading_different_files_of_one_repo_do_not_share_readiness():
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    ref2va = DeploymentConfig.create(load(config_path("minimax-h3-ref2va-lora")))
+    fl2va = DeploymentConfig.create(load(config_path("minimax-h3-ref2va-lora")))
+    fl2va.recipe.weights_allow_patterns = ["FL2VA/transformer/*"]
+    assert modal_app._weights_of(ref2va) != modal_app._weights_of(fl2va)
 
 
 def weight_downloads(monkeypatch, registry, calls):
@@ -641,8 +752,14 @@ def test_prepare_model_assets_marks_weights_ready_after_commit(monkeypatch) -> N
     registry = InMemoryKeyValueStore()
     events = []
 
-    def download(*, repo_id: str, revision: str | None, local_dir: str) -> None:
-        events.append(("download", repo_id, revision, local_dir))
+    def download(
+        *,
+        repo_id: str,
+        revision: str | None,
+        local_dir: str,
+        allow_patterns: list[str] | None,
+    ) -> None:
+        events.append(("download", repo_id, revision, local_dir, allow_patterns))
 
     async def commit() -> None:
         events.append(("commit",))
@@ -659,7 +776,7 @@ def test_prepare_model_assets_marks_weights_ready_after_commit(monkeypatch) -> N
 
     definition = asyncio.run(modal_app.module_for(FULL_DEFINITION))
     assert events == [
-        ("download", definition.model, None, definition.asset_path),
+        ("download", definition.model, None, definition.asset_path, None),
         ("commit",),
     ]
     key = asyncio.run(modal_app._weights_ready_key(FULL_DEFINITION))

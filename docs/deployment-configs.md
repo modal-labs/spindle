@@ -225,6 +225,44 @@ config = Config()
 
 On a running server, add this as its own config with `spindle add` and pass its name as `base_model`.
 
+## Training-only recipes
+
+Set `sampling_enabled = False` to deploy only a recipe's trainer. Spindle then deploys no inference app and starts no sampler pools, and the `inference_*`, `sglang_cfg` and `inference_image` settings are unused. Training, checkpoints and `save_weights_for_sampler` work as usual. A sampling request fails with `<recipe> is a training-only deployment and does not serve sampling`.
+
+`weights_allow_patterns` limits the base-weight download to matching files, for repos that hold more than the trainer reads. It takes `huggingface_hub` glob patterns, such as `["Ref2VA/transformer/*"]`. Leave it empty to download the whole repo.
+
+### MiniMax-H3
+
+[minimax_h3_ref2va_lora.py](../src/spindle/configs/minimax_h3_ref2va_lora.py) trains LoRA adapters for the MiniMax-H3 video and audio transformer (Ref2VA weights) on one H200, up to four clients per trainer, and samples videos from them on another H200. The trainer runs diffusers and peft on the `diffusers-0.43.0` image. The sampler runs upstream SGLang 0.5.23's diffusion runtime on the `sglang-diffusion-0.5.23` image.
+
+The client encodes text, video and audio and adds the noise itself. Each `Datum` carries the transformer's inputs and velocity targets in `loss_fn_inputs`, with an empty `model_input`; the [backend docstring](../src/spindle/backends/minimax_h3_lora.py) lists the fields. Call `forward_backward(data, "flow_matching")`. The loss is the mean squared velocity error per modality, summed over modalities and examples.
+
+`minimax_h3_cfg` accepts `family` (`ref2va`, the default, or `fl2va`), `max_lora_slots`, `lora_alpha` and `gradient_checkpointing`, plus two sampler options:
+
+- `large_sampler_gpus` (0, 2, 4 or 8; default 0): requests with `short_edge` 768 or more render on a sampler with this many GPUs, using SGLang's Ulysses parallelism. Smaller previews stay on one GPU. The bundled recipe sets 4.
+- `sampler_gpu_snapshot` (default `False`): start sampler containers from a GPU memory snapshot of the loaded, warmed-up sampler. A restore cut a cold start from 206 s to about 150 s, but Modal makes a new snapshot per slot, GPU worker type and deploy, and those starts take 310–350 s. In our tests only 2 of 8 cold starts restored, so it helps only a stable deployment with steady traffic. Modal documents GPU snapshots as generally incompatible with multi-GPU code, so don't combine it with `large_sampler_gpus`. The LoRA `rank` comes from the client; `train_attn` and `train_mlp` choose the attention and feed-forward projections. `weights_allow_patterns` must be `["Ref2VA/*"]` (or `["FL2VA/*"]`); a training-only config (`sampling_enabled = False`) can download just `["Ref2VA/transformer/*"]`.
+
+On one H200, a step takes about 14 s for a 3 s 768p clip and about 30 s for a 5 s clip, at rank 32. A 10 s clip fits, at about 96 s per step and 122 GiB of GPU memory. A 15 s clip runs out of memory.
+
+`save_weights_for_sampler` publishes a PEFT adapter (about 330 MB at rank 32). A sampling client made from its path generates a video with that adapter; a sampling client for the base model generates without one. The prompt's text tokens are the UTF-8 bytes of the prompt, or of a JSON object with `prompt` and any of `duration_seconds` (4 to 15, default 5), `short_edge` (default 768), `aspect_ratio` (default `16:9`) and `num_inference_steps` (default 50). Ref2VA needs at least one `ImageChunk` as a reference image. `SamplingParams.seed` sets the seed; other sampling parameters are ignored. A request renders at most 4 samples, one after another. A sampling client renders with the adapter version it was created from. Each sampled sequence's tokens are the bytes of one MP4 file with audio:
+
+```python
+prompt = tinker.ModelInput(chunks=[
+    tinker.types.ImageChunk(data=png_bytes, format="png"),
+    tinker.types.EncodedTextChunk(tokens=list(json.dumps(
+        {"prompt": "A red ball bounces across a sandy floor.", "duration_seconds": 4}
+    ).encode())),
+])
+response = sampling_client.sample(prompt, num_samples=1, sampling_params=tinker.SamplingParams(seed=0)).result()
+open("sample.mp4", "wb").write(bytes(response.sequences[0].tokens))
+```
+
+The sampler is a Modal class in the recipe's inference app with `inference_max_replicas` slots of one container each. Spindle sends every request for an adapter version to the same slot, so a container switches adapters only when two adapters share a slot. Each container renders one video at a time and scales to zero after `inference_scaledown_window_s`. Each container loads the weights and warms up before serving (about 3 minutes on one H200), so its first request needs no adapter conversion. On one H200, a 4 s clip at `short_edge` 384 with 20 steps takes about 17 s to generate once the sampler is warm. The default, a 5 s clip at 768 with 50 steps, takes about 280 s on one H200 and about 74 s on four H200s with SGLang's Ulysses parallelism. Short, low-step previews look much flatter than default-quality clips. A cold sampler returns its first video in about 3.5 minutes. Applying an adapter takes about 2 s.
+
+To use an adapter in diffusers instead, load it into the transformer with `transformer.load_lora_adapter(path, weight_name="adapter_model.safetensors", prefix=None)`.
+
+`save_state` checkpoints restore only on a MiniMax-H3 trainer of the same family, into an adapter with the same rank, `train_attn` and `train_mlp`.
+
 ## Backend options
 
 | Setting | Consumed by |
@@ -232,6 +270,7 @@ On a running server, add this as its own config with `spindle add` and pass its 
 | `trainer_*`, `inference_*` | Modal GPU/CPU/memory allocation, scaling, timeouts and Spindle admission limits |
 | `megatron_cfg` | Existing Megatron `EngineModelConfig`; provider, optimizer and distributed options use its native dictionaries |
 | `miles_cfg` | Existing `MilesBackendConfig`; `cli_options` supplies additional Miles arguments |
+| `minimax_h3_cfg` | MiniMax-H3 LoRA trainer settings; see [MiniMax-H3](#minimax-h3) |
 | `sglang_cfg` | SGLang `ServerArgs` |
 
 Modal and backend libraries validate their own options. Spindle checks integration requirements such as trainer slot capacity, supported training modes, and parallelism agreeing with allocated GPUs. It supplies managed model paths, context length and adapter settings; conflicting backend overrides are rejected.
@@ -250,7 +289,7 @@ Native slots support dense projections, the output head and grouped expert proje
 
 ### Images
 
-`trainer_image` and `inference_image` select the trainer and sampler images. Each takes a built-in name or a `module:attribute` path to a `modal.Image`. The names are listed in [deployment_apps.py](../src/spindle/providers/modal/deployment_apps.py): `miles-v0.1.1-52a7a99`, `miles-v0.1.2-99e1ebe`, `miles-v0.1.2-99e1ebe-glm53`, `miles-v0.1.2-99e1ebe-kpool-glm53`, `miles-v0.2.0-8c5de26`, `miles-v0.2.0-e814245`, `megatron-2d1fa8d` and `megatron-2d1fa8d-fla06` for trainers, and `sglang-v0.5.21-a3e0e17`, `sglang-v0.5.23-c4182b2`, `sglang-v0.5.23-c4182b2-glm53`, `sglang-v0.5.23-e003cf9`, `sglang-v0.5.23-3db151a`, `sglang-v0.5.23-a1e4ba6` and `sglang-v0.5.23-3bcc277` for samplers. A name is the upstream release followed by the short commit of the Spindle fork that the image installs. A suffix such as `-glm53` marks extra model-specific build steps. The Megatron image has no release, so its name has only the Megatron-LM commit. `miles-v0.1.1-52a7a99`, `miles-v0.1.2-99e1ebe`, `miles-v0.1.2-99e1ebe-glm53`, `miles-v0.1.2-99e1ebe-kpool-glm53` and `miles-v0.2.0-8c5de26` support seeded LoRA initialization (`create_lora_training_client(seed=...)`), and `miles-v0.2.0-8c5de26` also adds Beam LoRA support. `miles-v0.1.1-fdd808c`, `miles-v0.1.2-f2f8447` (DeepSeek-V4.1) and `miles-v0.1.2-464efc9-glm53` (GLM-5.3 Flash) are the images Spindle 0.1.7 and earlier trained on. No bundled config uses them, and states saved on them restore on the newer image of the same release. Use a `module:attribute` path for an image you define in your own code.
+`trainer_image` and `inference_image` select the trainer and sampler images. Each takes a built-in name or a `module:attribute` path to a `modal.Image`. The names are listed in [deployment_apps.py](../src/spindle/providers/modal/deployment_apps.py): `miles-v0.1.1-52a7a99`, `miles-v0.1.2-99e1ebe`, `miles-v0.1.2-99e1ebe-glm53`, `miles-v0.1.2-99e1ebe-kpool-glm53`, `miles-v0.2.0-8c5de26`, `miles-v0.2.0-e814245`, `megatron-2d1fa8d`, `megatron-2d1fa8d-fla06` and `diffusers-0.43.0` for trainers, and `sglang-v0.5.21-a3e0e17`, `sglang-v0.5.23-c4182b2`, `sglang-v0.5.23-c4182b2-glm53`, `sglang-v0.5.23-e003cf9`, `sglang-v0.5.23-3db151a`, `sglang-v0.5.23-a1e4ba6`, `sglang-v0.5.23-3bcc277` and `sglang-diffusion-0.5.23` for samplers. A name is the upstream release followed by the short commit of the Spindle fork that the image installs. A suffix such as `-glm53` marks extra model-specific build steps. The Megatron image has no release, so its name has only the Megatron-LM commit. `diffusers-0.43.0` and `sglang-diffusion-0.5.23` install upstream diffusers and SGLang with no fork. `miles-v0.1.1-52a7a99`, `miles-v0.1.2-99e1ebe`, `miles-v0.1.2-99e1ebe-glm53`, `miles-v0.1.2-99e1ebe-kpool-glm53` and `miles-v0.2.0-8c5de26` support seeded LoRA initialization (`create_lora_training_client(seed=...)`), and `miles-v0.2.0-8c5de26` also adds Beam LoRA support. `miles-v0.1.1-fdd808c`, `miles-v0.1.2-f2f8447` (DeepSeek-V4.1) and `miles-v0.1.2-464efc9-glm53` (GLM-5.3 Flash) are the images Spindle 0.1.7 and earlier trained on. No bundled config uses them, and states saved on them restore on the newer image of the same release. Use a `module:attribute` path for an image you define in your own code.
 
 Every bundled config sets both images itself rather than inheriting them, so upgrading SGLang or Miles for one config doesn't change any other. If you leave a field empty in your own config, it uses the backend default (`miles-v0.1.1-52a7a99`, `megatron-2d1fa8d` or `sglang-v0.5.23-c4182b2`), and that default can change in a later Spindle release. Set both fields to keep a config on the images it was tested with.
 

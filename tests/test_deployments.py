@@ -1444,3 +1444,56 @@ def test_native_mtp_reuses_the_resolved_target_checkpoint(weights):
     )
     assert row.draft_asset_path is None
     assert row.inference_settings["speculative_draft_model_path"] == row.asset_path
+
+
+@pytest.mark.parametrize("sampling", [True, False])
+def test_minimax_h3_recipe_trains_and_optionally_samples_video(sampling):
+    deployment = DeploymentConfig.create(
+        recipe(
+            "minimax-h3-ref2va-lora",
+            sampling_enabled=sampling,
+            weights_allow_patterns=["Ref2VA/*" if sampling else "Ref2VA/transformer/*"],
+        )
+    )
+    assert deployment.samples_video is sampling
+    assert deployment.inference_settings == (
+        {"model_variant": "ref2va", "gpu_snapshot": False, "large_gpus": 4}
+        if sampling
+        else {}
+    )
+    assert deployment.app_names == (
+        (deployment.trainer_app_name, deployment.inference_app_name)
+        if sampling
+        else (deployment.trainer_app_name,)
+    )
+    assert deployment.trainer_settings == {
+        "minimax_h3": {
+            "family": "ref2va",
+            "max_lora_slots": 4,
+            "hf_checkpoint": "/assets/MiniMaxAI/MiniMax-H3",
+        },
+        "checkpoint_dir": "/checkpoints",
+    }
+
+
+@pytest.mark.parametrize(
+    "changes, match",
+    [
+        (
+            {"weights_allow_patterns": ["Ref2VA/transformer/*"]},
+            "ref2va needs weights_allow_patterns",
+        ),
+        ({"trainer_max_clients_per_instance": 5}, "exceeds max_lora_slots"),
+        ({"minimax_h3_cfg__lora_rank": 64}, "unknown minimax_h3_cfg options"),
+        ({"minimax_h3_cfg__family": "t2va"}, "unknown MiniMax-H3 family"),
+        (
+            {"minimax_h3_cfg__large_sampler_gpus": 3},
+            "large_sampler_gpus must be one of",
+        ),
+        ({"minimax_h3_cfg__family": "fl2va"}, "fl2va needs weights_allow_patterns"),
+        ({"weights_allow_patterns": "Ref2VA/*"}, "must be an array of strings"),
+    ],
+)
+def test_invalid_minimax_h3_recipes_fail_at_deploy(changes, match):
+    with pytest.raises(ValueError, match=match):
+        DeploymentConfig.create(recipe("minimax-h3-ref2va-lora", **changes))
