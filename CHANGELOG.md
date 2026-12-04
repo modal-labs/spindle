@@ -6,6 +6,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ### Added
 
+- `spindle.ServiceClient` and `spindle.tinker.modal_proxy_headers` attach Modal proxy-auth headers automatically for trusted HTTPS `*.modal.run` and `*.modal.direct` origins when `MODAL_PROXY_*` environment variables are set, or for any `base_url` when `modal_key` and `modal_secret` are passed explicitly.
 - Server-side stability info capture stores MoE routed experts, sampling masks, and sampling support logprobs off the client RPC hot path in per-session Modal Dicts, keyed by `sequence_id` and referenced from training via `Datum.with_provenance`. Set per-field policies (`off`, `allowed`, `default`) and `sampling_mask_top_k` in `BaseConfig.stability_info`; stock Tinker SDK clients pass `record_stability_info=True`, while `spindle.tinker` (`ServiceClient`, `TrainingClient`, `SamplingClient`, and builder helpers) accepts `StabilityInfo(...)` for Spindle-exclusive fields.
 - Incremental routed-expert capture accepts `routed_experts_start_len` on `StabilityInfo` and `StabilitySamplingClient.sample()` / `sample_async()` so multi-turn trajectories capture only new turn routes without re-reading earlier prefix tokens from SGLang.
 - Megatron full-parameter training accepts `[T, K]` candidate targets and weights, including mixed candidate counts in one batch, for scoring and custom losses. Candidate scores share one vocabulary softmax in both the chunked output head and tensor-parallel path.
