@@ -187,6 +187,69 @@ def sample_with_replay(
     return client.holder.run_coroutine_threadsafe(sample())
 
 
+def validate_sampling_supports(
+    supports: object,
+    logprobs: object,
+    tokens: list[int],
+    *,
+    probabilities: bool = False,
+) -> tuple[list[int], list[int], list[float] | None, list[float]]:
+    """Validate token-aligned sampling masks and logprobs returned by SGLang."""
+    if (
+        not isinstance(supports, list)
+        or not isinstance(logprobs, list)
+        or len(supports) != len(tokens)
+        or len(logprobs) != len(tokens)
+    ):
+        raise ValueError(
+            "sampler did not return token-aligned sampling masks and sampling logprobs"
+        )
+    ids: list[int] = []
+    offsets: list[int] = [0]
+    for token, support in zip(tokens, supports, strict=True):
+        if (
+            not isinstance(support, list)
+            or not support
+            or any(type(i) is not int or i < 0 for i in support)
+            or token not in support
+            or len(set(support)) != len(support)
+        ):
+            raise ValueError(
+                "invalid sampling support: every emitted token must be in its mask"
+            )
+        ids.extend(support)
+        offsets.append(len(ids))
+    if probabilities:
+        flat: list[float] = []
+        chosen: list[float] = []
+        for token, support, row in zip(tokens, supports, logprobs, strict=True):
+            if (
+                not isinstance(row, list)
+                or len(row) != len(support)
+                or any(
+                    not isinstance(value, (int, float))
+                    or not math.isfinite(value)
+                    or value > 0
+                    for value in row
+                )
+                or not math.isclose(
+                    sum(math.exp(value) for value in row), 1, abs_tol=1e-4
+                )
+            ):
+                raise ValueError(
+                    "sampling support logprobs must be a normalized distribution over the mask"
+                )
+            flat.extend(float(value) for value in row)
+            chosen.append(float(row[support.index(token)]))
+        return ids, offsets, flat, chosen
+    if any(
+        not isinstance(value, (int, float)) or not math.isfinite(value) or value > 0
+        for value in logprobs
+    ):
+        raise ValueError("invalid sampling logprobs")
+    return ids, offsets, None, [float(value) for value in logprobs]
+
+
 def capture_replay(
     meta: dict,
     tokens: list[int],
@@ -209,62 +272,14 @@ def capture_replay(
             raise ValueError("invalid routed_experts int32 buffer")
         replay.routed_experts = encoded
     if mask or probabilities:
-        supports = meta.get("output_token_sampling_mask")
-        logprobs = meta.get("output_token_sampling_logprobs")
-        if (
-            not isinstance(supports, list)
-            or not isinstance(logprobs, list)
-            or len(supports) != len(tokens)
-            or len(logprobs) != len(tokens)
-        ):
-            raise ValueError(
-                "sampler did not return token-aligned sampling masks and sampling logprobs"
-            )
-        ids, offsets = [], [0]
-        for token, support in zip(tokens, supports, strict=True):
-            if (
-                not isinstance(support, list)
-                or not support
-                or any(type(i) is not int or i < 0 for i in support)
-                or token not in support
-                or len(set(support)) != len(support)
-            ):
-                raise ValueError(
-                    "invalid sampling support: every emitted token must be in its mask"
-                )
-            ids.extend(support)
-            offsets.append(len(ids))
-        replay.sampling_mask_ids, replay.sampling_mask_offsets = ids, offsets
-        if probabilities:
-            flat, chosen = [], []
-            for token, support, row in zip(tokens, supports, logprobs, strict=True):
-                if (
-                    not isinstance(row, list)
-                    or len(row) != len(support)
-                    or any(
-                        not isinstance(value, (int, float))
-                        or not math.isfinite(value)
-                        or value > 0
-                        for value in row
-                    )
-                    or not math.isclose(
-                        sum(math.exp(value) for value in row), 1, abs_tol=1e-4
-                    )
-                ):
-                    raise ValueError(
-                        "sampling support logprobs must be a normalized distribution over the mask"
-                    )
-                flat.extend(float(value) for value in row)
-                chosen.append(float(row[support.index(token)]))
-            replay.sampling_mask_logprobs = flat
-            replay.sampling_logprobs = chosen
-        else:
-            if any(
-                not isinstance(value, (int, float))
-                or not math.isfinite(value)
-                or value > 0
-                for value in logprobs
-            ):
-                raise ValueError("invalid sampling logprobs")
-            replay.sampling_logprobs = [float(value) for value in logprobs]
+        ids, offsets, mask_logprobs, sampling_logprobs = validate_sampling_supports(
+            meta.get("output_token_sampling_mask"),
+            meta.get("output_token_sampling_logprobs"),
+            tokens,
+            probabilities=probabilities,
+        )
+        replay.sampling_mask_ids = ids
+        replay.sampling_mask_offsets = offsets
+        replay.sampling_mask_logprobs = mask_logprobs
+        replay.sampling_logprobs = sampling_logprobs
     return replay.model_dump(exclude_none=True)
