@@ -1,5 +1,7 @@
 import asyncio
 import json
+import os
+import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -7,10 +9,13 @@ from types import SimpleNamespace
 
 import modal
 import pytest
+import torch
+import torch.distributed.checkpoint as dcp
 from stitch.types import VersionRef
 from tinker import AdamParams, Datum, LoraConfig, ModelInput, TensorData
 
 from spindle.backends import ForwardBatch, ForwardItem, ModelSpec, miles_lora
+from spindle.backends.deployment import backend_config
 from spindle.backends.miles_config import (
     MilesBackendConfig,
     lora_target_flags,
@@ -22,7 +27,9 @@ from spindle.backends.miles_lora import (
     _install_capture,
 )
 from spindle.backends.miles_runtime.data import _datum_row, pad_slot_rows, prepare_batch
+from spindle.configuration import BaseConfig
 from spindle.control_plane.service import ControlPlane
+from spindle.deployments import DeploymentConfig
 from spindle.errors import BackendFailed
 from spindle.inference.bulletin import SnapshotBulletin
 from spindle.providers.modal.checkpoint_storage import ModalCheckpointStorage
@@ -30,6 +37,7 @@ from spindle.providers.modal.checkpoint_storage import ModalCheckpointStorage
 
 class FakeMilesRuntime:
     supports_seed = True
+    supports_async_checkpoint = False
     revision = "a" * 40
     checkpoint_format = "miles_torch_dist"
 
@@ -1189,3 +1197,370 @@ def test_seed_on_older_image_is_rejected_without_touching_live_slots(tmp_path):
         )
     assert runtime.calls == previous
     assert set(backend.jobs) == {"existing"}
+
+
+class AsyncFakeMilesRuntime(FakeMilesRuntime):
+    supports_async_checkpoint = True
+    checkpoint_format = "miles_adapter_state"
+
+    def __init__(self, *, corrupt_persist: bool = False) -> None:
+        super().__init__()
+        self.corrupt_persist = corrupt_persist
+        self.captured: dict[str, dict] = {}
+        self.dropped: list[str] = []
+        self.sampler_captures: dict[str, dict] = {}
+        self.volume_events: list[str] | None = None
+        self.persist_gate: threading.Event | None = None
+        self.persist_entered: threading.Event | None = None
+
+    def capture_slot_checkpoint(self, slot, snapshot_id, *, include_optimizer=True):
+        self.calls.append(
+            ("capture_slot_checkpoint", slot, snapshot_id, include_optimizer)
+        )
+        self.captured[snapshot_id] = {
+            "slot": slot,
+            "include_optimizer": include_optimizer,
+        }
+        return {"snapshot_id": snapshot_id, "bytes": 16}
+
+    def persist_slot_checkpoint(
+        self, snapshot_id, directory, *, cross_node=False, timeout=None
+    ):
+        self.calls.append(
+            ("persist_slot_checkpoint", snapshot_id, directory, cross_node)
+        )
+        if self.persist_entered is not None:
+            self.persist_entered.set()
+        if self.persist_gate is not None:
+            self.persist_gate.wait(timeout=5.0)
+        self.captured.pop(snapshot_id, None)
+        path = Path(directory)
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "adapter_parametrization.json").write_text(
+            json.dumps({"format_version": 1})
+        )
+        dcp.save(
+            {
+                "adapter.weight": torch.tensor([1.0, 2.0]),
+                "optimizer.step": torch.tensor(1),
+            },
+            checkpoint_id=path / "adapter_state",
+            no_dist=True,
+        )
+        if self.corrupt_persist:
+            next((path / "adapter_state").glob("*.distcp")).unlink()
+        if cross_node and self.volume_events is not None:
+            self.volume_events.append("worker_commit")
+        return str(path)
+
+    def drop_slot_checkpoint(self, snapshot_id):
+        self.calls.append(("drop_slot_checkpoint", snapshot_id))
+        self.dropped.append(snapshot_id)
+        self.captured.pop(snapshot_id, None)
+
+    def capture_sampler_snapshot(self, *, slot, capture_id, rank, alpha):
+        self.calls.append(("capture_sampler_snapshot", slot, capture_id, rank, alpha))
+        self.sampler_captures[capture_id] = {"slot": slot}
+
+    def publish_sampler_snapshot(
+        self,
+        *,
+        capture_id,
+        model_id,
+        publish_version,
+        bulletin_root,
+        bulletin_volume=None,
+        timeout=None,
+    ):
+        self.calls.append(
+            (
+                "publish_sampler_snapshot",
+                capture_id,
+                model_id,
+                publish_version,
+                bulletin_root,
+            )
+        )
+        self.sampler_captures.pop(capture_id, None)
+
+
+def _async_backend(
+    tmp_path: Path, runtime: AsyncFakeMilesRuntime, *, nodes: int = 1
+) -> MilesCommandBackend:
+    config = MilesBackendConfig(
+        hf_checkpoint="/assets/base",
+        model_type="qwen3-4B",
+        actor_num_nodes=nodes,
+        actor_num_gpus_per_node=1,
+        max_lora_slots=4,
+    )
+    return MilesCommandBackend(
+        config,
+        checkpoint_dir=tmp_path / "checkpoints",
+        capture_dir=tmp_path / "captures",
+        base_model="Qwen/Qwen3-4B",
+        runtime=runtime,
+    )
+
+
+def test_async_checkpoint_startup_preserves_other_trainers_and_recovers_backup(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(miles_lora, "_reload_volume", lambda name: None)
+    monkeypatch.setattr(miles_lora, "_commit_volume", lambda name: None)
+
+    ckpt_dir = tmp_path / "checkpoints"
+    setup_backend = _async_backend(tmp_path, AsyncFakeMilesRuntime())
+    setup_backend.accept_model("tenant-a", _spec())
+    setup_backend.jobs["tenant-a"].optimizer_step = 7
+    setup_backend.capture_checkpoint(
+        "tenant-a", "snap-0", destination="latest", include_optimizer=True
+    )
+    target = Path(setup_backend.persist_checkpoint("snap-0", "latest", overwrite=False))
+    (target / "marker.txt").write_text("surviving-backup")
+
+    # Simulate an overwrite crash after moving target -> retiring backup, plus another live trainer's staging dir.
+    retiring_only = target.parent / ".spindle-retiring.tenant-a.snap1"
+    os.rename(target, retiring_only)
+    live_staging = ckpt_dir / "step-1" / ".spindle-staging.other-model.snap2"
+    live_staging.mkdir(parents=True)
+    dot_baseline = ckpt_dir / ".baseline" / "tenant-a"
+    dot_baseline.mkdir(parents=True)
+    (dot_baseline / "metadata.json").write_text("{}")
+
+    # Fresh trainer startup must NOT delete another live trainer's staging dir or an unrecovered backup.
+    backend = _async_backend(tmp_path, AsyncFakeMilesRuntime())
+    assert live_staging.is_dir()
+    assert retiring_only.is_dir()
+    assert (dot_baseline / "metadata.json").is_file()
+
+    # Loading the checkpoint recovers the surviving backup automatically.
+    backend.accept_model("tenant-a", _spec())
+    assert not target.exists()
+    backend.load_checkpoint("tenant-a", str(target), restore_optimizer=True)
+    assert target.is_dir() and (target / "marker.txt").read_text() == "surviving-backup"
+    assert not retiring_only.exists()
+    assert backend.jobs["tenant-a"].optimizer_step == 7
+
+
+def test_async_checkpoint_one_node_single_commit_zero_copytree_and_drop_on_exists(
+    tmp_path: Path, monkeypatch
+) -> None:
+    events: list[str] = []
+    monkeypatch.setenv("SPINDLE_CHECKPOINT_VOLUME", "spindle-checkpoints")
+    monkeypatch.setattr(
+        miles_lora, "_commit_volume", lambda name: events.append("commit")
+    )
+    monkeypatch.setattr(
+        miles_lora, "_reload_volume", lambda name: events.append("reload")
+    )
+
+    def forbid_copytree(*args, **kwargs):
+        raise AssertionError("async checkpoint persist must not call shutil.copytree")
+
+    monkeypatch.setattr(shutil, "copytree", forbid_copytree)
+
+    runtime = AsyncFakeMilesRuntime()
+    backend = _async_backend(tmp_path, runtime, nodes=1)
+    backend.accept_model("tenant-a", _spec())
+    backend.capture_checkpoint(
+        "tenant-a", "snap-1", destination="step-1", include_optimizer=True
+    )
+
+    target = Path(backend.persist_checkpoint("snap-1", "step-1", overwrite=False))
+    assert (target / "metadata.json").is_file()
+    assert (target / "miles" / "adapter_parametrization.json").is_file()
+    assert events == ["reload", "commit"]
+    assert runtime.dropped == []
+
+    # Second save with overwrite=False fails before persist_slot_checkpoint and drops the snapshot.
+    backend.capture_checkpoint(
+        "tenant-a", "snap-2", destination="step-1", include_optimizer=True
+    )
+    with pytest.raises(FileExistsError):
+        backend.persist_checkpoint("snap-2", "step-1", overwrite=False)
+    assert runtime.dropped == ["snap-2"]
+    assert not any(
+        c[0] == "persist_slot_checkpoint" and c[1] == "snap-2" for c in runtime.calls
+    )
+
+
+def test_async_checkpoint_two_node_commits_and_cleans_up_staging_on_failure(
+    tmp_path: Path, monkeypatch
+) -> None:
+    events: list[str] = []
+    monkeypatch.setenv("SPINDLE_CHECKPOINT_VOLUME", "spindle-checkpoints")
+    monkeypatch.setattr(
+        miles_lora, "_commit_volume", lambda name: events.append("head_commit")
+    )
+    monkeypatch.setattr(
+        miles_lora, "_reload_volume", lambda name: events.append("head_reload")
+    )
+
+    def forbid_copytree(*args, **kwargs):
+        raise AssertionError("2-node async persist must not call shutil.copytree")
+
+    monkeypatch.setattr(shutil, "copytree", forbid_copytree)
+
+    runtime = AsyncFakeMilesRuntime()
+    runtime.volume_events = events
+    backend = _async_backend(tmp_path, runtime, nodes=2)
+    backend.accept_model("tenant-a", _spec())
+    backend.capture_checkpoint(
+        "tenant-a", "snap-1", destination="step-1", include_optimizer=True
+    )
+    target = Path(backend.persist_checkpoint("snap-1", "step-1", overwrite=False))
+    assert (target / "metadata.json").is_file()
+    assert events == ["head_reload", "worker_commit", "head_reload", "head_commit"]
+
+    # On 2-node validation failure after worker commit, staging is removed and committed.
+    events.clear()
+    runtime.corrupt_persist = True
+    backend.capture_checkpoint(
+        "tenant-a", "snap-bad", destination="step-2", include_optimizer=True
+    )
+    with pytest.raises(ValueError, match="missing or truncated"):
+        backend.persist_checkpoint("snap-bad", "step-2", overwrite=False)
+    assert events == ["head_reload", "worker_commit", "head_reload", "head_commit"]
+    assert not list((tmp_path / "checkpoints" / "step-2").glob(".spindle-staging.*"))
+    assert runtime.dropped == []
+
+
+def test_async_checkpoint_overwrite_commit_ordering_and_rollback_safety(
+    tmp_path: Path, monkeypatch
+) -> None:
+    events: list[str] = []
+    monkeypatch.setenv("SPINDLE_CHECKPOINT_VOLUME", "spindle-checkpoints")
+    monkeypatch.setattr(miles_lora, "_reload_volume", lambda name: None)
+
+    runtime = AsyncFakeMilesRuntime()
+    backend = _async_backend(tmp_path, runtime, nodes=1)
+    backend.accept_model("tenant-a", _spec())
+
+    # Initial save.
+    monkeypatch.setattr(
+        miles_lora, "_commit_volume", lambda name: events.append("commit")
+    )
+    backend.capture_checkpoint(
+        "tenant-a", "snap-v1", destination="latest", include_optimizer=True
+    )
+    target = Path(backend.persist_checkpoint("snap-v1", "latest", overwrite=False))
+    (target / "marker.txt").write_text("v1")
+    events.clear()
+
+    # Successful overwrite: commit must happen strictly BEFORE backup deletion.
+    real_rmtree = shutil.rmtree
+
+    def tracked_rmtree(path, *args, **kwargs):
+        if Path(path).name.startswith(".spindle-retiring."):
+            events.append("delete_backup")
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", tracked_rmtree)
+    backend.capture_checkpoint(
+        "tenant-a", "snap-v2", destination="latest", include_optimizer=True
+    )
+    backend.persist_checkpoint("snap-v2", "latest", overwrite=True)
+    assert events.index("commit") < events.index("delete_backup")
+    assert not (target / "marker.txt").exists()
+    assert not list(target.parent.glob(".spindle-retiring.*"))
+
+    # Failed commit after rename preserves backup.
+    (target / "marker.txt").write_text("v2")
+    monkeypatch.setattr(
+        miles_lora,
+        "_commit_volume",
+        lambda name: (_ for _ in ()).throw(OSError("commit failed")),
+    )
+    backend.capture_checkpoint(
+        "tenant-a", "snap-v3", destination="latest", include_optimizer=True
+    )
+    with pytest.raises(OSError, match="commit failed"):
+        backend.persist_checkpoint("snap-v3", "latest", overwrite=True)
+    backups = list(target.parent.glob(".spindle-retiring.*"))
+    assert len(backups) == 1 and (backups[0] / "marker.txt").read_text() == "v2"
+    real_rmtree(backups[0])
+
+    # Failed rename with rollback failure preserves backup and cleans up staging.
+    monkeypatch.setattr(miles_lora, "_commit_volume", lambda name: None)
+    (target / "marker.txt").write_text("v3-live")
+    real_rename = os.rename
+
+    def failing_rename(src, dst):
+        src_p = Path(src)
+        if src_p.name.startswith(".spindle-staging."):
+            raise OSError("install rename failed")
+        if src_p.name.startswith(".spindle-retiring."):
+            raise OSError("rollback rename failed")
+        return real_rename(src, dst)
+
+    monkeypatch.setattr(os, "rename", failing_rename)
+    backend.capture_checkpoint(
+        "tenant-a", "snap-v4", destination="latest", include_optimizer=True
+    )
+    with pytest.raises(OSError, match="install rename failed"):
+        backend.persist_checkpoint("snap-v4", "latest", overwrite=True)
+    backups = list(target.parent.glob(".spindle-retiring.*"))
+    assert len(backups) == 1 and (backups[0] / "marker.txt").read_text() == "v3-live"
+    assert not list(target.parent.glob(".spindle-staging.*"))
+
+
+def test_remote_sampler_publish_never_touches_checkpoints_or_lock(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("SPINDLE_BULLETIN_ROOT", str(tmp_path / "bulletin"))
+    runtime = AsyncFakeMilesRuntime()
+    runtime.persist_entered = threading.Event()
+    runtime.persist_gate = threading.Event()
+    backend = _async_backend(tmp_path, runtime, nodes=1)
+    backend.accept_model("tenant-a", _spec())
+    backend.accept_model("tenant-b", _spec())
+
+    backend.capture_checkpoint(
+        "tenant-a", "snap-a", destination="ckpt", include_optimizer=True
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        persisting = pool.submit(backend.persist_checkpoint, "snap-a", "ckpt")
+        assert runtime.persist_entered.wait(timeout=5.0)
+
+        # While checkpoint_io_lock is held by persist_checkpoint, tenant-b captures & publishes sampler without blocking.
+        pub = backend.capture_sampler_snapshot("tenant-b", "cap-b", 1)
+        assert pub.publish_version == 1
+        backend.publish_sampler_snapshot("cap-b")
+        assert not (tmp_path / "captures" / "sampler").exists()
+
+        runtime.persist_gate.set()
+        persisting.result(timeout=5.0)
+
+
+def test_checkpoint_persistence_concurrency_config_defaults_and_validation() -> None:
+    assert BaseConfig.checkpoint_persistence_concurrency == 1
+    cfg_a = DeploymentConfig.create(
+        BaseConfig(
+            name="test-a",
+            model="Qwen/Qwen3-4B",
+            miles_cfg={"model_type": "qwen3-4B"},
+        )
+    )
+    cfg_b = DeploymentConfig.create(
+        BaseConfig(
+            name="test-a",
+            model="Qwen/Qwen3-4B",
+            checkpoint_persistence_concurrency=2,
+            miles_cfg={"model_type": "qwen3-4B"},
+        )
+    )
+    assert cfg_a.trainer_identity() != cfg_b.trainer_identity()
+
+    megatron_recipe = BaseConfig(
+        name="fft-a",
+        model="Qwen/Qwen3-4B",
+        backend="megatron",
+        parameterization="full",
+        checkpoint_persistence_concurrency=2,
+        sampler_persistence_concurrency=1,
+    )
+    with pytest.raises(
+        ValueError, match="Megatron requires checkpoint_persistence_concurrency: 1"
+    ):
+        backend_config(megatron_recipe)

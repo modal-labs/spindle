@@ -88,6 +88,10 @@ def _failure(exc: BaseException, what: str) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
+def _has_checkpoint(spec: object) -> bool:
+    return isinstance(spec, Mapping) and isinstance(spec.get("checkpoint"), Mapping)
+
+
 @dataclass(frozen=True)
 class Operation:
     request_id: str
@@ -144,11 +148,14 @@ class Engine:
         max_results: int = 1024,
         result_retention_s: float = 900.0,
         observer: Observer | None = None,
+        checkpoint_persistence_concurrency: int = 1,
         sampler_persistence_concurrency: int = 1,
         max_forward_backward_batch: int | None = None,
         max_forward_backward_models: int | None = None,
         usage: ContainerUsage | None = None,
     ) -> None:
+        if checkpoint_persistence_concurrency < 1:
+            raise ValueError("checkpoint_persistence_concurrency must be positive")
         if sampler_persistence_concurrency < 1:
             raise ValueError("sampler_persistence_concurrency must be positive")
         if result_retention_s < 0:
@@ -165,11 +172,12 @@ class Engine:
         self.max_buffered = max_buffered
         self.max_results = max_results
         self.result_retention_s = result_retention_s
+        self.checkpoint_persistence_concurrency = checkpoint_persistence_concurrency
         self.sampler_persistence_concurrency = sampler_persistence_concurrency
         self.max_forward_backward_batch = max_forward_backward_batch
         self.max_forward_backward_models = max_forward_backward_models
+        self._checkpoint_inflight: set[str] = set()
         self._sampler_inflight: set[str] = set()
-        self._serial_persistence_inflight: set[OperationKind] = set()
         self.draining = False
         self._models: dict[str, _ModelState] = {}
         self._futures: dict[str, FutureState] = {}
@@ -448,7 +456,12 @@ class Engine:
             return
         self._tasks = (
             asyncio.create_task(self._run_loop()),
-            asyncio.create_task(self._persistence_loop(self._checkpoint_persistence)),
+            *(
+                asyncio.create_task(
+                    self._persistence_loop(self._checkpoint_persistence)
+                )
+                for _ in range(self.checkpoint_persistence_concurrency)
+            ),
             *(
                 asyncio.create_task(self._persistence_loop(self._sampler_persistence))
                 for _ in range(self.sampler_persistence_concurrency)
@@ -519,8 +532,6 @@ class Engine:
                 continue
             models = tuple(dict.fromkeys(item.model_id for item in operations))
             self._observe_state(models, f"executing:{operation.kind.value}")
-            if operation.kind == OperationKind.LOAD_WEIGHTS:
-                await self._join_persistence()
             mark(
                 "engine.op.exec_begin",
                 kind=operation.kind.value,
@@ -613,7 +624,6 @@ class Engine:
         started = time.time()
         self._observe_state((operation.model_id,), "executing:accept")
         try:
-            await self._join_persistence()
             await self.executor.accept_model(operation.model_id, operation.spec)
             if isinstance(operation.spec, Mapping):
                 checkpoint = operation.spec.get("checkpoint")
@@ -654,7 +664,6 @@ class Engine:
         started = time.time()
         self._observe_state((operation.model_id,), "executing:unload")
         try:
-            await self._join_persistence()
             await self.executor.unload_model(operation.model_id)
         except Exception as exc:  # noqa: BLE001
             error = exc
@@ -675,23 +684,17 @@ class Engine:
             operation.done.set_exception(error)
 
     async def _capture_for_persistence(self, operation: Operation) -> None:
+        is_checkpoint = operation.kind == OperationKind.SAVE_WEIGHTS
         queue = (
-            self._checkpoint_persistence
-            if operation.kind == OperationKind.SAVE_WEIGHTS
-            else self._sampler_persistence
+            self._checkpoint_persistence if is_checkpoint else self._sampler_persistence
         )
-        parallel_sampler = (
-            queue is self._sampler_persistence
-            and self.sampler_persistence_concurrency > 1
-        )
-        if parallel_sampler:
-            # Reservation covers capture and persistence; eligibility is checked
-            # before consuming the operation so backpressure cannot stall dispatch.
-            self._sampler_inflight.add(operation.model_id)
-        else:
-            # Reserve before capture, but defer busy lanes in _ready_batch.
-            # Waiting here would stop dispatch for every other client.
-            self._serial_persistence_inflight.add(operation.kind)
+        # Reservation covers capture and persistence; eligibility is checked
+        # before consuming the operation so backpressure cannot stall dispatch.
+        async with self._lock:
+            if is_checkpoint:
+                self._checkpoint_inflight.add(operation.model_id)
+            else:
+                self._sampler_inflight.add(operation.model_id)
         name = f"capture:{operation.kind.value}"
         self._observe_state((operation.model_id,), f"executing:{name}")
         started = time.time()
@@ -711,10 +714,10 @@ class Engine:
                 ok=False,
             )
             async with self._lock:
-                if parallel_sampler:
-                    self._sampler_inflight.remove(operation.model_id)
+                if is_checkpoint:
+                    self._checkpoint_inflight.discard(operation.model_id)
                 else:
-                    self._serial_persistence_inflight.remove(operation.kind)
+                    self._sampler_inflight.discard(operation.model_id)
                 self._work.notify_all()
                 self._finish(
                     operation,
@@ -763,13 +766,10 @@ class Engine:
                 )
                 async with self._lock:
                     self._finish(job.operation, state)
-                    if (
-                        queue is self._sampler_persistence
-                        and self.sampler_persistence_concurrency > 1
-                    ):
-                        self._sampler_inflight.remove(job.operation.model_id)
+                    if queue is self._checkpoint_persistence:
+                        self._checkpoint_inflight.discard(job.operation.model_id)
                     else:
-                        self._serial_persistence_inflight.remove(job.operation.kind)
+                        self._sampler_inflight.discard(job.operation.model_id)
                     self._work.notify_all()
             finally:
                 self._persistence_active[lane] -= 1
@@ -818,9 +818,19 @@ class Engine:
 
     def _ready_lifecycle(
         self,
-    ) -> Operation | _AcceptOperation | _UnloadOperation | None:
-        if self._lifecycle:
-            return self._lifecycle[0]
+    ) -> _AcceptOperation | _UnloadOperation | None:
+        for operation in self._lifecycle:
+            if isinstance(operation, _UnloadOperation):
+                if (
+                    operation.model_id in self._checkpoint_inflight
+                    or operation.model_id in self._sampler_inflight
+                ):
+                    continue
+                return operation
+            if _has_checkpoint(operation.spec) and self._checkpoint_inflight:
+                continue
+            return operation
+        return None
 
     def _ready_batch(
         self,
@@ -828,25 +838,40 @@ class Engine:
         lifecycle = self._ready_lifecycle()
         if lifecycle is not None:
             return (lifecycle,)
+        load_waiting = any(
+            isinstance(op, _AcceptOperation) and _has_checkpoint(op.spec)
+            for op in self._lifecycle
+        ) or any(
+            model.ready.is_set()
+            and model.unload is None
+            and (op := model.buffered.get(model.next_seq)) is not None
+            and op.kind == OperationKind.LOAD_WEIGHTS
+            and op.model_id not in self._sampler_inflight
+            for model in self._models.values()
+        )
         ready = []
         for model in self._models.values():
             if not model.ready.is_set() or model.unload is not None:
                 continue
             operation = model.buffered.get(model.next_seq)
             if operation is not None:
-                if operation.kind in self._serial_persistence_inflight:
-                    continue
-                if (
-                    operation.kind == OperationKind.SAVE_WEIGHTS_FOR_SAMPLER
-                    and self.sampler_persistence_concurrency > 1
-                    and (
-                        operation.model_id in self._sampler_inflight
-                        or len(self._sampler_inflight)
-                        >= self.sampler_persistence_concurrency
-                    )
+                if operation.kind == OperationKind.SAVE_WEIGHTS and (
+                    load_waiting
+                    or operation.model_id in self._checkpoint_inflight
+                    or len(self._checkpoint_inflight)
+                    >= self.checkpoint_persistence_concurrency
                 ):
-                    # Serialize versions of one adapter while letting other
-                    # adapters train or publish using independent snapshots.
+                    continue
+                if operation.kind == OperationKind.SAVE_WEIGHTS_FOR_SAMPLER and (
+                    operation.model_id in self._sampler_inflight
+                    or len(self._sampler_inflight)
+                    >= self.sampler_persistence_concurrency
+                ):
+                    continue
+                if operation.kind == OperationKind.LOAD_WEIGHTS and (
+                    self._checkpoint_inflight
+                    or operation.model_id in self._sampler_inflight
+                ):
                     continue
                 ready.append(operation)
         if not ready:
@@ -892,9 +917,12 @@ class Engine:
     ) -> None:
         first = operations[0]
         if isinstance(first, _AcceptOperation | _UnloadOperation):
-            queued = self._lifecycle.popleft()
-            if queued is not first:
-                raise RuntimeError("lifecycle operation changed before execution")
+            try:
+                self._lifecycle.remove(first)
+            except ValueError as exc:
+                raise RuntimeError(
+                    "lifecycle operation changed before execution"
+                ) from exc
             return
         for operation in operations:
             if not isinstance(operation, Operation):

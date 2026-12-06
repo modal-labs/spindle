@@ -145,6 +145,7 @@ def run_engine_with_backend(
     backend_env: dict[str, str] | None = None,
     nproc: int = 1,
     max_models: int = 8,
+    checkpoint_persistence_concurrency: int = 1,
     sampler_persistence_concurrency: int = 1,
     max_forward_backward_batch: int | None = None,
     max_forward_backward_models: int | None = None,
@@ -154,6 +155,10 @@ def run_engine_with_backend(
     on_startup_error: Callable[[Exception], Awaitable[None]] | None = None,
     usage: Callable[[], ContainerUsage] | None = None,
 ) -> None:
+    if checkpoint_persistence_concurrency > 1 and nproc != 1:
+        raise ValueError(
+            "parallel checkpoint persistence requires a single-process executor"
+        )
     if sampler_persistence_concurrency > 1 and nproc != 1:
         raise ValueError(
             "parallel sampler persistence requires a single-process executor"
@@ -228,6 +233,7 @@ def run_engine_with_backend(
                             return Engine(
                                 executor,
                                 max_models=max_models,
+                                checkpoint_persistence_concurrency=checkpoint_persistence_concurrency,
                                 sampler_persistence_concurrency=sampler_persistence_concurrency,
                                 max_forward_backward_batch=max_forward_backward_batch,
                                 max_forward_backward_models=max_forward_backward_models,

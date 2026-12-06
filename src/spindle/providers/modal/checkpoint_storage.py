@@ -11,6 +11,14 @@ from spindle.errors import RecordNotFound
 
 CHECKPOINT_VOLUME_NAME = "spindle-checkpoints"
 CHECKPOINT_ROOT = "/checkpoints"
+STAGING_PREFIX = ".spindle-staging."
+RETIRING_PREFIX = ".spindle-retiring."
+INTERNAL_CHECKPOINT_DIRS = frozenset({".spindle-captures"})
+
+
+def is_staging_checkpoint_entry(name: str) -> bool:
+    return name.startswith((STAGING_PREFIX, RETIRING_PREFIX))
+
 
 checkpoint_volume = modal.Volume.from_name(
     CHECKPOINT_VOLUME_NAME,
@@ -49,13 +57,17 @@ def _scan_checkpoints(root: str, model_id: str | None) -> list[dict[str, object]
         return []
     entries = []
     for name_dir in root.iterdir():
-        if not name_dir.is_dir():
+        if not name_dir.is_dir() or name_dir.name in INTERNAL_CHECKPOINT_DIRS:
             continue
         candidates = (
             [name_dir / model_id] if model_id is not None else name_dir.iterdir()
         )
         for checkpoint in candidates:
-            if checkpoint.is_dir() and (checkpoint / "metadata.json").is_file():
+            if (
+                checkpoint.is_dir()
+                and not is_staging_checkpoint_entry(checkpoint.name)
+                and (checkpoint / "metadata.json").is_file()
+            ):
                 entries.append(_checkpoint_entry(checkpoint))
     return entries
 

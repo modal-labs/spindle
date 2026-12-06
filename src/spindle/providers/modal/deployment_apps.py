@@ -397,6 +397,7 @@ def run_trainer(
         backend_env=env,
         nproc=1 if recipe.backend == "miles" else recipe.trainer_gpus_per_node,
         max_models=recipe.trainer_max_clients_per_instance,
+        checkpoint_persistence_concurrency=recipe.checkpoint_persistence_concurrency,
         sampler_persistence_concurrency=recipe.sampler_persistence_concurrency,
         max_forward_backward_models=recipe.trainer_max_clients_per_batch,
         on_startup_error=failed,
