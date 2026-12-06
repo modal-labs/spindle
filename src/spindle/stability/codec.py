@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import math
 import struct
 import time
 import uuid
@@ -13,8 +14,6 @@ from typing import Any, Literal
 import numpy as np
 import zstandard
 
-from spindle.replay import validate_sampling_supports
-
 from .config import DEFAULT_CAPTURE_TTL_SECONDS, CapturePlan
 
 Compression = Literal["none", "zstd"]
@@ -22,6 +21,14 @@ RouteEncoding = Literal["uint8", "bitpack", "int16", "uint16", "int32"]
 
 FORMAT_VERSION = 1
 DEFAULT_CHUNK_BYTES = 4 * 1024 * 1024
+REPLAY_FIELDS = frozenset(
+    {
+        "routed_experts",
+        "sampling_mask_ids",
+        "sampling_mask_offsets",
+        "sampling_mask_logprobs",
+    }
+)
 RECORDED_FIELDS = frozenset(
     {
         "routed_experts",
@@ -539,6 +546,69 @@ def unpack_capture(
         ttl_seconds=ttl,
         recorded_fields=recorded,
     )
+
+
+def validate_sampling_supports(
+    supports: object,
+    logprobs: object,
+    tokens: list[int],
+    *,
+    probabilities: bool = False,
+) -> tuple[list[int], list[int], list[float] | None, list[float]]:
+    """Validate token-aligned sampling masks and logprobs returned by SGLang."""
+    if (
+        not isinstance(supports, list)
+        or not isinstance(logprobs, list)
+        or len(supports) != len(tokens)
+        or len(logprobs) != len(tokens)
+    ):
+        raise ValueError(
+            "sampler did not return token-aligned sampling masks and sampling logprobs"
+        )
+    ids: list[int] = []
+    offsets: list[int] = [0]
+    for token, support in zip(tokens, supports, strict=True):
+        if (
+            not isinstance(support, list)
+            or not support
+            or any(type(i) is not int or i < 0 for i in support)
+            or token not in support
+            or len(set(support)) != len(support)
+        ):
+            raise ValueError(
+                "invalid sampling support: every emitted token must be in its mask"
+            )
+        ids.extend(support)
+        offsets.append(len(ids))
+    if probabilities:
+        flat: list[float] = []
+        chosen: list[float] = []
+        for token, support, row in zip(tokens, supports, logprobs, strict=True):
+            if (
+                not isinstance(row, list)
+                or len(row) != len(support)
+                or any(
+                    not isinstance(value, (int, float))
+                    or not math.isfinite(value)
+                    or value > 0
+                    for value in row
+                )
+                or not math.isclose(
+                    sum(math.exp(value) for value in row), 1, abs_tol=1e-4
+                )
+            ):
+                raise ValueError(
+                    "sampling support logprobs must be a normalized distribution over the mask"
+                )
+            flat.extend(float(value) for value in row)
+            chosen.append(float(row[support.index(token)]))
+        return ids, offsets, flat, chosen
+    if any(
+        not isinstance(value, (int, float)) or not math.isfinite(value) or value > 0
+        for value in logprobs
+    ):
+        raise ValueError("invalid sampling logprobs")
+    return ids, offsets, None, [float(value) for value in logprobs]
 
 
 def extract_captured_sequence(

@@ -17,7 +17,7 @@
 ## Numerics
 
 - Train and sample kernels differ; small logprob drift is expected. Compare like the SWE-Gym mean/mean-abs logprob-diff plots before declaring a bug.
-- Replay (Miles LoRA): request `return_sampling_mask=True`/`return_routed_experts=True`, call `spindle.sample_with_replay`, merge `sequence.replay.training_inputs(len(tokens))` into `loss_fn_inputs` after other entries, and pass `replay.loss_fn_config()` (preserves temperature). Mask is frozen from rollout. Router replay needs `num_layers` + `experts_per_token` on every datum, `ROLLOUT_RETURN_ROUTED_EXPERTS=True` on the pool, and `--use-rollout-routing-replay` in `backend_config["miles"]["extra_args"]`.
+- Stability capture / replay (Miles LoRA): enable fields in `BaseConfig.stability_info`, request capture with `record_stability_info` via stock Tinker SDK or `spindle.tinker`, and pass provenance spans via `Datum.with_provenance(...)`. Captures are session-scoped and fetched asynchronously on the trainer. Router replay needs `sglang_cfg["enable_return_routed_experts"] = True` and `miles_cfg["cli_options"]["use_rollout_routing_replay"] = True`.
 - Deterministic training: see the `spindle` skill's multi-lora.md. Known nondeterminism: FA3 backward kernel, unordered grad accumulation across packed microbatches.
 
 ## Recovery
