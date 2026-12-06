@@ -179,7 +179,9 @@ def test_tensor_parallel_gradient_matches_unsharded_reference(tmp_path):
     mp.spawn(_check_vocab_partition, args=(f"file://{tmp_path}/rendezvous",), nprocs=2)
 
 
-@pytest.mark.parametrize("name", ["mis", "score_centered", "score_centered_mis"])
+@pytest.mark.parametrize(
+    "name", ["mis", "score_centered", "score_centered_tis", "score_centered_mis"]
+)
 @pytest.mark.parametrize("backend", ["miles", "megatron"])
 def test_replay_requires_explicit_temperature_and_support(name, backend):
     datum = Datum(
@@ -197,3 +199,26 @@ def test_replay_requires_explicit_temperature_and_support(name, backend):
         prepare({})
     with pytest.raises(ValueError, match="replay tensors"):
         prepare({"sampling_temperature": 0.8})
+
+
+@pytest.mark.parametrize("target", [0, 1])
+def test_exact_support_tis_zero_prob_candidate_stays_finite(target: int) -> None:
+    logits = torch.tensor([[0.0, -torch.inf]], dtype=torch.float32, requires_grad=True)
+    batch = {
+        "token_indices": torch.tensor([0]),
+        "labels": torch.tensor([target]),
+        "sampling_logprobs": torch.tensor([math.log(0.5)]),
+        "sampling_mask_ids": torch.tensor([0, 1]),
+        "sampling_mask_offsets": torch.tensor([0, 2]),
+        "sampling_mask_logprobs": torch.tensor([math.log(0.5), math.log(0.5)]),
+        "loss_name": "score_centered_tis",
+        "loss_config": {"sampling_temperature": 1.0, "tis_clip": 2.0},
+        "loss_mask": torch.tensor([1.0]),
+        "advantages": torch.tensor([1.0]),
+    }
+    lp, correction, diagnostics = replay_logprobs(logits, batch)
+    loss, _ = _loss(lp, {**batch, "score_correction": correction})
+    assert torch.isfinite(loss)
+    assert torch.isfinite(diagnostics["entropy"]).all()
+    loss.backward()
+    assert torch.isfinite(logits.grad[:, 0]).all()

@@ -22,6 +22,7 @@ from spindle.stability import (
     StabilityInfo,
     parse_stability_request,
 )
+from spindle.stability.config import sampling_filter_state
 
 RETRY_INITIAL_DELAY_SECONDS = 1.0
 RETRY_MAX_DELAY_SECONDS = 5.0
@@ -86,6 +87,19 @@ async def sample_task(
     )
     validate_sample_request(request)
     capture_plan = _capture_plan(task)
+    sampling_logprobs_mode = (
+        capture_plan.sampling_probabilities_mode
+        if capture_plan is not None and capture_plan.sampling_probabilities
+        else None
+    )
+    if sampling_logprobs_mode == "top_k":
+        raw_params = request.get("sampling_params") or {}
+        is_filtered, _, _, _ = sampling_filter_state(raw_params)
+        if is_filtered:
+            raise ValueError(
+                "sampling_probabilities_mode='top_k' requires unfiltered sampling "
+                "(temperature >= 1e-6, top_k == -1, top_p == 1.0, min_p == 0)"
+            )
     sglang_capture_flags = {
         "return_routed_experts": bool(capture_plan and capture_plan.routed_experts),
         "return_sampling_mask": bool(
@@ -182,6 +196,7 @@ async def sample_task(
                     cache_affinity_id=cache_affinity_id,
                     routed_dp_rank=routed_dp_rank,
                     replay_flags=sglang_capture_flags,
+                    sampling_logprobs_mode=sampling_logprobs_mode,
                     routed_experts_start_len=routed_experts_start_len,
                     capture_spec=(
                         {
@@ -258,6 +273,7 @@ async def _sample_one(
     cache_affinity_id: str | None,
     routed_dp_rank: int,
     replay_flags: dict[str, bool],
+    sampling_logprobs_mode: str | None = None,
     routed_experts_start_len: int = 0,
     capture_spec: dict[str, Any] | None = None,
     prompt_logprobs: bool,
@@ -287,7 +303,7 @@ async def _sample_one(
         }
     )
     if replay_flags["return_sampling_probabilities"]:
-        body["sampling_logprobs_mode"] = "support"
+        body["sampling_logprobs_mode"] = sampling_logprobs_mode or "support"
     if replay_flags["return_routed_experts"]:
         body["routed_experts_start_len"] = routed_experts_start_len
     if capture_spec is not None:

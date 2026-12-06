@@ -1,7 +1,12 @@
 """Check multi-client normalization, parallel gradients, and the Miles boundary."""
 
+import importlib
 import math
+import sys
+import types as pytypes
 from argparse import Namespace
+from dataclasses import dataclass
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -89,7 +94,9 @@ def evaluate(batch, logits, proc=None):
     )
 
 
-@pytest.mark.parametrize("name", ["mis", "score_centered", "score_centered_mis"])
+@pytest.mark.parametrize(
+    "name", ["mis", "score_centered", "score_centered_tis", "score_centered_mis"]
+)
 def test_multi_lora_client_weights_and_masked_target_gradient(name):
     request = ForwardBatch(
         (ForwardItem("b", (datum(0, 0.125, -1.0),)), ForwardItem("a", (datum(),))),
@@ -105,11 +112,12 @@ def test_multi_lora_client_weights_and_masked_target_gradient(name):
     q = torch.tensor([0.1, 0.3, 0.6])
     p = torch.softmax(torch.tensor([2.0, 0.0, -1.0]) / 0.7, 0)
     ratios = p / q
-    w = (
-        torch.ones_like(p)
-        if name == "score_centered"
-        else torch.where((ratios >= 0.2) & (ratios <= 5), ratios, 0)
-    )
+    if name == "score_centered":
+        w = torch.ones_like(p)
+    elif name == "score_centered_tis":
+        w = ratios.clamp(max=2.0)
+    else:
+        w = torch.where((ratios >= 0.2) & (ratios <= 5), ratios, 0)
     scores = torch.eye(3) - p[None, :]
     center = (q[:, None] * w[:, None] * scores).sum(0) if name != "mis" else 0
     for row, target, weight, advantage in [(0, 1, 0.25, 2.0), (3, 0, 0.125, -1.0)]:
@@ -298,3 +306,269 @@ def test_unsupported_miles_loss_api_fails_at_install(missing):
         del proc.get_parallel_state
     with pytest.raises(RuntimeError, match="Miles exact-support replay requires"):
         install_losses(losses, proc)
+
+
+def _install_stub_miles_score_centering(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Install a minimal contract-compatible stub when Miles isn't on sys.path."""
+    try:
+        importlib.import_module(
+            "miles.backends.training_utils.loss.hub.score_centering"
+        )
+        return
+    except ImportError:
+        pass
+
+    @dataclass(frozen=True)
+    class ScoreCenteringInputs:
+        train_log_probs: torch.Tensor
+        train_head_log_probs: torch.Tensor
+        rollout_log_probs: torch.Tensor
+        rollout_head_log_probs: torch.Tensor
+        head_mask: torch.Tensor
+        advantages: torch.Tensor
+        mode: str = "none"
+        tis_clip: float = 2.0
+        mis_low: float = 0.5
+        mis_high: float = 5.0
+        eps: float = 1e-6
+
+    def selected_log_probs_and_entropy(
+        logits,
+        token_ids,
+        *,
+        group=None,
+        vocab_size=None,
+        temperature=1.0,
+        chunk_size=-1,
+        with_entropy=False,
+    ):
+        if logits.size(0) == 0:
+            return logits.sum(-1, keepdim=True).expand_as(token_ids), logits.sum(-1)
+        valid_cols = vocab_size if vocab_size is not None else logits.size(-1)
+        logp = torch.log_softmax(logits[:, :valid_cols].float() / temperature, dim=-1)
+        valid = token_ids >= 0
+        gathered = torch.where(valid, logp.gather(-1, token_ids.clamp(min=0)), 0.0)
+        entropy = (
+            -(logp.exp() * logp).sum(-1)
+            if with_entropy
+            else logits.new_zeros(logits.size(0))
+        )
+        return gathered, entropy
+
+    def score_centering_loss(inputs: ScoreCenteringInputs):
+        with torch.no_grad():
+            p = (
+                inputs.train_head_log_probs.detach()
+                .exp()
+                .masked_fill(~inputs.head_mask, 0.0)
+            )
+            q = (
+                inputs.rollout_head_log_probs.detach()
+                .exp()
+                .masked_fill(~inputs.head_mask, 0.0)
+            )
+            p_mass, q_mass = p.sum(-1), q.sum(-1)
+            rho = (1.0 - q_mass).clamp_min(inputs.eps) / (1.0 - p_mass).clamp_min(
+                inputs.eps
+            )
+            log_ratio_head = (
+                inputs.train_head_log_probs.detach()
+                - inputs.rollout_head_log_probs.detach()
+            )
+            log_ratio = (
+                inputs.train_log_probs.detach() - inputs.rollout_log_probs.detach()
+            )
+            if inputs.mode == "none":
+                head_mass = q
+                alpha = rho
+                weight = torch.ones_like(log_ratio)
+            elif inputs.mode == "tis":
+                head_mass = torch.minimum(p, inputs.tis_clip * q)
+                alpha = (inputs.tis_clip * rho).clamp_max(1.0)
+                weight = log_ratio.clamp(max=math.log(inputs.tis_clip)).exp()
+            elif inputs.mode == "mis":
+                inside_head = (log_ratio_head >= math.log(inputs.mis_low)) & (
+                    log_ratio_head <= math.log(inputs.mis_high)
+                )
+                head_mass = torch.where(inside_head, p, 0.0)
+                alpha = (
+                    (rho >= 1.0 / inputs.mis_high) & (rho <= 1.0 / inputs.mis_low)
+                ).to(p.dtype)
+                inside = (log_ratio >= math.log(inputs.mis_low)) & (
+                    log_ratio <= math.log(inputs.mis_high)
+                )
+                weight = torch.where(
+                    inside, log_ratio.clamp(max=math.log(inputs.mis_high)).exp(), 0.0
+                )
+            else:
+                raise ValueError(f"Unknown mode: {inputs.mode}")
+            residual = head_mass - alpha.unsqueeze(-1) * p
+        correction = (
+            residual * torch.where(residual != 0, inputs.train_head_log_probs, 0.0)
+        ).sum(-1)
+        loss = -inputs.advantages.detach() * (
+            weight * torch.where(weight != 0, inputs.train_log_probs, 0.0) - correction
+        )
+        return loss, SimpleNamespace(
+            correction=correction.detach(),
+            train_head_mass=p_mass,
+            rollout_head_mass=q_mass,
+            tail_ratio=rho,
+            importance_weight=weight,
+        )
+
+    mod = pytypes.ModuleType("miles.backends.training_utils.loss.hub.score_centering")
+    mod.ScoreCenteringInputs = ScoreCenteringInputs  # type: ignore[attr-defined]
+    mod.score_centering_loss = score_centering_loss  # type: ignore[attr-defined]
+    mod.selected_log_probs_and_entropy = selected_log_probs_and_entropy  # type: ignore[attr-defined]
+    parts = mod.__name__.split(".")
+    for idx in range(1, len(parts)):
+        pkg_name = ".".join(parts[:idx])
+        if pkg_name not in sys.modules:
+            monkeypatch.setitem(sys.modules, pkg_name, pytypes.ModuleType(pkg_name))
+    monkeypatch.setitem(sys.modules, mod.__name__, mod)
+
+
+def test_miles_head_tail_delegates_with_tail_target_padded_vocab_and_empty_cp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_stub_miles_score_centering(monkeypatch)
+    tail_datum = Datum(
+        ModelInput.from_ints([1, 2]),
+        {
+            "target_tokens": tensor([0, 3], "int64"),
+            "weights": tensor([0.0, 1.0]),
+            "advantages": tensor([0.0, 1.5]),
+            "logprobs": tensor([0.0, math.log(0.08)]),
+            "sampling_mask_ids": tensor([0, 1], "int64"),
+            "sampling_mask_offsets": tensor([0, 0, 2], "int64"),
+            "sampling_mask_logprobs": tensor([math.log(0.55), math.log(0.25)]),
+        },
+    )
+    request = ForwardBatch(
+        (ForwardItem("a", (tail_datum,)),),
+        "score_centered_mis",
+        {"sampling_temperature": 0.8, "head_tail": 1.0},
+    )
+    with pytest.raises(ValueError, match="unsupported mis loss_fn_config"):
+        prepare_batch(
+            ForwardBatch(request.items, "mis", request.loss_fn_config), {"a": 0}
+        )
+    prepared = prepare_batch(request, {"a": 0})
+    batch = batch_from_rows(pad_slot_rows(prepared.slot_rows, multiple=2))
+    batch["loss_fn_config"] = {"sampling_temperature": 0.8, "head_tail": 1.0}
+    logits = torch.tensor(
+        [
+            [
+                [1.0, 0.5, -0.5, -1.0, 8.0, 8.0],
+                [2.0, 1.0, -0.5, -1.5, 8.0, 8.0],
+                [0.0, 0.0, 0.0, 0.0, 8.0, 8.0],
+            ]
+        ],
+        dtype=torch.bfloat16,
+        requires_grad=True,
+    )
+    loss, outputs = evaluate(batch, logits)
+    loss.backward()
+    assert torch.isfinite(loss) and torch.isfinite(logits.grad).all()
+    assert torch.count_nonzero(logits.grad[..., 4:]) == 0
+    assert torch.count_nonzero(logits.grad[0, 0]) == 0
+    assert torch.count_nonzero(logits.grad[0, 2]) == 0
+    assert outputs["per_datum"][0]["metrics"]["tokens"] == 1
+    assert "sampler_trainer_kl" in outputs["per_datum"][0]["metrics"]
+    assert "sc_train_head_mass" in outputs["per_datum"][0]["metrics"]
+    assert outputs["per_datum"][1]["metrics"]["tokens"] == 0
+
+    tis_request = ForwardBatch(
+        (ForwardItem("a", (tail_datum,)),),
+        "score_centered_tis",
+        {"sampling_temperature": 0.8, "tis_clip": 2.0, "head_tail": 1.0},
+    )
+    tis_prepared = prepare_batch(tis_request, {"a": 0})
+    tis_batch = batch_from_rows(pad_slot_rows(tis_prepared.slot_rows, multiple=2))
+    tis_batch["loss_fn"] = "score_centered_tis"
+    tis_batch["loss_fn_config"] = dict(tis_request.loss_fn_config)
+    tis_logits = logits.detach().clone().requires_grad_(True)
+    tis_loss, tis_outputs = evaluate(tis_batch, tis_logits)
+    tis_loss.backward()
+    assert torch.isfinite(tis_loss) and torch.isfinite(tis_logits.grad).all()
+    assert "tis_clipped_fraction" in tis_outputs["per_datum"][0]["metrics"]
+
+    empty_logits = torch.zeros((1, 0, 6), dtype=torch.bfloat16, requires_grad=True)
+    empty_loss, _ = evaluate(batch, empty_logits, proc=processors(indices=lambda _: []))
+    empty_loss.backward()
+    assert empty_loss == 0 and empty_logits.grad.shape == (1, 0, 6)
+
+
+def _cp_empty_rank_head_tail_worker(rank: int, rendezvous: str) -> None:
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
+    try:
+        # Simulate an older Miles build whose empty-chunk return stays BF16.
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            _install_stub_miles_score_centering(monkeypatch)
+            tail_datum = Datum(
+                ModelInput.from_ints([1, 2]),
+                {
+                    "target_tokens": tensor([0, 3], "int64"),
+                    "weights": tensor([0.0, 1.0]),
+                    "advantages": tensor([0.0, 1.5]),
+                    "logprobs": tensor([0.0, math.log(0.08)]),
+                    "sampling_mask_ids": tensor([0, 1], "int64"),
+                    "sampling_mask_offsets": tensor([0, 0, 2], "int64"),
+                    "sampling_mask_logprobs": tensor([math.log(0.55), math.log(0.25)]),
+                },
+            )
+            request = ForwardBatch(
+                (ForwardItem("a", (tail_datum,)),),
+                "score_centered",
+                {"sampling_temperature": 0.8, "head_tail": 1.0},
+            )
+            prepared = prepare_batch(request, {"a": 0})
+            batch = batch_from_rows(prepared.slot_rows)
+            batch["loss_fn_config"] = dict(request.loss_fn_config)
+            if rank == 0:
+                logits = torch.tensor(
+                    [
+                        [
+                            [1.0, 0.5, -0.5, -1.0, 8.0, 8.0],
+                            [2.0, 1.0, -0.5, -1.5, 8.0, 8.0],
+                        ]
+                    ],
+                    dtype=torch.bfloat16,
+                    requires_grad=True,
+                )
+
+                def indices_fn(length: int) -> list[int]:
+                    return list(range(length))
+            else:
+                logits = torch.zeros(
+                    (1, 0, 6), dtype=torch.bfloat16, requires_grad=True
+                )
+
+                def indices_fn(_: int) -> list[int]:
+                    return []
+
+            cp_proc = SimpleNamespace(
+                _iter_response_chunks=lambda out, **kwargs: [
+                    (out[0], None, indices_fn(kwargs["response_lengths"][0]))
+                ],
+                get_parallel_state=lambda: SimpleNamespace(
+                    tp=SimpleNamespace(size=1, rank=0, group=None),
+                    cp=SimpleNamespace(size=2, rank=rank, group=dist.group.WORLD),
+                ),
+            )
+            loss, outputs = evaluate(batch, logits, proc=cp_proc)
+            loss.backward()
+            assert torch.isfinite(loss)
+            assert outputs["per_datum"][0]["logprobs"].dtype == torch.float32
+    finally:
+        dist.destroy_process_group()
+
+
+def test_miles_head_tail_cp_empty_rank_bf16_all_reduce(tmp_path: Path) -> None:
+    mp.spawn(
+        _cp_empty_rank_head_tail_worker,
+        args=((tmp_path / "rdv").as_uri(),),
+        nprocs=2,
+        join=True,
+    )
