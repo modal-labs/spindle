@@ -193,11 +193,12 @@ class MilesRuntime:
         loss_fn_config: dict[str, float],
         forward_only: bool,
     ) -> list[dict[str, Any]]:
-        vocab_size = getattr(self._args, "vocab_size", None)
+        args = getattr(self, "_args", None)
+        vocab_size = getattr(args, "vocab_size", None)
         validate_row_limits(
             slot_rows,
             vocab_size=vocab_size,
-            max_tokens=getattr(self._args, "seq_length", None),
+            max_tokens=getattr(args, "seq_length", None),
         )
         validate_score_centering_runtime(
             loss_fn,

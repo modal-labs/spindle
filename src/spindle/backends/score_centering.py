@@ -13,6 +13,10 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
+from spindle.stability.config import MAX_SAMPLING_MASK_SUPPORT_TOKENS
+
+MAX_HEAD_TAIL_SUPPORT_TOKENS = 128
+
 REPLAY_LOSSES = frozenset(
     {"mis", "score_centered", "score_centered_tis", "score_centered_mis"}
 )
@@ -90,6 +94,13 @@ def validate_support(inputs, labels, weights, *, centered, head_tail=False):
         raise ValueError("sampling_mask_logprobs must align with support IDs")
     trained = np.asarray(weights) != 0
     lengths = np.diff(offsets)
+    max_width = (
+        MAX_HEAD_TAIL_SUPPORT_TOKENS if head_tail else MAX_SAMPLING_MASK_SUPPORT_TOKENS
+    )
+    if lengths.size and int(lengths.max()) > max_width:
+        raise ValueError(
+            f"sampling support width {int(lengths.max())} exceeds limit {max_width}"
+        )
     if np.any(trained & (lengths == 0)):
         raise ValueError("every trained target must have a recorded support")
     sampled = np.asarray(inputs["logprobs"].to_numpy()).reshape(-1)

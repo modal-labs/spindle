@@ -2,6 +2,7 @@
 
 import math
 
+import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
@@ -15,7 +16,7 @@ from spindle.backends.megatron_runtime.common.forward_backward import (
     pack_microbatches,
     pad_microbatches,
 )
-from spindle.backends.score_centering import replay_logprobs
+from spindle.backends.score_centering import replay_logprobs, validate_support
 from spindle.backends.miles_runtime.data import prepare_batch
 
 
@@ -224,3 +225,28 @@ def test_exact_support_tis_zero_prob_candidate_stays_finite(target: int) -> None
     assert torch.isfinite(diagnostics["entropy"]).all()
     loss.backward()
     assert torch.isfinite(logits.grad[:, 0]).all()
+
+
+@pytest.mark.parametrize(
+    ("head_tail", "width"),
+    [(True, 129), (False, 4097)],
+)
+def test_validate_support_rejects_oversized_support_width(
+    head_tail: bool, width: int
+) -> None:
+    ids = list(range(width))
+    logq = [-math.log(width)] * width
+    inputs = {
+        "logprobs": TensorData(data=[-math.log(width)], dtype="float32", shape=[1]),
+        "sampling_mask_ids": TensorData(data=ids, dtype="int64", shape=[width]),
+        "sampling_mask_offsets": TensorData(data=[0, width], dtype="int64", shape=[2]),
+        "sampling_mask_logprobs": TensorData(data=logq, dtype="float32", shape=[width]),
+    }
+    with pytest.raises(ValueError, match="exceeds limit"):
+        validate_support(
+            inputs,
+            labels=np.array([0], dtype=np.int64),
+            weights=np.array([1.0], dtype=np.float32),
+            centered=True,
+            head_tail=head_tail,
+        )
