@@ -2,6 +2,13 @@
 
 Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [semantic versioning](https://semver.org/). Before 1.0, a minor release (0.x.0) can change config defaults or deployment behavior; a patch release (0.x.y) only fixes bugs. Each release is tagged `vX.Y.Z` and published as a GitHub Release.
 
+## Unreleased
+
+### Fixed
+
+- Miles `score_centered` and `mis` losses reconstruct zigzag-sharded rollout log probabilities under all-gather context parallelism, and Miles clears loss masks on data-parallel and sequence-alignment padding tokens so DRO does not train on synthetic tokens.
+- LoRA sampler containers now run a background health watchdog against SGLang's `/health` endpoint and retire replicas after four consecutive failed probes, and sampler child supervisors retire the container when either process exits unexpectedly.
+
 ## 0.1.10 - 2026-12-03
 
 A Spindle server now serves Tinker's OpenAI-compatible API, so a stock OpenAI client can sample base models and saved checkpoints. Named sampling checkpoints open from a fresh deployment, sampling requests reach the samplers sooner, and the Beam recipe trains at 64K context.
@@ -26,7 +33,6 @@ A Spindle server now serves Tinker's OpenAI-compatible API, so a stock OpenAI cl
 
 ### Fixed
 
-- LoRA sampler containers now run a background health watchdog against SGLang's `/health` endpoint and retire replicas after four consecutive failed probes, and sampler child supervisors retire the container when either process exits unexpectedly.
 - Named sampling checkpoints persist their metadata only on the configured bulletin volume, rather than duplicating it in the artifacts Dict. A fresh deployment using that volume can open their Tinker paths without the original artifacts Dict or trainer session.
 - Megatron full fine-tuning and Miles trainers return the same log-probs for repeated forwards of a packed batch on B200 and B300. A Triton miscompile in a flash-linear-attention kernel made them differ by up to 0.3 in probability. Existing deployments pick up the fix with `spindle deploy --refresh-trainer <config>`.
 - DeepSeek-V4.1-Flash DSPARK samplers no longer fail when a prompt-scoring request shares a speculative verify batch with a sampling request.

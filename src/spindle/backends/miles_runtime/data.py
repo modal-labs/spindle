@@ -41,6 +41,7 @@ def pad_slot_rows(
         "tokens": last["tokens"][:2],
         "target_len": 1,
         "target_tokens": last["tokens"][1:2],
+        "padding": True,
     }
     for key in ("weights", "advantages", "sampling_logprobs"):
         if key in last:
@@ -103,6 +104,7 @@ def _align_row(row: dict[str, Any], multiple: int) -> None:
     pad = -len(row["tokens"]) % multiple
     if pad == 0:
         return
+    row.setdefault("unpadded_target_len", int(row["target_len"]))
     filler = row["tokens"][-1]
     row["tokens"] = np.concatenate([row["tokens"], np.full(pad, filler)])
     targets = row["target_tokens"]
