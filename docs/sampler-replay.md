@@ -44,7 +44,7 @@ Score centering (`score_centered`, `score_centered_tis`, `score_centered_mis`)
 supports two sampling regimes without altering `SamplingParams`:
 
 - **Unfiltered (`top_k == -1`, `top_p == 1.0`, `temperature >= 1e-6`)**: captures
-  each token's top-128 behavior probabilities and chosen-token logprob
+  each token's top-32 behavior probabilities and chosen-token logprob
   (`sampling_probabilities_mode="top_k"`), stores `format_version=3`
   (`sampling_mask_partial=True`), and trains with head+tail score centering
   (`loss_fn_config["head_tail"] = 1.0`) via Miles's `score_centering` module.
