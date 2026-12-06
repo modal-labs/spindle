@@ -444,7 +444,7 @@ def test_pad_slot_rows_adds_zero_weight_rows() -> None:
     assert len(padded) == 12
     assert padded[-1] == (
         0,
-        {"tokens": [1, 2], "target_len": 1, "target_tokens": [2]},
+        {"tokens": [1, 2], "target_len": 1, "target_tokens": [2], "padding": True},
     )
 
     rows = tuple((0, {"tokens": [1, 2], "target_len": 1}) for _ in range(3))
@@ -474,6 +474,7 @@ def test_backend_pads_dp_ragged_batches(tmp_path) -> None:
         "tokens": [1, 2],
         "target_len": 1,
         "target_tokens": [2],
+        "padding": True,
         "weights": [0.0],
     }
 
