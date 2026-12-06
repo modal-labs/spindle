@@ -8,8 +8,11 @@ and leaves each rank's local gradient unchanged.
 
 from __future__ import annotations
 
+import importlib.util
 import math
+import sys
 from argparse import Namespace
+from collections.abc import Mapping
 from functools import partial
 from inspect import signature
 from typing import TYPE_CHECKING, Any
@@ -30,6 +33,34 @@ if TYPE_CHECKING:
     from miles.utils.ft_utils.process_group_utils import GroupInfo
 
 _HEAD_TAIL_DEFAULT_CHUNK_TOKENS = 2048
+_MILES_SCORE_CENTERING_MODULE = "miles.backends.training_utils.loss.hub.score_centering"
+
+
+def _has_miles_score_centering() -> bool:
+    if _MILES_SCORE_CENTERING_MODULE in sys.modules:
+        return True
+    try:
+        return importlib.util.find_spec(_MILES_SCORE_CENTERING_MODULE) is not None
+    except ModuleNotFoundError:
+        return False
+
+
+def validate_score_centering_runtime(
+    loss_fn: str,
+    loss_fn_config: Mapping[str, float],
+    *,
+    vocab_size: int | None,
+) -> None:
+    """Fail fast on the driver before dispatching unsupported replay calls to GPU workers."""
+    if loss_fn not in REPLAY_LOSSES:
+        return
+    if vocab_size is None:
+        raise ValueError("replay losses require a resolved model vocabulary size")
+    if is_head_tail(loss_fn_config) and not _has_miles_score_centering():
+        raise ValueError(
+            "head_tail score centering requires a Miles build with "
+            f"{_MILES_SCORE_CENTERING_MODULE}"
+        )
 
 
 def _head_tail_loss_chunk(
@@ -81,7 +112,11 @@ def _head_tail_loss_chunk(
         head_ids[rows, cols] = ids[source]
         head_logq[rows, cols] = mask_logprobs[source]
 
-    target_ids = torch.where(lengths > 0, labels.reshape(-1), -1)
+    flat_labels = labels.reshape(-1)
+    valid_target = (lengths > 0) & (flat_labels >= 0)
+    if args.vocab_size is not None:
+        valid_target = valid_target & (flat_labels < args.vocab_size)
+    target_ids = torch.where(valid_target, flat_labels, -1)
     all_ids = torch.cat((target_ids.unsqueeze(-1), head_ids), dim=-1)
     raw_chunk = getattr(args, "log_probs_chunk_size", -1)
     chunk_size = raw_chunk if raw_chunk > 0 else _HEAD_TAIL_DEFAULT_CHUNK_TOKENS

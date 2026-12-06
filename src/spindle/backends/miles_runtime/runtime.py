@@ -27,7 +27,12 @@ from spindle.startup_timing import BACKEND_COMPONENT, timeline
 from . import nemotron_h_omni
 from .native_checkpoint import materialize_adapter
 from .out_of_memory import OUT_OF_MEMORY
-from .replay_data import install_bridge_replay, validate_routed_experts
+from .replay_data import (
+    install_bridge_replay,
+    validate_routed_experts,
+    validate_row_limits,
+)
+from .score_centering import validate_score_centering_runtime
 from .volumes import checkpoint_volume_path, sync_checkpoint_volume
 
 # CPU-side data helpers can be imported without the optional GPU runtime.
@@ -188,6 +193,17 @@ class MilesRuntime:
         loss_fn_config: dict[str, float],
         forward_only: bool,
     ) -> list[dict[str, Any]]:
+        vocab_size = getattr(self._args, "vocab_size", None)
+        validate_row_limits(
+            slot_rows,
+            vocab_size=vocab_size,
+            max_tokens=getattr(self._args, "seq_length", None),
+        )
+        validate_score_centering_runtime(
+            loss_fn,
+            loss_fn_config,
+            vocab_size=vocab_size,
+        )
         if any("routed_experts" in row for _, row in slot_rows):
             validate_routed_experts(
                 slot_rows,
