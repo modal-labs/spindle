@@ -1,8 +1,8 @@
-from spindle.configs.beam_501b_a23b_lora_5k import Config as Parent
+from spindle.configs.beam_501b_a23b_lora_64k import Config as Parent
 
 
 class Config(Parent):
-    name = "prod-beam-501b-a23b-lora-5k"
+    name = "prod-beam-501b-a23b-lora-64k"
     overrides = {
         "platform.frontend": "prod",
         "platform.url_label": "prod",

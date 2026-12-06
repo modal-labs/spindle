@@ -14,13 +14,14 @@ import httpx
 import modal
 import uvicorn
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from stitch.types import VersionConstraint, VersionRef
 
 from spindle.startup_timing import timeline
 
 from .bulletin import SnapshotBulletin, SnapshotNotFound
 from .request_replay import RequestReplay
+from .streaming import ClosingStreamingResponse
 
 
 ABORT_TIMEOUT_SECONDS = 2.0
@@ -180,11 +181,17 @@ def create_app(
         work = app.state.request_work.get(rid)
         if work is None:
             sampling = payload.get("sampling_params") or {}
+            prompt = payload.get("input_ids", payload.get("prompt"))
             app.state.request_work[rid] = dict(
                 rid=rid,
                 adapter=adapter,
-                prefill_tokens=len(payload.get("input_ids", ())),
-                decode_tokens=sampling.get("max_new_tokens", 1),
+                prefill_tokens=len(prompt) if isinstance(prompt, list) else 0,
+                decode_tokens=sampling.get(
+                    "max_new_tokens",
+                    payload.get("max_tokens")
+                    or payload.get("max_completion_tokens")
+                    or 1,
+                ),
             )
         else:
             work["adapter"] = adapter
@@ -195,33 +202,41 @@ def create_app(
         try:
             return await generate_response(payload)
         finally:
-            if isinstance(rid, str):
-                app.state.routing_requests.pop(rid, None)
-                app.state.request_work.pop(rid, None)
+            forget_request(rid)
 
-    async def generate_response(payload: dict) -> Response:
+    def forget_request(rid) -> None:
+        if isinstance(rid, str):
+            app.state.routing_requests.pop(rid, None)
+            app.state.request_work.pop(rid, None)
+
+    async def resolve_adapter(payload: dict) -> int | Response | None:
         run_id = payload.pop("weight_run_id", None)
         constraint = VersionConstraint.from_payload(payload)
         payload.pop("weight_version", None)
-        served_version = None
-        if run_id is not None:
-            try:
-                ref, registration_error = await _prepare_adapter(
-                    app, bulletin, str(run_id), constraint
-                )
-                if registration_error is not None:
-                    return Response(
-                        content=registration_error.content,
-                        status_code=registration_error.status_code,
-                        media_type=registration_error.headers.get("content-type"),
-                    )
-                payload["lora_path"] = ref.identity
-                served_version = ref.version
-            except (SnapshotNotFound, ValueError) as exc:
-                return JSONResponse(
-                    {"error": f"adapter version is not ready: {exc}"},
-                    status_code=409,
-                )
+        if run_id is None:
+            return None
+        try:
+            ref, registration_error = await _prepare_adapter(
+                app, bulletin, str(run_id), constraint
+            )
+        except (SnapshotNotFound, ValueError) as exc:
+            return JSONResponse(
+                {"error": f"adapter version is not ready: {exc}"},
+                status_code=409,
+            )
+        if registration_error is not None:
+            return Response(
+                content=registration_error.content,
+                status_code=registration_error.status_code,
+                media_type=registration_error.headers.get("content-type"),
+            )
+        payload["lora_path"] = ref.identity
+        return ref.version
+
+    async def generate_response(payload: dict) -> Response:
+        served_version = await resolve_adapter(payload)
+        if isinstance(served_version, Response):
+            return served_version
 
         remember_request(payload, payload.get("lora_path", "base"))
         response = await _post_generate(app.state.client, payload)
@@ -238,6 +253,70 @@ def create_app(
             metadata["weight_version_start"] = served_version
             metadata["weight_version_end"] = served_version
         return JSONResponse(body, status_code=response.status_code)
+
+    @app.post("/tokenize")
+    async def tokenize(request: Request) -> Response:
+        response = await app.state.client.post(
+            "/tokenize",
+            content=await request.body(),
+            headers={"content-type": "application/json"},
+        )
+        return Response(
+            content=response.content,
+            status_code=response.status_code,
+            media_type=response.headers.get("content-type"),
+        )
+
+    @app.post("/v1/chat/completions")
+    @app.post("/v1/completions")
+    async def openai(request: Request) -> Response:
+        payload = await request.json()
+        payload["rid"] = f"spindle-{uuid.uuid4().hex}"
+        path = request.url.path
+        if payload.get("stream"):
+            response = await openai_response(path, payload)
+        else:
+            response = await app.state.request_replay.run(
+                object(),
+                b"",
+                lambda: openai_response(path, payload),
+                request.is_disconnected,
+            )
+            if response is None:
+                response = Response(status_code=499)
+        response.headers["x-spindle-replica"] = os.environ.get("MODAL_TASK_ID", "local")
+        return response
+
+    async def openai_response(path: str, payload: dict) -> Response:
+        rid = payload["rid"]
+        error = await resolve_adapter(payload)
+        if isinstance(error, Response):
+            return error
+        remember_request(payload, payload.get("lora_path", "base"))
+        client = app.state.client
+        upstream = None
+        streaming = False
+        try:
+            upstream = await client.send(
+                client.build_request("POST", path, json=payload), stream=True
+            )
+            media_type = upstream.headers.get("content-type")
+            if (media_type or "").startswith("text/event-stream"):
+                streaming = True
+                return _relay(client, upstream, rid, forget_request)
+            return Response(
+                content=await upstream.aread(),
+                status_code=upstream.status_code,
+                media_type=media_type,
+            )
+        except asyncio.CancelledError:
+            await _abort(client, rid)
+            raise
+        finally:
+            if not streaming:
+                if upstream is not None:
+                    await upstream.aclose()
+                forget_request(rid)
 
     return app
 
@@ -323,6 +402,33 @@ async def _prepare_adapter(
     # Share only in-flight work. Later requests still resolve the latest version.
     # One disconnected request must not cancel registration for other callers.
     return await asyncio.shield(task)
+
+
+def _relay(
+    client: httpx.AsyncClient, upstream: httpx.Response, rid, forget
+) -> StreamingResponse:
+    finished = False
+
+    async def body():
+        nonlocal finished
+        async for chunk in upstream.aiter_raw():
+            yield chunk
+        finished = True
+
+    async def cleanup() -> None:
+        try:
+            await upstream.aclose()
+            if not finished:
+                await _abort(client, rid)
+        finally:
+            forget(rid)
+
+    return ClosingStreamingResponse(
+        body(),
+        cleanup=cleanup,
+        status_code=upstream.status_code,
+        media_type=upstream.headers.get("content-type"),
+    )
 
 
 async def _adapter_is_registered(

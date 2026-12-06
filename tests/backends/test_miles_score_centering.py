@@ -2,7 +2,10 @@
 
 import math
 from argparse import Namespace
+from collections.abc import Iterator, Sequence
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -17,7 +20,12 @@ from spindle.backends.miles_runtime.data import (
     prepare_batch,
 )
 from spindle.backends.miles_runtime.replay_data import add_replay_to_train_data
-from spindle.backends.miles_runtime.score_centering import install_losses, loss_function
+from spindle.backends.miles_runtime.runtime import _loss_mask
+from spindle.backends.miles_runtime.score_centering import (
+    _full_rollout_logprobs,
+    install_losses,
+    loss_function,
+)
 from tests.replay.test_hooks import miles as miles
 
 
@@ -46,7 +54,7 @@ def batch_from_rows(rows, loss="score_centered_mis"):
         "unconcat_tokens": [torch.tensor(row["tokens"]) for row in datums],
         "target_tokens": [row["target_tokens"] for row in datums],
         "loss_weights": [row["weights"] for row in datums],
-        "loss_masks": [[1] * row["target_len"] for row in datums],
+        "loss_masks": [_loss_mask(row) for row in datums],
         "advantages": [row["advantages"] for row in datums],
         "rollout_log_probs": [row["sampling_logprobs"] for row in datums],
         "total_lengths": [len(row["tokens"]) for row in datums],
@@ -238,6 +246,287 @@ def test_tensor_and_context_parallel_gradients_match_reference(
         distributed_check,
         args=(f"file://{tmp_path}/rendezvous", layout, pre_sliced),
         nprocs=4,
+    )
+
+
+def _multi_token_datum(length: int, seed: int) -> Datum:
+    rng = torch.Generator().manual_seed(seed)
+    input_tokens = torch.randint(0, 4, (length,), generator=rng).tolist()
+    targets = torch.randint(0, 4, (length,), generator=rng).tolist()
+    weights = [1.0 if i % 5 != 4 else 0.0 for i in range(length)]
+    advantages = (torch.randn(length, generator=rng) * 1.5).tolist()
+    mask_ids, mask_offsets, mask_logprobs, sampled_logprobs = [], [0], [], []
+    for i, target in enumerate(targets):
+        if weights[i] == 0.0:
+            sampled_logprobs.append(0.0)
+            mask_offsets.append(len(mask_ids))
+            continue
+        support = sorted({target, (target + 1) % 4, (target + 3) % 4})
+        raw = torch.randn(len(support), generator=rng)
+        logq = torch.log_softmax(raw, dim=0)
+        mask_ids.extend(support)
+        mask_logprobs.extend(logq.tolist())
+        mask_offsets.append(len(mask_ids))
+        sampled_logprobs.append(float(logq[support.index(target)]))
+    return Datum(
+        ModelInput.from_ints(input_tokens),
+        {
+            "target_tokens": tensor(targets, "int64"),
+            "weights": tensor(weights),
+            "advantages": tensor(advantages),
+            "logprobs": tensor(sampled_logprobs),
+            "sampling_mask_ids": tensor(mask_ids, "int64"),
+            "sampling_mask_offsets": tensor(mask_offsets, "int64"),
+            "sampling_mask_logprobs": tensor(mask_logprobs),
+        },
+    )
+
+
+def _miles_zigzag_slice(
+    values: torch.Tensor,
+    total_length: int,
+    response_length: int,
+    cp_rank: int,
+    cp_size: int,
+) -> torch.Tensor:
+    # Each rank owns one chunk from each end of the sequence.
+    chunk_size = math.ceil(total_length / (2 * cp_size))
+    logit_rows = torch.arange(total_length - response_length - 1, total_length - 1)
+    chunk_ids = logit_rows // chunk_size
+    return values[(chunk_ids == cp_rank) | (chunk_ids == 2 * cp_size - 1 - cp_rank)]
+
+
+def _allgather_cp_processors(
+    cp_rank: int, cp_size: int, cp_group: dist.ProcessGroup | None, piece_rows: int
+) -> SimpleNamespace:
+    cp = SimpleNamespace(size=cp_size, rank=cp_rank, group=cp_group)
+    tp = SimpleNamespace(size=1, rank=0, group=None)
+    global_start = cp_rank * piece_rows
+
+    def chunks(
+        logits: torch.Tensor, **kwargs: Any
+    ) -> Iterator[tuple[torch.Tensor, torch.Tensor, Sequence[int]]]:
+        seq_start = 0
+        for tokens, total_length, response_length in zip(
+            kwargs["unconcat_tokens"],
+            kwargs["total_lengths"],
+            kwargs["response_lengths"],
+            strict=True,
+        ):
+            logit_start = seq_start + total_length - response_length - 1
+            logit_end = seq_start + total_length - 1
+            start = max(logit_start, global_start)
+            end = min(logit_end, global_start + piece_rows)
+            if end <= start:
+                yield logits[0, 0:0], tokens[0:0], ()
+            else:
+                local_start = start - global_start
+                local_end = end - global_start
+                yield (
+                    logits[0, local_start:local_end],
+                    tokens[start + 1 - seq_start : end + 1 - seq_start],
+                    range(start - logit_start, end - logit_start),
+                )
+            seq_start += total_length
+
+    return SimpleNamespace(
+        get_parallel_state=lambda: SimpleNamespace(cp=cp, tp=tp),
+        _iter_response_chunks=chunks,
+    )
+
+
+def _allgather_cp_distributed_check(
+    rank: int, rendezvous: str, pre_sliced: bool
+) -> None:
+    cp_size = 4
+    dist.init_process_group(
+        "gloo", init_method=rendezvous, rank=rank, world_size=cp_size
+    )
+    try:
+        cases = [[1], [7], [511], [137, 255, 119]]
+        for case_idx, lengths in enumerate(cases):
+            items = tuple(
+                _multi_token_datum(length, seed=100 * case_idx + j + 1)
+                for j, length in enumerate(lengths)
+            )
+            for loss_name in ("mis", "score_centered", "score_centered_mis"):
+                request = ForwardBatch(
+                    (ForwardItem("a", items),),
+                    loss_name,
+                    {"sampling_temperature": 0.7},
+                )
+                prepared = prepare_batch(request, {"a": 0})
+                ref_batch = batch_from_rows(prepared.slot_rows, loss_name)
+                total_tokens = sum(ref_batch["total_lengths"])
+                padded_tokens = ((total_tokens + 127) // 128) * 128
+                piece_rows = padded_tokens // cp_size
+                gen = torch.Generator().manual_seed(1000 + case_idx)
+                packed_logits = torch.randn(
+                    1, padded_tokens, 4, generator=gen, requires_grad=True
+                )
+
+                ref_slices = []
+                seq_start = 0
+                for total_length, response_length in zip(
+                    ref_batch["total_lengths"],
+                    ref_batch["response_lengths"],
+                    strict=True,
+                ):
+                    logit_start = seq_start + total_length - response_length - 1
+                    logit_end = seq_start + total_length - 1
+                    ref_slices.append(packed_logits[:, logit_start:logit_end, :])
+                    seq_start += total_length
+                ref_logits = torch.cat(ref_slices, dim=1)
+                ref_loss, ref_out = evaluate(ref_batch, ref_logits)
+                ref_loss.backward()
+
+                cp_batch = batch_from_rows(prepared.slot_rows, loss_name)
+                if pre_sliced:
+                    cp_batch["rollout_log_probs"] = [
+                        _miles_zigzag_slice(
+                            torch.as_tensor(values, dtype=torch.float32),
+                            total_length,
+                            response_length,
+                            rank,
+                            cp_size,
+                        )
+                        for values, total_length, response_length in zip(
+                            cp_batch["rollout_log_probs"],
+                            cp_batch["total_lengths"],
+                            cp_batch["response_lengths"],
+                            strict=True,
+                        )
+                    ]
+
+                local_logits = (
+                    packed_logits[:, rank * piece_rows : (rank + 1) * piece_rows, :]
+                    .detach()
+                    .clone()
+                    .requires_grad_()
+                )
+                proc = _allgather_cp_processors(
+                    rank, cp_size, dist.group.WORLD, piece_rows
+                )
+                args = Namespace(
+                    vocab_size=4,
+                    true_on_policy_mode=False,
+                    allgather_cp=True,
+                    qkv_format="thd",
+                )
+                loss, out = loss_function(
+                    args, cp_batch, local_logits, None, processors=proc
+                )
+                loss.backward()
+
+                torch.testing.assert_close(loss, ref_loss, rtol=1e-5, atol=1e-5)
+                torch.testing.assert_close(
+                    local_logits.grad,
+                    packed_logits.grad[
+                        :, rank * piece_rows : (rank + 1) * piece_rows, :
+                    ],
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+                for actual, expected in zip(
+                    out["per_datum"], ref_out["per_datum"], strict=True
+                ):
+                    torch.testing.assert_close(
+                        actual["loss"], expected["loss"], rtol=1e-5, atol=1e-5
+                    )
+                    torch.testing.assert_close(
+                        actual["logprobs"], expected["logprobs"], rtol=1e-5, atol=1e-5
+                    )
+                    assert actual["metrics"] == pytest.approx(
+                        expected["metrics"], rel=1e-5, abs=1e-5
+                    )
+        if pre_sliced:
+            # A full response on just one rank must fail everywhere before gathering shards.
+            if rank == 0:
+                cp_batch["rollout_log_probs"][0] = ref_batch["rollout_log_probs"][0]
+            with pytest.raises(ValueError, match=r"rollout_log_probs\[0\]"):
+                loss_function(args, cp_batch, local_logits, None, processors=proc)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("pre_sliced", [True, False], ids=["zigzag", "full"])
+def test_allgather_cp_reconstructs_zigzag_rollout_logprobs(
+    tmp_path: Path, pre_sliced: bool
+) -> None:
+    mp.spawn(
+        _allgather_cp_distributed_check,
+        args=(f"file://{tmp_path}/rendezvous", pre_sliced),
+        nprocs=4,
+    )
+
+
+def _malformed_rollout_metadata_check(rank: int, rendezvous: str) -> None:
+    cp_size = 2
+    dist.init_process_group(
+        "gloo", init_method=rendezvous, rank=rank, world_size=cp_size
+    )
+    try:
+        cp = SimpleNamespace(size=cp_size, rank=rank, group=dist.group.WORLD)
+        args = Namespace(qkv_format="thd")
+        device = torch.device("cpu")
+
+        # Empty batch on every rank returns cleanly.
+        empty = {"response_lengths": [], "total_lengths": [], "rollout_log_probs": []}
+        assert _full_rollout_logprobs(args, empty, cp=cp, device=device) == []
+
+        one_row = {
+            "response_lengths": [4],
+            "total_lengths": [5],
+            "rollout_log_probs": [torch.zeros(4)],
+        }
+        two_rows = {
+            "response_lengths": [4, 4],
+            "total_lengths": [5, 5],
+            "rollout_log_probs": [torch.zeros(4), torch.zeros(4)],
+        }
+        malformed_batches = [
+            # Empty on rank 0 while rank 1 has data.
+            (empty if rank == 0 else one_row, "matching rollout_log_probs metadata"),
+            # Missing rollout_log_probs entry on rank 0 (would fail strict zip).
+            (
+                {**two_rows, "rollout_log_probs": [torch.zeros(4)]}
+                if rank == 0
+                else two_rows,
+                "matching rollout_log_probs metadata",
+            ),
+            # Missing total_lengths entry on rank 0.
+            (
+                {**two_rows, "total_lengths": [5]} if rank == 0 else two_rows,
+                "matching rollout_log_probs metadata",
+            ),
+            # Different non-empty row counts across ranks.
+            (one_row if rank == 0 else two_rows, "matching rollout_log_probs metadata"),
+            # Same row count, mismatched response_lengths[0] across ranks.
+            (
+                {
+                    "response_lengths": [6],
+                    "total_lengths": [7],
+                    "rollout_log_probs": [torch.zeros(6)],
+                }
+                if rank == 0
+                else one_row,
+                r"response_lengths\[0\]",
+            ),
+        ]
+        for batch, pattern in malformed_batches:
+            with pytest.raises(ValueError, match=pattern):
+                _full_rollout_logprobs(args, batch, cp=cp, device=device)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_full_rollout_logprobs_rejects_malformed_ranks_collectively(
+    tmp_path: Path,
+) -> None:
+    mp.spawn(
+        _malformed_rollout_metadata_check,
+        args=(f"file://{tmp_path}/rendezvous",),
+        nprocs=2,
     )
 
 
