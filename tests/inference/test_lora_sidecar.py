@@ -4,6 +4,7 @@ import json
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from starlette.requests import ClientDisconnect
 from stitch.types import VersionRef
 
 from spindle.inference.bulletin import SnapshotBulletin
@@ -721,3 +722,111 @@ def test_exact_version_refreshes_only_when_snapshot_is_missing(tmp_path):
             assert response.status_code == 200
             assert response.json()["meta_info"]["weight_version_start"] == 21
     assert refreshes == [True]
+
+
+def test_openai_routes_resolve_the_adapter_and_stream_through(tmp_path) -> None:
+    bulletin = _publish(tmp_path, 3)
+    adapter = VersionRef("model-a", 3)
+    forwarded = []
+
+    def upstream(request):
+        payload = json.loads(request.content)
+        if request.url.path == "/load_lora_adapter":
+            return httpx.Response(200, json={"success": True})
+        forwarded.append((request.url.path, payload))
+        if payload.get("stream"):
+
+            async def events():
+                yield b'data: {"choices": []}\n\n'
+                yield b"data: [DONE]\n\n"
+
+            return httpx.Response(
+                200, content=events(), headers={"content-type": "text/event-stream"}
+            )
+        return httpx.Response(200, json={"choices": [{"text": "ok"}]})
+
+    app = create_app(bulletin, "http://sglang", transport=httpx.MockTransport(upstream))
+    request = {
+        "model": "default",
+        "weight_run_id": "model-a",
+        "weight_version": {"exact_version": 3, "min_version": None},
+    }
+    with TestClient(app) as client:
+        completed = client.post("/v1/completions", json={**request, "prompt": "Hi"})
+        streamed = client.post(
+            "/v1/chat/completions",
+            json={
+                **request,
+                "messages": [{"role": "user", "content": "Hi"}],
+                "stream": True,
+            },
+        )
+        assert client.get("/routing-state").json()["active"] == 0
+
+    assert completed.json() == {"choices": [{"text": "ok"}]}
+    assert streamed.text == 'data: {"choices": []}\n\ndata: [DONE]\n\n'
+    assert [path for path, _ in forwarded] == [
+        "/v1/completions",
+        "/v1/chat/completions",
+    ]
+    for _, payload in forwarded:
+        assert payload["lora_path"] == adapter.identity
+        assert payload["rid"].startswith("spindle-")
+        assert "weight_run_id" not in payload
+        assert "weight_version" not in payload
+
+
+def test_openai_stream_left_before_it_starts_aborts_the_generation(tmp_path) -> None:
+    async def scenario():
+        aborted = []
+
+        async def events():
+            yield b"data: {}\n\n"
+            await asyncio.Event().wait()
+
+        def upstream(request):
+            if request.url.path == "/abort_request":
+                aborted.append(json.loads(request.content)["rid"])
+                return httpx.Response(200, json={})
+            return httpx.Response(
+                200, content=events(), headers={"content-type": "text/event-stream"}
+            )
+
+        app = create_app(
+            SnapshotBulletin(tmp_path / "bulletin"),
+            "http://sglang",
+            transport=httpx.MockTransport(upstream),
+        )
+        body = json.dumps({"messages": [], "stream": True}).encode()
+        messages = [{"type": "http.request", "body": body, "more_body": False}]
+
+        async def receive():
+            if messages:
+                return messages.pop()
+            await asyncio.Event().wait()
+
+        async def send(message):
+            if message["type"] == "http.response.start":
+                raise OSError("client disconnected")
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/v1/chat/completions",
+            "raw_path": b"/v1/chat/completions",
+            "query_string": b"",
+            "root_path": "",
+            "headers": [(b"content-type", b"application/json")],
+            "client": ("client", 1),
+            "server": ("sidecar", 8000),
+        }
+        async with app.router.lifespan_context(app):
+            with pytest.raises(ClientDisconnect):
+                await app(scope, receive, send)
+            assert app.state.routing_requests == {}
+        assert len(aborted) == 1 and aborted[0].startswith("spindle-")
+
+    asyncio.run(scenario())

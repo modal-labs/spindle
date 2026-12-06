@@ -178,7 +178,7 @@ def meter_sample(
     *,
     app_name: str,
     base_model: str,
-    session_id: str,
+    session_id: str | None,
     stats: Mapping[str, Any],
 ) -> None:
     prefill = int(stats.get("prefill_tokens") or 0)

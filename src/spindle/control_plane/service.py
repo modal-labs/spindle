@@ -7,7 +7,7 @@ import time
 import uuid
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import PurePosixPath
@@ -188,6 +188,19 @@ class ModelCreation:
     model: ModelRecord
     request_id: str
     created: bool
+
+
+@dataclass(frozen=True)
+class SamplerTarget:
+    base_model: str
+    engine_definition_id: str | None = None
+    model_path: str | None = None
+    model_id: str | None = None
+    publish_version: int | None = None
+    latest: bool = False
+    export_seq_id: int | None = None
+    expires_at: float | None = None
+    telemetry_tags: dict[str, str] = field(default_factory=dict)
 
 
 class ControlPlane:
@@ -662,62 +675,33 @@ class ControlPlane:
                 )
                 await self._ensure_sampling_pool(session)
                 return session
-        model_id = None
-        publish_version = None
-        export_seq_id = None
-        expires_at = None
-        latest = False
-        telemetry_tags = {}
-        if model_path is not None:
-            artifact = await self.get_sampler_artifact(model_path)
-            telemetry_tags = artifact.telemetry_tags
-            if base_model is not None and base_model != artifact.base_model:
-                raise ValueError("base_model does not match model_path")
-            if (
-                engine_definition_id is not None
-                and artifact.engine_definition_id is not None
-                and engine_definition_id != artifact.engine_definition_id
-            ):
-                raise ValueError("engine_definition_id does not match model_path")
-            base_model = artifact.base_model
-            engine_definition_id = artifact.engine_definition_id or engine_definition_id
-            if (
-                definition_ids is not None
-                and engine_definition_id is not None
-                and engine_definition_id not in definition_ids
-            ):
-                raise ValueError(
-                    f"checkpoint definition {engine_definition_id} is not deployed"
-                )
-            model_id = artifact.model_id
-            publish_version = artifact.publish_version
-            export_seq_id = artifact.export_seq_id
-            expires_at = artifact.expires_at
-            latest = self._is_latest_sampler_path(model_path)
-            if model_path.endswith("/sampler_weights/latest"):
-                model_path = self._latest_sampler_model_path(
-                    artifact.model_id,
-                    artifact.publish_version,
-                )
-        if not base_model:
-            raise ValueError("base_model or model_path is required")
+        target = await self.resolve_sampler(
+            base_model=base_model,
+            model_path=model_path,
+            engine_definition_id=engine_definition_id,
+            definition_ids=definition_ids,
+        )
+        base_model = target.base_model
+        model_path = target.model_path
+        model_id = target.model_id
+        publish_version = target.publish_version
         sampling_session_id = self._sampling_session_id(
             session_id,
             sampling_session_seq_id,
         )
         session = SamplingSessionRecord(
-            telemetry_tags=telemetry_tags,
+            telemetry_tags=target.telemetry_tags,
             sampling_session_id=sampling_session_id,
             session_id=session_id,
             sampling_session_seq_id=sampling_session_seq_id,
             base_model=base_model,
-            engine_definition_id=engine_definition_id,
+            engine_definition_id=target.engine_definition_id,
             model_path=model_path,
             model_id=model_id,
             publish_version=publish_version,
-            latest=latest,
-            export_seq_id=export_seq_id,
-            expires_at=expires_at,
+            latest=target.latest,
+            export_seq_id=target.export_seq_id,
+            expires_at=target.expires_at,
             created_at=self.clock(),
         )
         anchor = SamplingSessionCreationRecord(
@@ -756,6 +740,54 @@ class ControlPlane:
             raise SequenceConflict(session_id, sampling_session_seq_id)
         await self._ensure_sampling_pool(persisted)
         return persisted
+
+    async def resolve_sampler(
+        self,
+        *,
+        base_model: str | None = None,
+        model_path: str | None = None,
+        engine_definition_id: str | None = None,
+        definition_ids: Collection[str] | None = None,
+    ) -> SamplerTarget:
+        if model_path is None:
+            if not base_model:
+                raise ValueError("base_model or model_path is required")
+            return SamplerTarget(base_model, engine_definition_id)
+        artifact = await self.get_sampler_artifact(model_path)
+        if base_model is not None and base_model != artifact.base_model:
+            raise ValueError("base_model does not match model_path")
+        if (
+            engine_definition_id is not None
+            and artifact.engine_definition_id is not None
+            and engine_definition_id != artifact.engine_definition_id
+        ):
+            raise ValueError("engine_definition_id does not match model_path")
+        engine_definition_id = artifact.engine_definition_id or engine_definition_id
+        if (
+            definition_ids is not None
+            and engine_definition_id is not None
+            and engine_definition_id not in definition_ids
+        ):
+            raise ValueError(
+                f"checkpoint definition {engine_definition_id} is not deployed"
+            )
+        latest = self._is_latest_sampler_path(model_path)
+        if model_path.endswith("/sampler_weights/latest"):
+            model_path = self._latest_sampler_model_path(
+                artifact.model_id,
+                artifact.publish_version,
+            )
+        return SamplerTarget(
+            base_model=artifact.base_model,
+            engine_definition_id=engine_definition_id,
+            model_path=model_path,
+            model_id=artifact.model_id,
+            publish_version=artifact.publish_version,
+            latest=latest,
+            export_seq_id=artifact.export_seq_id,
+            expires_at=artifact.expires_at,
+            telemetry_tags=artifact.telemetry_tags,
+        )
 
     async def get_sampler_artifact(
         self,
