@@ -7,7 +7,9 @@ import os
 import subprocess
 import sys
 import time
-from dataclasses import asdict
+from collections.abc import Awaitable, Callable
+from dataclasses import asdict, dataclass
+from typing import Any
 
 import httpx
 import modal
@@ -20,7 +22,7 @@ from spindle.control_plane.deployments import DeploymentRoutes, RegistryUnavaila
 from spindle.control_plane.keys import model_key, placement_key, trainer_demand_key
 from spindle.control_plane.queues import RECENT_WINDOW_S, prune_queue_events
 from spindle.control_plane.records import ModelRecord
-from spindle.inference.sampling import keepalive_transport, sample_task
+from spindle.inference.sampling import keepalive_transport, openai_task, sample_task
 from spindle.providers.contracts import (
     Parameterization,
     SamplingTask,
@@ -484,20 +486,65 @@ async def _ready_lora_pool(spec: LoraPoolSpec) -> str:
 async def execute_sample(task: dict) -> dict:
     stats: dict = {}
     with sample_trace(task, stats):
-        result = await _execute_sample(task, stats)
-    meter = sample_meter(APP_NAME)
-    if meter is not None:
-        try:
-            meter_sample(
-                meter,
-                app_name=stats["pool_app_name"],
-                base_model=str(task["base_model"]),
-                session_id=str(task["session_id"]),
-                stats=stats,
-            )
-        except Exception:  # noqa: BLE001 - usage must not fail a sample
-            logging.getLogger(__name__).warning("usage metering failed")
+        pool = await _sampler_pool(task, stats)
+        result = await sample_task(
+            task,
+            pool.gateway,
+            data_parallel_size=pool.data_parallel_size,
+            headers=proxy_auth_headers(),
+            client=_pool_http_client(),
+            context_length=pool.definition.max_context_length,
+            stop_token_ids_only=pool.stop_token_ids_only,
+            router=pool.router,
+            on_wait=pool.on_wait,
+            stats=stats,
+        )
+    _meter_sample(task, stats)
     return result
+
+
+@app.function(
+    image=sample_image,
+    min_containers=0,
+    timeout=60 * 60,
+    nonpreemptible=True,
+    secrets=[proxy_secret, modal.Secret.from_name(API_SECRET_NAME)],
+    volumes={USAGE_ROOT: usage_volume(APP_NAME)},
+)
+@modal.concurrent(max_inputs=128, target_inputs=16)
+async def execute_openai(task: dict):
+    stats: dict = {}
+    with sample_trace(task, stats):
+        pool = await _sampler_pool(task, stats)
+        if pool.stop_token_ids_only:
+            raise ValueError("this model's sampler runs without a tokenizer")
+        async for chunk in openai_task(
+            task,
+            pool.gateway,
+            client=_pool_http_client(),
+            headers=proxy_auth_headers(),
+            context_length=pool.definition.max_context_length,
+            on_wait=pool.on_wait,
+            stats=stats,
+        ):
+            yield chunk
+    _meter_sample(task, stats)
+
+
+def _meter_sample(task: dict, stats: dict) -> None:
+    meter = sample_meter(APP_NAME)
+    if meter is None:
+        return
+    try:
+        meter_sample(
+            meter,
+            app_name=stats["pool_app_name"],
+            base_model=str(task["base_model"]),
+            session_id=task["session_id"],
+            stats=stats,
+        )
+    except Exception:  # noqa: BLE001 - usage must not fail a sample
+        logging.getLogger(__name__).warning("usage metering failed")
 
 
 _pool_client: tuple[asyncio.AbstractEventLoop, httpx.AsyncClient] | None = None
@@ -521,7 +568,17 @@ def _pool_http_client() -> httpx.AsyncClient:
     return _pool_client[1]
 
 
-async def _execute_sample(task: dict, stats: dict) -> dict:
+@dataclass(frozen=True)
+class SamplerPool:
+    definition: Any
+    gateway: str
+    data_parallel_size: int
+    stop_token_ids_only: bool
+    on_wait: Callable[[], Awaitable[None]]
+    router: Any = None
+
+
+async def _sampler_pool(task: dict, stats: dict) -> SamplerPool:
     definition_id = str(task["engine_definition_id"])
     parameterization = await parameterization_for(definition_id)
     if parameterization not in {"full", "lora"}:
@@ -531,7 +588,7 @@ async def _execute_sample(task: dict, stats: dict) -> dict:
     rollout_tensor_parallel_size = definition.rollout_tensor_parallel_size
     if rollout_world_size % rollout_tensor_parallel_size:
         raise ValueError("rollout GPU count must be divisible by tensor parallel size")
-    rollout_data_parallel_size = rollout_world_size // rollout_tensor_parallel_size
+    data_parallel_size = rollout_world_size // rollout_tensor_parallel_size
     stop_token_ids_only = bool(definition.inference_settings.get("skip_tokenizer_init"))
     if task["model_id"] is None:
         await _ensure_weights_ready(definition_id)
@@ -563,17 +620,13 @@ async def _execute_sample(task: dict, stats: dict) -> dict:
             # is stable across redeployment of the same definition/revision.
             await _ready_lora_pool(spec)  # ty: ignore[invalid-argument-type]
 
-        return await sample_task(
-            task,
+        return SamplerPool(
+            definition,
             gateway,
-            data_parallel_size=rollout_data_parallel_size,
-            headers=proxy_auth_headers(),
-            client=_pool_http_client(),
-            context_length=definition.max_context_length,
-            stop_token_ids_only=stop_token_ids_only,
-            router=router,
-            on_wait=keep_pool_ready,
-            stats=stats,
+            data_parallel_size,
+            stop_token_ids_only,
+            keep_pool_ready,
+            router,
         )
     spec = (
         FFTPoolSpec.base(definition_id, APP_NAME)
@@ -594,16 +647,12 @@ async def _execute_sample(task: dict, stats: dict) -> dict:
         await ensure_fft_pool.remote.aio(spec.as_dict())
     await _touch_fft_pool(spec)
     stats["pool_app_name"] = spec.app_name
-    return await sample_task(
-        task,
+    return SamplerPool(
+        definition,
         await pool_gateway(spec),
-        data_parallel_size=rollout_data_parallel_size,
-        headers=proxy_auth_headers(),
-        client=_pool_http_client(),
-        on_wait=lambda: _touch_fft_pool(spec),
-        context_length=definition.max_context_length,
-        stop_token_ids_only=stop_token_ids_only,
-        stats=stats,
+        data_parallel_size,
+        stop_token_ids_only,
+        lambda: _touch_fft_pool(spec),
     )
 
 
@@ -886,6 +935,7 @@ def server():
         deploy_apps=_start_app_deploy,
         stop_apps=_stop_apps,
         usage_sink=usage_sink(APP_NAME),
+        openai_sample=execute_openai.remote_gen.aio,
     )
 
 

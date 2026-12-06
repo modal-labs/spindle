@@ -839,3 +839,75 @@ def test_versioned_sessions_route_by_their_session_version(latest) -> None:
         else {"min_version": None, "exact_version": 7}
     )
     assert router.bodies[0]["weight_version"] == expected
+
+
+def openai_run(route: str, body: dict, handle, **kwargs) -> tuple[list, dict]:
+    stats = {}
+
+    async def run():
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+        chunks = [
+            chunk
+            async for chunk in sampling.openai_task(
+                {
+                    "model_id": "model-a",
+                    "publish_version": 7,
+                    "latest": False,
+                    "payload": {"route": route, "body": body},
+                },
+                "http://rollout",
+                client=client,
+                stats=stats,
+                **kwargs,
+            )
+        ]
+        await client.aclose()
+        return chunks
+
+    with patch("spindle.inference.sampling.asyncio.sleep", AsyncMock()):
+        return asyncio.run(run()), stats
+
+
+def test_openai_request_pins_the_checkpoint_and_retries_until_it_loads() -> None:
+    model = "tinker://run:train:0/sampler_weights/step-7"
+    sent = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/tokenize":
+            assert json.loads(request.content) == {"prompt": "Hi"}
+            return httpx.Response(200, json={"count": 3})
+        sent.append(json.loads(request.content))
+        if len(sent) == 1:
+            return httpx.Response(409, json={"error": "adapter version is not ready"})
+        usage = {"prompt_tokens": 3, "completion_tokens": 1}
+        return httpx.Response(200, json={"model": "default", "usage": usage})
+
+    chunks, stats = openai_run(
+        "completions", {"model": model, "prompt": "Hi"}, handle, context_length=16
+    )
+
+    assert chunks[0]["status"] == 200
+    assert json.loads(chunks[1])["model"] == model
+    assert stats["prefill_tokens"] == 3 and stats["generated_tokens"] == 1
+    assert len(sent) == 2
+    assert sent[1]["model"] == "default"
+    assert sent[1]["max_tokens"] == 12
+    assert sent[1]["weight_run_id"] == "model-a"
+    assert sent[1]["weight_version"] == {"min_version": None, "exact_version": 7}
+
+
+def test_openai_engine_errors_return_without_retrying() -> None:
+    calls = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(500, json={"message": "template failed"})
+
+    chunks, _ = openai_run(
+        "chat/completions",
+        {"model": "Qwen/Qwen3-8B", "messages": [{"role": "user", "content": "Hi"}]},
+        handle,
+    )
+
+    assert calls == ["/v1/chat/completions"]
+    assert chunks[0]["status"] == 500
