@@ -161,6 +161,29 @@ def replay_row(
     return row
 
 
+def validate_row_limits(
+    slot_rows, *, vocab_size: int | None, max_tokens: int | None
+) -> None:
+    """Check token IDs and datum length before dispatching to any GPU rank."""
+    for _, row in slot_rows:
+        tokens = row.get("target_len", 0)
+        if max_tokens is not None and tokens > max_tokens:
+            raise ValueError(
+                f"a datum has {tokens} tokens; this deployment trains "
+                f"at most {max_tokens} per datum"
+            )
+        if vocab_size is None:
+            continue
+        for name in ("target_tokens", "tokens", "sampling_mask_ids"):
+            values = np.asarray(row.get(name, ()))
+            if values.size and (values.min() < 0 or values.max() >= vocab_size):
+                field = "model_input" if name == "tokens" else name
+                raise ValueError(
+                    f"{field} token IDs must be below the model's vocabulary size "
+                    f"({vocab_size})"
+                )
+
+
 def validate_routed_experts(
     slot_rows, *, num_layers: int, num_experts: int | None, topk: int, moe_layer_freq=1
 ) -> None:

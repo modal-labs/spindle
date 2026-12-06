@@ -121,7 +121,9 @@ class RecipeStabilityConfig(BaseModel):
     sampling_mask: StabilityFieldPolicy = "off"
     sampling_probabilities: StabilityFieldPolicy = "off"
     sampling_probabilities_mode: RecipeSamplingProbabilitiesMode = "auto"
-    sampling_mask_top_k: int | None = Field(default=None, ge=1)
+    sampling_mask_top_k: int | None = Field(
+        default=None, ge=1, le=MAX_SAMPLING_MASK_SUPPORT_TOKENS
+    )
     ttl_seconds: int = Field(default=DEFAULT_CAPTURE_TTL_SECONDS, ge=1)
 
     @model_validator(mode="after")
@@ -261,26 +263,46 @@ def _resolve_probabilities_mode(
         return "top_k"
 
     if requested_mode == "support":
-        if sampling_params is not None and policy_mask_top_k is None:
-            _, _, _, has_bounded_support = sampling_filter_state(sampling_params)
-            if not has_bounded_support:
+        if sampling_params is not None:
+            _, _, top_k_int, has_bounded_support = sampling_filter_state(
+                sampling_params
+            )
+            if policy_mask_top_k is None and not has_bounded_support:
                 raise ValueError(
                     "sampling_probabilities_mode='support' requires greedy sampling "
-                    f"or bounded top_k (2..{MAX_SAMPLING_MASK_SUPPORT_TOKENS})"
+                    f"or bounded top_k (1..{MAX_SAMPLING_MASK_SUPPORT_TOKENS})"
+                )
+            if (
+                policy_mask_top_k is not None
+                and top_k_int is not None
+                and top_k_int > MAX_SAMPLING_MASK_SUPPORT_TOKENS
+            ):
+                raise ValueError(
+                    "sampling_probabilities_mode='support' requires greedy sampling "
+                    f"or bounded top_k (1..{MAX_SAMPLING_MASK_SUPPORT_TOKENS})"
                 )
         return "support"
 
     # requested_mode == "auto": use support when sampling_params are unavailable,
     # when the backend does not support head+tail, or when a legacy recipe sets
     # sampling_mask_top_k; otherwise top_k for unfiltered and support for bounded filtered.
-    if sampling_params is None or policy_mask_top_k is not None:
+    if sampling_params is None:
         return "support"
-    is_filtered, _, _, has_bounded_support = sampling_filter_state(sampling_params)
+    is_filtered, _, top_k_int, has_bounded_support = sampling_filter_state(
+        sampling_params
+    )
+    if policy_mask_top_k is not None:
+        if top_k_int is not None and top_k_int > MAX_SAMPLING_MASK_SUPPORT_TOKENS:
+            raise ValueError(
+                "sampling_probabilities_mode='support' requires greedy sampling "
+                f"or bounded top_k (1..{MAX_SAMPLING_MASK_SUPPORT_TOKENS})"
+            )
+        return "support"
     if not supports_head_tail:
         if not has_bounded_support:
             raise ValueError(
                 "sampling_probabilities capture on non-Miles backends requires greedy "
-                f"sampling or bounded top_k (2..{MAX_SAMPLING_MASK_SUPPORT_TOKENS})"
+                f"sampling or bounded top_k (1..{MAX_SAMPLING_MASK_SUPPORT_TOKENS})"
             )
         return "support"
     if not is_filtered:
@@ -288,7 +310,7 @@ def _resolve_probabilities_mode(
     if not has_bounded_support:
         raise ValueError(
             "filtered sampling with sampling_probabilities capture requires greedy "
-            f"sampling or bounded top_k (2..{MAX_SAMPLING_MASK_SUPPORT_TOKENS}); "
+            f"sampling or bounded top_k (1..{MAX_SAMPLING_MASK_SUPPORT_TOKENS}); "
             "unfiltered sampling (top_k == -1, top_p == 1.0) uses head+tail top_k capture"
         )
     return "support"

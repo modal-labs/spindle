@@ -58,7 +58,11 @@ async def initialize_trainer(
 
 
 def replay_args(args: AllConfig) -> Namespace:
-    return Namespace(**(dict(args) | args.raw_megatron.base_args))
+    values = dict(args) | args.raw_megatron.base_args
+    config = load_hf_config(args.hf_checkpoint)
+    text_config = getattr(config, "text_config", None)
+    values["vocab_size"] = getattr(text_config or config, "vocab_size", None)
+    return Namespace(**values)
 
 
 class AdapterBridge:

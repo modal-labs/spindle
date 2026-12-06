@@ -354,6 +354,17 @@ def test_full_sdk_to_sidecar_to_capture_store_to_engine_roundtrip(
                 training.forward_backward(
                     [datum, explicit_datum], loss_fn="score_centered"
                 ).result()
+            # Same guard when explicit sampling_mask_ids appears on a datum that also has provenance spans.
+            explicit_with_prov = explicit_datum.with_provenance(
+                model_input=datum.model_input_spans,
+                loss_fn_inputs=datum.loss_fn_input_spans,
+            )
+            with pytest.raises(
+                tinker.RequestFailedError, match="cannot mix explicit sampling_mask"
+            ):
+                training.forward_backward(
+                    [datum, explicit_with_prov], loss_fn="score_centered"
+                ).result()
         else:
             with pytest.raises(
                 tinker.RequestFailedError,

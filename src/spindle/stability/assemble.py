@@ -148,10 +148,10 @@ def assemble_payload(
     partial_modes: set[bool] = set()
     has_explicit_mask = False
     for datum in payload.data:
+        if "sampling_mask_ids" in datum.loss_fn_inputs:
+            has_explicit_mask = True
         model_spans, loss_spans = datum_provenance_spans(datum)
         if model_spans is None or loss_spans is None:
-            if "sampling_mask_ids" in datum.loss_fn_inputs:
-                has_explicit_mask = True
             new_data.append(datum)
             continue
         assembled_datum, datum_temps, datum_partial = _assemble_datum(

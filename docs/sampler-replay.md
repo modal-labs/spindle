@@ -50,7 +50,7 @@ supports two sampling regimes without altering `SamplingParams`:
   (`loss_fn_config["head_tail"] = 1.0`) via Miles's `score_centering` module.
 - **Filtered (`top_k >= 1` or `top_p < 1.0` or greedy `temperature < 1e-6`)**:
   captures the exact realized support (`sampling_probabilities_mode="support"`)
-  and requires greedy sampling or bounded `top_k` (`2..4096`). Filtered
+  and requires greedy sampling or bounded `top_k` (`1..4096`). Filtered
   sampling cannot use `sampling_probabilities_mode="top_k"` because head+tail
   normalizes over the full vocabulary.
 
@@ -60,6 +60,11 @@ unfiltered requests and `"support"` for bounded filtered requests, failing fast
 with HTTP 400 on unbounded `top_p < 1.0`. Complete and partial captures cannot
 be mixed in one `forward_backward` call, and `head_tail=1` is rejected on
 complete support captures.
+
+Default importance-sampling bounds are `mis_low=0.2, mis_high=5.0` for `mis` and
+`score_centered_mis` (override via `loss_fn_config`, e.g. `{"mis_low": 0.5,
+"mis_high": 5.0}` to match arXiv:2609.20807 Table 1) and `tis_clip=2.0` for
+`score_centered_tis`.
 
 | Recipe policy | Bare `record_stability_info=True` | `StabilityInfo(field=True)` | `StabilityInfo` field omitted (`None`) or `False` |
 | --- | --- | --- | --- |

@@ -21,8 +21,15 @@ from spindle.backends.miles_runtime.data import (
     pad_slot_rows,
     prepare_batch,
 )
-from spindle.backends.miles_runtime.replay_data import add_replay_to_train_data
-from spindle.backends.miles_runtime.score_centering import install_losses, loss_function
+from spindle.backends.miles_runtime.replay_data import (
+    add_replay_to_train_data,
+    validate_row_limits,
+)
+from spindle.backends.miles_runtime.score_centering import (
+    install_losses,
+    loss_function,
+    validate_score_centering_runtime,
+)
 from tests.replay.test_hooks import miles as miles
 
 
@@ -571,4 +578,121 @@ def test_miles_head_tail_cp_empty_rank_bf16_all_reduce(tmp_path: Path) -> None:
         args=((tmp_path / "rdv").as_uri(),),
         nprocs=2,
         join=True,
+    )
+
+
+def test_driver_validation_blocks_gpu_worker_crashes_and_handles_untrained_ignore_labels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1a: untrained token with recorded head and ignore label (-100) must not crash GPU loss.
+    _install_stub_miles_score_centering(monkeypatch)
+    batch = {
+        "loss_fn": "score_centered",
+        "loss_fn_config": {"sampling_temperature": 1.0, "head_tail": 1.0},
+        "unconcat_tokens": [torch.tensor([1, 2, 3], dtype=torch.long)],
+        "total_lengths": [3],
+        "response_lengths": [2],
+        "target_tokens": [torch.tensor([-100, 3], dtype=torch.long)],
+        "loss_weights": [torch.tensor([0.0, 1.0])],
+        "loss_masks": [torch.tensor([1.0, 1.0])],
+        "advantages": [torch.tensor([0.0, 1.0])],
+        "rollout_log_probs": [torch.tensor([0.0, math.log(0.1)])],
+        "rollout_sampling_mask_ids": [torch.tensor([0, 1, 0, 1], dtype=torch.long)],
+        "rollout_sampling_mask_offsets": [torch.tensor([0, 2, 4], dtype=torch.long)],
+        "rollout_sampling_mask_logprobs": [
+            torch.tensor([math.log(0.5), math.log(0.3), math.log(0.5), math.log(0.3)])
+        ],
+        "sample_indices": [0],
+    }
+    logits = torch.randn((1, 2, 4), requires_grad=True)
+    loss, _ = evaluate(batch, logits)
+    loss.backward()
+    assert torch.isfinite(loss) and torch.isfinite(logits.grad).all()
+
+    # 1b & 1d: out-of-vocab target_tokens and sampling_mask_ids are rejected on the driver.
+    with pytest.raises(ValueError, match="target_tokens token IDs must be below"):
+        validate_row_limits(
+            [(0, {"target_len": 1, "tokens": [1], "target_tokens": [4]})],
+            vocab_size=4,
+            max_tokens=16,
+        )
+    with pytest.raises(ValueError, match="sampling_mask_ids token IDs must be below"):
+        validate_row_limits(
+            [
+                (
+                    0,
+                    {
+                        "target_len": 1,
+                        "tokens": [1],
+                        "target_tokens": [2],
+                        "sampling_mask_ids": [4],
+                    },
+                )
+            ],
+            vocab_size=4,
+            max_tokens=16,
+        )
+
+    # 1c: head_tail on Miles images lacking miles...score_centering fails fast on driver.
+    monkeypatch.delitem(
+        sys.modules,
+        "miles.backends.training_utils.loss.hub.score_centering",
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "spindle.backends.miles_runtime.score_centering._has_miles_score_centering",
+        lambda: False,
+    )
+    with pytest.raises(ValueError, match="head_tail score centering requires a Miles"):
+        validate_score_centering_runtime(
+            "score_centered",
+            {"sampling_temperature": 1.0, "head_tail": 1.0},
+            vocab_size=4,
+        )
+    with pytest.raises(ValueError, match="resolved model vocabulary size"):
+        validate_score_centering_runtime(
+            "score_centered",
+            {"sampling_temperature": 1.0},
+            vocab_size=None,
+        )
+
+
+@pytest.mark.parametrize(
+    "loss_fn", ["score_centered", "score_centered_tis", "score_centered_mis"]
+)
+def test_miles_head_tail_zero_expected_gradient_under_modeled_distribution(
+    monkeypatch: pytest.MonkeyPatch, loss_fn: str
+) -> None:
+    """Verify arXiv:2609.20807 Eq. 5/12/14: E_{q_hat}[grad_z L_t] == 0 under constant A."""
+    _install_stub_miles_score_centering(monkeypatch)
+    base_logits = torch.tensor([1.2, 0.5, -0.3, -0.9], dtype=torch.float32)
+    p = torch.softmax(base_logits, dim=-1)
+    q_head = torch.tensor([0.50, 0.25], dtype=torch.float32)
+    rho = (1.0 - q_head.sum()) / (1.0 - p[:2].sum())
+    q_hat = torch.cat((q_head, rho * p[2:]))
+
+    expected_grad = torch.zeros_like(base_logits)
+    for tok in range(4):
+        logits = base_logits.view(1, 1, 4).clone().detach().requires_grad_(True)
+        batch = {
+            "loss_fn": loss_fn,
+            "loss_fn_config": {"sampling_temperature": 1.0, "head_tail": 1.0},
+            "unconcat_tokens": [torch.tensor([0, tok], dtype=torch.long)],
+            "total_lengths": [2],
+            "response_lengths": [1],
+            "target_tokens": [torch.tensor([tok], dtype=torch.long)],
+            "loss_weights": [torch.tensor([1.0])],
+            "loss_masks": [torch.tensor([1.0])],
+            "advantages": [torch.tensor([1.0])],
+            "rollout_log_probs": [torch.tensor([math.log(float(q_hat[tok]))])],
+            "rollout_sampling_mask_ids": [torch.tensor([0, 1], dtype=torch.long)],
+            "rollout_sampling_mask_offsets": [torch.tensor([0, 2], dtype=torch.long)],
+            "rollout_sampling_mask_logprobs": [q_head.log()],
+            "sample_indices": [0],
+        }
+        loss, _ = evaluate(batch, logits)
+        loss.backward()
+        expected_grad += float(q_hat[tok]) * logits.grad[0, 0]
+    torch.testing.assert_close(
+        expected_grad, torch.zeros_like(expected_grad), atol=1e-5, rtol=0
     )

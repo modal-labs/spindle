@@ -59,7 +59,9 @@ def native_loss(logits, batch):
     return _loss(lp, {**batch, "score_correction": correction})[0]
 
 
-@pytest.mark.parametrize("loss", ["score_centered", "score_centered_mis"])
+@pytest.mark.parametrize(
+    "loss", ["score_centered", "score_centered_tis", "score_centered_mis"]
+)
 def test_constant_advantage_has_zero_expected_gradient_even_with_masking(loss):
     q = [0.1, 0.3, 0.6]
     batch = make_batch([0, 2, 3], q, q, loss=loss)

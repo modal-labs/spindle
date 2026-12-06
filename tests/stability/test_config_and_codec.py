@@ -677,6 +677,24 @@ def test_top_k_mode_interacts_cleanly_with_opt_in_and_sampling_params() -> None:
             supports_head_tail=False,
         )
 
+    # Legacy sampling_mask_top_k recipes still reject caller top_k > 4096 and cap config <= 4096.
+    legacy_recipe = RecipeStabilityConfig(
+        sampling_mask="allowed",
+        sampling_probabilities="allowed",
+        sampling_mask_top_k=64,
+    )
+    with pytest.raises(ValueError, match=r"bounded top_k \(1\.\.4096\)"):
+        resolve_capture_plan(
+            {"sampling_probabilities": True},
+            legacy_recipe,
+            sampling_params={"temperature": 1.0, "top_k": 10000, "top_p": 1.0},
+        )
+    with pytest.raises(ValueError):
+        RecipeStabilityConfig(
+            sampling_mask="allowed",
+            sampling_mask_top_k=5000,
+        )
+
     # Bare record_stability_info=True works with default top_k / auto recipes without crashing.
     default_top_k_recipe = RecipeStabilityConfig(
         sampling_mask="default",
