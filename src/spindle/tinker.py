@@ -94,8 +94,14 @@ class StabilitySamplingClient:
         sampling_params: types.SamplingParams,
         include_prompt_logprobs: bool = False,
         topk_prompt_logprobs: int = 0,
+        *,
+        routed_experts_start_len: int | None = None,
     ) -> AwaitableConcurrentFuture[types.SampleResponse]:
         if not stability_request_is_active(self._wire_stability):
+            if routed_experts_start_len is not None:
+                raise ValueError(
+                    "routed_experts_start_len requires record_stability_info to be enabled"
+                )
             return self._client.sample(
                 prompt=prompt,
                 num_samples=num_samples,
@@ -103,6 +109,27 @@ class StabilitySamplingClient:
                 include_prompt_logprobs=include_prompt_logprobs,
                 topk_prompt_logprobs=topk_prompt_logprobs,
             )
+
+        wire_stability = self._wire_stability
+        if routed_experts_start_len is not None:
+            if self._wire_stability is True:
+                validated = StabilityInfo(
+                    routed_experts_start_len=routed_experts_start_len
+                )
+                if validated.routed_experts_start_len:
+                    raise ValueError(
+                        "routed_experts_start_len requires explicit "
+                        "StabilityInfo(routed_experts=True, ...), not bare "
+                        "record_stability_info=True"
+                    )
+            elif isinstance(self._record_stability_info, StabilityInfo):
+                per_call = StabilityInfo.model_validate(
+                    {
+                        **self._record_stability_info.model_dump(),
+                        "routed_experts_start_len": routed_experts_start_len,
+                    }
+                )
+                wire_stability = serialize_stability_request(per_call)
 
         client = self._client
 
@@ -129,7 +156,7 @@ class StabilitySamplingClient:
             )
             body = {
                 **request.model_dump(exclude_none=True, mode="json"),
-                "record_stability_info": self._wire_stability,
+                "record_stability_info": wire_stability,
             }
 
             async def _send_once() -> types.UntypedAPIFuture | None:
@@ -211,8 +238,14 @@ class StabilitySamplingClient:
         sampling_params: types.SamplingParams,
         include_prompt_logprobs: bool = False,
         topk_prompt_logprobs: int = 0,
+        *,
+        routed_experts_start_len: int | None = None,
     ) -> types.SampleResponse:
         if not stability_request_is_active(self._wire_stability):
+            if routed_experts_start_len is not None:
+                raise ValueError(
+                    "routed_experts_start_len requires record_stability_info to be enabled"
+                )
             return await self._client.sample_async(
                 prompt=prompt,
                 num_samples=num_samples,
@@ -226,6 +259,7 @@ class StabilitySamplingClient:
             sampling_params=sampling_params,
             include_prompt_logprobs=include_prompt_logprobs,
             topk_prompt_logprobs=topk_prompt_logprobs,
+            routed_experts_start_len=routed_experts_start_len,
         ).result_async()
 
 

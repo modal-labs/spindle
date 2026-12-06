@@ -118,6 +118,11 @@ def test_parse_serialize_and_active_stability_request() -> None:
     assert stability_request_is_active(StabilityInfo()) is False
     assert stability_request_is_active({"routed_experts": False}) is False
     assert stability_request_is_active({"routed_experts": True}) is True
+    assert stability_request_is_active({"routed_experts_start_len": 0}) is False
+    assert stability_request_is_active({"routed_experts_start_len": 4}) is True
+    assert (
+        stability_request_is_active(StabilityInfo(routed_experts_start_len=4)) is True
+    )
     assert (
         stability_request_is_active(StabilityInfo(sampling_probabilities=True)) is True
     )
@@ -317,3 +322,179 @@ def test_extract_captured_sequence_strips_raw_sglang_meta() -> None:
     np.testing.assert_array_equal(captured.routed_experts, routes)
     assert captured.sampling_mask_logprobs is not None
     assert captured.ttl_seconds == 1800.0
+
+
+@pytest.mark.parametrize(
+    ("request_payload", "recipe_policy", "expected_start", "error_match"),
+    [
+        ({"routed_experts": True, "routed_experts_start_len": 12}, "allowed", 12, None),
+        ({"routed_experts": True, "routed_experts_start_len": 8}, "default", 8, None),
+        ({"routed_experts": True, "routed_experts_start_len": 0}, "default", 0, None),
+        ({"routed_experts_start_len": 0}, "default", None, None),
+        (
+            {"routed_experts_start_len": 8},
+            "default",
+            None,
+            "requires routed_experts",
+        ),
+        (
+            {"routed_experts": False, "routed_experts_start_len": 4},
+            "default",
+            None,
+            "requires routed_experts",
+        ),
+        (
+            {"routed_experts_start_len": 4},
+            "allowed",
+            None,
+            "requires routed_experts",
+        ),
+        (
+            {"routed_experts_start_len": 4},
+            "off",
+            None,
+            r"routed_experts.*disabled",
+        ),
+        (
+            {"routed_experts": True, "routed_experts_start_len": -1},
+            "allowed",
+            None,
+            "non-negative integer",
+        ),
+        (
+            {"routed_experts": True, "routed_experts_start_len": True},
+            "allowed",
+            None,
+            "non-negative integer",
+        ),
+    ],
+)
+def test_routed_experts_start_len_resolution_and_validation(
+    request_payload: dict[str, object],
+    recipe_policy: str,
+    expected_start: int | None,
+    error_match: str | None,
+) -> None:
+    recipe = RecipeStabilityConfig(routed_experts=recipe_policy)  # type: ignore[arg-type]
+    if error_match is not None:
+        with pytest.raises(ValueError, match=error_match):
+            resolve_capture_plan(request_payload, recipe)
+    elif expected_start is None:
+        assert resolve_capture_plan(request_payload, recipe) is None
+    else:
+        plan = resolve_capture_plan(request_payload, recipe)
+        assert plan is not None
+        assert plan.routed_experts is True
+        assert plan.routed_experts_start_len == expected_start
+
+
+def test_routed_experts_start_len_extract_pack_unpack_and_legacy_header() -> None:
+    prompt = [10, 11, 12, 13, 14]
+    response = [20, 21]
+    # Suffix starting at index 3 covers prompt[3], prompt[4], response[0] -> 3 rows.
+    routes = np.arange(3 * 2 * 4, dtype=np.uint8).reshape(3, 2, 4)
+    plan = CapturePlan(routed_experts=True, routed_experts_start_len=3)
+    captured = extract_captured_sequence(
+        {
+            "routed_experts": base64.b64encode(routes.tobytes()).decode("ascii"),
+            "routed_experts_dtype": "uint8",
+        },
+        prompt,
+        response,
+        session_id="s-1",
+        sequence_id="req:0",
+        temperature=1.0,
+        plan=plan,
+        num_layers=2,
+        experts_per_token=4,
+    )
+    assert captured.routed_experts_start_len == 3
+    assert captured.routed_experts is not None
+    np.testing.assert_array_equal(captured.routed_experts, routes)
+
+    packed = pack_capture(captured, compression="zstd", bitpack_routes=True)
+    assert packed.header["format_version"] == 2
+    assert packed.header["routes_meta"]["start_len"] == 3
+    restored = unpack_capture(packed.header, dict(packed.chunks))
+    assert restored.routed_experts_start_len == 3
+    assert restored.routed_experts is not None
+    np.testing.assert_array_equal(restored.routed_experts, routes)
+
+    # Full-sequence captures (start_len == 0) stay on format_version 1 and omit start_len.
+    full_plan = CapturePlan(routed_experts=True)
+    assert "routed_experts_start_len" not in full_plan.to_wire_dict()
+    assert plan.to_wire_dict()["routed_experts_start_len"] == 3
+    full_routes = np.arange(6 * 2 * 4, dtype=np.uint8).reshape(6, 2, 4)
+    full_packed = pack_capture(
+        CapturedSequence(
+            sequence_id="req:full",
+            session_id="s-1",
+            created_at=1.0,
+            prompt_tokens=np.asarray(prompt, dtype=np.int64),
+            response_tokens=np.asarray(response, dtype=np.int64),
+            temperature=1.0,
+            routed_experts=full_routes,
+        ),
+        compression="zstd",
+        bitpack_routes=True,
+    )
+    assert full_packed.header["format_version"] == 1
+    assert "start_len" not in full_packed.header["routes_meta"]
+    assert (
+        unpack_capture(
+            full_packed.header, dict(full_packed.chunks)
+        ).routed_experts_start_len
+        == 0
+    )
+
+    # start_len == 1 must not silently drop a row if an older server ignores start_len.
+    with pytest.raises(ValueError, match="expected 5 rows"):
+        extract_captured_sequence(
+            {
+                "routed_experts": base64.b64encode(full_routes.tobytes()).decode(
+                    "ascii"
+                ),
+                "routed_experts_dtype": "uint8",
+            },
+            prompt,
+            response,
+            session_id="s-1",
+            sequence_id="req:stale-server",
+            temperature=1.0,
+            plan=CapturePlan(routed_experts=True, routed_experts_start_len=1),
+            num_layers=2,
+            experts_per_token=4,
+        )
+
+    # start_len == len(prompt) with 1 response token produces 0 rows and accepts empty "".
+    zero_plan = CapturePlan(routed_experts=True, routed_experts_start_len=len(prompt))
+    zero_captured = extract_captured_sequence(
+        {"routed_experts": "", "routed_experts_dtype": "uint8"},
+        prompt,
+        [20],
+        session_id="s-1",
+        sequence_id="req:1",
+        temperature=1.0,
+        plan=zero_plan,
+        num_layers=2,
+        experts_per_token=4,
+    )
+    assert zero_captured.routed_experts_start_len == len(prompt)
+    assert zero_captured.routed_experts is not None
+    assert zero_captured.routed_experts.shape == (0, 2, 4)
+
+    # start_len > len(prompt) is rejected.
+    with pytest.raises(ValueError, match="exceeds prompt length"):
+        extract_captured_sequence(
+            {"routed_experts": "", "routed_experts_dtype": "uint8"},
+            prompt,
+            response,
+            session_id="s-1",
+            sequence_id="req:2",
+            temperature=1.0,
+            plan=CapturePlan(
+                routed_experts=True, routed_experts_start_len=len(prompt) + 1
+            ),
+            num_layers=2,
+            experts_per_token=4,
+        )

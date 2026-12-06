@@ -20,6 +20,10 @@ Compression = Literal["none", "zstd"]
 RouteEncoding = Literal["uint8", "bitpack", "int16", "uint16", "int32"]
 
 FORMAT_VERSION = 1
+INCREMENTAL_ROUTES_FORMAT_VERSION = 2
+SUPPORTED_FORMAT_VERSIONS = frozenset(
+    {FORMAT_VERSION, INCREMENTAL_ROUTES_FORMAT_VERSION}
+)
 DEFAULT_CHUNK_BYTES = 4 * 1024 * 1024
 REPLAY_FIELDS = frozenset(
     {
@@ -66,6 +70,7 @@ class CapturedSequence:
     response_tokens: np.ndarray
     temperature: float
     routed_experts: np.ndarray | None = None
+    routed_experts_start_len: int = 0
     sampling_mask_ids: np.ndarray | None = None
     sampling_mask_offsets: np.ndarray | None = None
     sampling_mask_logprobs: np.ndarray | None = None
@@ -74,6 +79,12 @@ class CapturedSequence:
     recorded_fields: frozenset[str] = field(default_factory=frozenset)
 
     def __post_init__(self) -> None:
+        if (
+            isinstance(self.routed_experts_start_len, bool)
+            or not isinstance(self.routed_experts_start_len, int)
+            or self.routed_experts_start_len < 0
+        ):
+            raise ValueError("routed_experts_start_len must be a non-negative integer")
         inferred: set[str] = set(self.recorded_fields)
         if self.routed_experts is not None:
             inferred.add("routed_experts")
@@ -314,6 +325,8 @@ def pack_capture(
             "encoding": encoding,
             "bits": bits,
         }
+        if sequence.routed_experts_start_len > 0:
+            routes_meta["start_len"] = int(sequence.routed_experts_start_len)
         bytes_per_row = max(1, (n_layers * n_experts * bits + 7) // 8)
         rows_per_chunk = (
             n_rows
@@ -413,8 +426,12 @@ def pack_capture(
                 )
 
     created_at = float(sequence.created_at)
+    if sequence.routed_experts is not None and sequence.routed_experts_start_len > 0:
+        format_version = INCREMENTAL_ROUTES_FORMAT_VERSION
+    else:
+        format_version = FORMAT_VERSION
     header: dict[str, Any] = {
-        "format_version": FORMAT_VERSION,
+        "format_version": format_version,
         "attempt_id": attempt_id or uuid.uuid4().hex,
         "sequence_id": sequence.sequence_id,
         "session_id": sequence.session_id,
@@ -454,7 +471,7 @@ def unpack_capture(
     fields: Iterable[str] | None = None,
 ) -> CapturedSequence:
     """Reconstruct a CapturedSequence from header metadata and fetched chunks."""
-    if header.get("format_version") != FORMAT_VERSION:
+    if header.get("format_version") not in SUPPORTED_FORMAT_VERSIONS:
         raise ValueError(
             f"unsupported stability capture format: {header.get('format_version')!r}"
         )
@@ -475,6 +492,12 @@ def unpack_capture(
         by_field.setdefault(entry["field"], []).append(entry)
 
     routed_experts: np.ndarray | None = None
+    routes_meta_header = header.get("routes_meta")
+    routed_experts_start_len = (
+        int(routes_meta_header.get("start_len", 0))
+        if isinstance(routes_meta_header, Mapping)
+        else 0
+    )
     if "routed_experts" in recorded and "routed_experts" in wanted:
         meta = header["routes_meta"]
         encoding: RouteEncoding = meta["encoding"]
@@ -539,6 +562,7 @@ def unpack_capture(
         response_tokens=response,
         temperature=float(header["temperature"]),
         routed_experts=routed_experts,
+        routed_experts_start_len=routed_experts_start_len,
         sampling_mask_ids=sampling_mask_ids,
         sampling_mask_offsets=sampling_mask_offsets,
         sampling_mask_logprobs=sampling_mask_logprobs,
@@ -627,9 +651,16 @@ def extract_captured_sequence(
 ) -> CapturedSequence:
     """Validate and extract requested stability info from SGLang meta_info."""
     routed_experts: np.ndarray | None = None
+    start_len = plan.routed_experts_start_len if plan.routed_experts else 0
     if plan.routed_experts:
+        if start_len > len(prompt_tokens):
+            raise ValueError(
+                f"routed_experts_start_len ({start_len}) exceeds prompt length "
+                f"({len(prompt_tokens)})"
+            )
+        n_input = max(0, len(prompt_tokens) + len(response_tokens) - 1 - start_len)
         encoded = meta.get("routed_experts")
-        if not isinstance(encoded, str) or (response_tokens and not encoded):
+        if not isinstance(encoded, str) or (n_input > 0 and not encoded):
             raise ValueError(
                 "sampler did not return routed_experts; enable route capture on the rollout server"
             )
@@ -646,17 +677,18 @@ def extract_captured_sequence(
         values = np.frombuffer(raw, dtype=wire_dtype)
         resolved_layers = meta.get("routed_experts_num_layers") or num_layers
         resolved_experts = meta.get("routed_experts_per_token") or experts_per_token
-        n_input = len(prompt_tokens) + len(response_tokens) - 1
         if not resolved_layers or not resolved_experts:
             raise ValueError(
                 "routed_experts capture requires configured num_layers and experts_per_token"
             )
         stride = int(resolved_layers) * int(resolved_experts)
-        if values.size == (n_input + 1) * stride:
+        if start_len == 0 and values.size == (n_input + 1) * stride:
             values = values[: n_input * stride]
         if values.size != n_input * stride:
             raise ValueError(
-                "routed_experts length does not match prompt + response - 1"
+                f"routed_experts length does not match expected {n_input} rows "
+                f"(prompt={len(prompt_tokens)}, response={len(response_tokens)}, "
+                f"start_len={start_len})"
             )
         target_dtype = (
             np.int16
@@ -700,6 +732,7 @@ def extract_captured_sequence(
         response_tokens=np.asarray(response_tokens, dtype=np.int64),
         temperature=float(temperature),
         routed_experts=routed_experts,
+        routed_experts_start_len=start_len,
         sampling_mask_ids=mask_ids,
         sampling_mask_offsets=mask_offsets,
         sampling_mask_logprobs=mask_logprobs,
