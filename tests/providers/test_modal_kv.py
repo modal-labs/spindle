@@ -168,6 +168,7 @@ def test_lora_pool_registry_supports_publication_and_cleanup():
     ("key", "store"),
     [
         ("model_assets_ready:test", "engines"),
+        ("engine_revision:engine-a", "engines"),
         ("sampler_warm:pool", "engines"),
         ("queue_event:added:m1", "queue_events"),
     ],

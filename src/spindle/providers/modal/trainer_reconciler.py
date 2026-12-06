@@ -150,13 +150,13 @@ async def reconcile_trainers(
     def current_revision(instance: EngineInstance) -> bool:
         return revision is None or instance.revision == revision
 
-    instances = await engines.list_instances()
     items = await kv.list_items(
         "model:",
         "placement:",
         "session_closed:",
         "trainer_demand:",
     )
+    instances = await engines.list_instances()
     closed = {
         SessionClosedRecord.model_validate(value).session_id
         for key, value in items
@@ -188,6 +188,22 @@ async def reconcile_trainers(
         for instance in instances
         if instance.definition_id == definition_id and not instance.terminal
     ]
+    # Cancel queued/booting trainers from older revisions before counting capacity.
+    stale_starting_records = [
+        record
+        for record in records
+        if not current_revision(record) and record.state == "starting"
+    ]
+    if stale_starting_records:
+        for record in stale_starting_records:
+            live = await engines.get_instance(record.instance_id)
+            if live is not None and live.state == "starting":
+                await engines.stop_instance(record.instance_id)
+        records = [
+            instance
+            for instance in await engines.list_instances()
+            if instance.definition_id == definition_id and not instance.terminal
+        ]
     current_ids = {record.instance_id for record in records if current_revision(record)}
     demanded_models = [model for model in models if model.model_id in demand_ids]
     live_models = [

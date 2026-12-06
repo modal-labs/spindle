@@ -203,7 +203,7 @@ proxy_secret = modal.Secret.from_name(
     retries=2,
 )
 async def prepare_model_assets(definition_id: str) -> None:
-    definition = await module_for(definition_id)
+    definition = await module_for(definition_id, check=True)
     started = time.time()
     assets = [
         (
@@ -237,14 +237,31 @@ async def prepare_model_assets(definition_id: str) -> None:
     StartupTimeline(
         "model-assets", origin=started, labels={"path": definition.asset_path}
     ).mark("assets_ready")
-    await shared_kv().put(await _weights_ready_key(definition_id), time.time())
+    weights = _weights_of(definition)
+    await shared_kv().put(f"model_assets_ready:{weights}", time.time())
+    for target in await DEPLOYMENTS.definitions():
+        if _weights_of(target) != weights:
+            continue
+        try:
+            await kick_trainer_reconciler(target.definition_id)
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "kick trainer reconciler after assets ready %s", target.definition_id
+            )
 
 
 @app.function(image=image)
 async def start_weights_download(definition_id: str) -> bool:
     """Start the base-weight download for `spindle deploy`; True while it runs."""
-    await module_for(definition_id)
-    return await _start_weights_download(definition_id) is not None
+    await module_for(definition_id, check=True)
+    downloading = await _start_weights_download(definition_id) is not None
+    try:
+        await kick_trainer_reconciler(definition_id)
+    except Exception:
+        logging.getLogger(__name__).exception(
+            "kick trainer reconciler after deploy %s", definition_id
+        )
+    return downloading
 
 
 async def _touch_fft_pool(spec: FFTPoolSpec) -> None:
@@ -665,8 +682,12 @@ async def _model_record(kv, model_id: str):
     return ModelRecord.model_validate(await kv.get(model_key(model_id)))
 
 
-async def module_for(definition_id: str):
-    definition = await DEPLOYMENTS.get(definition_id)
+async def module_for(definition_id: str, *, check: bool = False):
+    definition = (
+        await DEPLOYMENTS.get(definition_id, check=True)
+        if check
+        else await DEPLOYMENTS.get(definition_id)
+    )
     if definition is None:
         raise KeyError(definition_id)
     return definition
@@ -682,6 +703,13 @@ def trainer_slots(definition_id: str) -> int | None:
     return None if recipe is None else recipe.trainer_max_clients_per_instance
 
 
+async def _trainer_revision(definition_id: str) -> str | None:
+    try:
+        return (await module_for(definition_id)).trainer_revision()
+    except KeyError:
+        return None
+
+
 @app.function(
     image=image,
     max_containers=1,
@@ -694,25 +722,31 @@ async def trainer_reconciler(delay_seconds: float = 0.0) -> None:
     call_id = modal.current_function_call_id()
 
     async def run(definition_id: str, token: str) -> None:
-        parameterization = await parameterization_for(definition_id)
-        if (
-            parameterization is None
-            or await deployment_error(definition_id)
-            or not await _weights_are_ready(definition_id)
-        ):
+        module = await DEPLOYMENTS.get(definition_id, check=True)
+        if module is None or await deployment_error(definition_id):
             await complete_reconcile(definition_id, token)
             return
-        module = await module_for(definition_id)
+        expected_revision = module.trainer_revision()
+        weights_ready = await _weights_are_ready(definition_id)
         maximum_instances = module.recipe.trainer_max_instances
+
+        async def spawn_pinned(target_id: str, instance_id: str) -> tuple[str, str]:
+            return await _spawn_engine_with_revision(
+                target_id, instance_id, deployment=module
+            )
+
+        async def pinned_revision(_target_id: str) -> str:
+            return expected_revision
+
         try:
             await reconcile_trainers(
                 shared_kv(),
-                ModalEnginePlatform(shared_kv(), _spawn_engine),
+                ModalEnginePlatform(shared_kv(), spawn_pinned, pinned_revision),
                 definition_id,
-                revision=None,
+                revision=expected_revision,
                 maximum_instances=maximum_instances,
                 models_per_instance=module.recipe.trainer_max_clients_per_instance,
-                scale_up=True,
+                scale_up=weights_ready,
             )
         except Exception:
             logging.getLogger(__name__).exception(
@@ -745,23 +779,36 @@ async def kick_trainer_reconciler(definition_id: str) -> None:
     await request_reconcile(spawn, definition_id)
 
 
-async def _spawn_engine(definition_id: str, instance_id: str) -> str:
+async def _spawn_engine_with_revision(
+    definition_id: str, instance_id: str, *, deployment=None
+) -> tuple[str, str]:
     if error := await deployment_error(definition_id):
         raise ValueError(error)
-    call = await (await _trainer_function(definition_id)).spawn.aio(
+    if deployment is None:
+        deployment = await module_for(definition_id)
+    call = await _trainer_function_for(deployment).spawn.aio(
         instance_id,
-        (await module_for(definition_id)).model_dump_json(),
+        deployment.model_dump_json(),
         current_app_id(),
     )
-    return call.object_id
+    return call.object_id, deployment.trainer_revision()
 
 
-async def _trainer_function(definition_id: str) -> modal.Function:
+async def _spawn_engine(definition_id: str, instance_id: str) -> str:
+    call_id, _ = await _spawn_engine_with_revision(definition_id, instance_id)
+    return call_id
+
+
+def _trainer_function_for(deployment) -> modal.Function:
     return modal.Function.from_name(
-        (await module_for(definition_id)).trainer_app_name,
+        deployment.trainer_app_name,
         "trainer",
         environment_name=PLATFORM["modal"]["environment"],
     )
+
+
+async def _trainer_function(definition_id: str) -> modal.Function:
+    return _trainer_function_for(await module_for(definition_id))
 
 
 async def _trainer_gpus(definition_id: str) -> str:
@@ -793,7 +840,7 @@ async def clear_deployment_failure(definition_id: str) -> None:
 def _plane():
     kv = shared_kv()
     task_stores = ModalSessionKeyValueStores()
-    engines = ModalEnginePlatform(kv, _spawn_engine)
+    engines = ModalEnginePlatform(kv, _spawn_engine_with_revision, _trainer_revision)
 
     async def spawn_sampling(task: SamplingTask) -> str:
         call = await execute_sample.spawn.aio(asdict(task))
@@ -852,14 +899,18 @@ def _plane():
         await kick_trainer_reconciler(definition_id)
         if await parameterization_for(definition_id) is None:
             return False
-        maximum = (await module_for(definition_id)).recipe.trainer_max_instances
+        module = await module_for(definition_id)
+        maximum = module.recipe.trainer_max_instances
+        expected = module.trainer_revision()
         instances = [
             instance
             for instance in await engines.list_instances()
             if instance.definition_id == definition_id and not instance.terminal
         ]
         return any(
-            instance.state in {"starting", "draining"} for instance in instances
+            instance.state in {"starting", "draining"}
+            or (expected is not None and instance.revision != expected)
+            for instance in instances
         ) or len(instances) < int(maximum)
 
     return ControlPlane(

@@ -54,17 +54,28 @@ def call_key(instance_id: str) -> str:
     return f"engine_call:{instance_id}"
 
 
+def revision_key(instance_id: str) -> str:
+    return f"engine_revision:{instance_id}"
+
+
 def current_instance_key(definition_id: str) -> str:
     return f"engine_current:{definition_id}"
 
 
-SpawnEngine = Callable[[str, str], Awaitable[str]]
+SpawnEngine = Callable[[str, str], Awaitable[str | tuple[str, str]]]
+RevisionLookup = Callable[[str], Awaitable[str | None]]
 
 
 class ModalEnginePlatform:
-    def __init__(self, kv: KeyValueStore, spawn: SpawnEngine) -> None:
+    def __init__(
+        self,
+        kv: KeyValueStore,
+        spawn: SpawnEngine,
+        revision_for: RevisionLookup | None = None,
+    ) -> None:
         self.kv = kv
         self.spawn = spawn
+        self._revision_for = revision_for
         self._records: dict[str, EngineInstanceRecord] = {}
         self._clients: dict[str, tuple[tuple[str, str | None], HttpEngineClient]] = {}
         self._call_ids: dict[str, str] = {}
@@ -77,12 +88,28 @@ class ModalEnginePlatform:
         key = current_instance_key(definition_id)
         current = await self.kv.get(key)
         if current is not None:
+            expected = (
+                await self._revision_for(definition_id)
+                if self._revision_for is not None
+                else None
+            )
             instance_id = str(current)
             instance = await self.get_instance(instance_id)
-            if instance is not None and instance.state in {"starting", "running"}:
+            if (
+                instance is not None
+                and instance.state in {"starting", "running"}
+                and (expected is None or instance.revision == expected)
+            ):
                 return instance
             if instance is None and not await self._call_finished(instance_id):
-                return EngineInstance(definition_id, instance_id, "starting")
+                spawned_revision = await self.kv.get(revision_key(instance_id))
+                if expected is None or spawned_revision == expected:
+                    return EngineInstance(
+                        definition_id,
+                        instance_id,
+                        "starting",
+                        spawned_revision if isinstance(spawned_revision, str) else None,
+                    )
         proposed = await self.spawn_instance(definition_id)
         if current is not None:
             await self.kv.put(key, proposed.instance_id)
@@ -96,11 +123,19 @@ class ModalEnginePlatform:
     async def spawn_instance(self, definition_id: str) -> EngineInstance:
         instance_id = f"engine-{uuid.uuid4().hex[:12]}"
         spawned_at = time.time()
-        call_id = await self._spawn(definition_id, instance_id)
+        call_id, spawned_revision = await self._spawn(definition_id, instance_id)
+        if spawned_revision is not None:
+            revision = spawned_revision
+        elif self._revision_for is not None:
+            revision = (await self._revision_for(definition_id)) or ""
+        else:
+            revision = ""
+        if revision:
+            await self.kv.put(revision_key(instance_id), revision)
         record = EngineInstanceRecord(
             instance_id=instance_id,
             definition_id=definition_id,
-            revision="",
+            revision=revision,
             state="starting",
             call_id=call_id,
             spawned_at=spawned_at,
@@ -110,17 +145,23 @@ class ModalEnginePlatform:
             record.model_dump(mode="json"),
         )
         self._records[instance_id] = record
-        return EngineInstance(definition_id, instance_id, "starting")
+        return EngineInstance(definition_id, instance_id, "starting", revision or None)
 
     async def active_instances(
         self,
         definition_id: str,
     ) -> tuple[EngineInstance, ...]:
+        expected = (
+            await self._revision_for(definition_id)
+            if self._revision_for is not None
+            else None
+        )
         return tuple(
             instance
             for instance in await self.list_instances()
             if instance.definition_id == definition_id
             and instance.state in {"starting", "running"}
+            and (expected is None or instance.revision == expected)
         )
 
     async def set_instance_state(
@@ -131,8 +172,10 @@ class ModalEnginePlatform:
         value = await self.kv.get(instance_key(instance_id))
         if value is None:
             raise RecordNotFound("engine instance", instance_id)
-        record = EngineInstanceRecord.model_validate(value).model_copy(
-            update={"state": state}
+        record = await self._resolve_revision(
+            EngineInstanceRecord.model_validate(value).model_copy(
+                update={"state": state}
+            )
         )
         await self.kv.put(instance_key(instance_id), record.model_dump(mode="json"))
         self._records[instance_id] = record
@@ -167,6 +210,7 @@ class ModalEnginePlatform:
                 await self.kv.delete(pointer)
             await self.kv.delete(instance_key(instance_id))
         await self.kv.delete(call_key(instance_id))
+        await self.kv.delete(revision_key(instance_id))
         self._records.pop(instance_id, None)
         self._clients.pop(instance_id, None)
         self._call_ids.pop(instance_id, None)
@@ -184,11 +228,23 @@ class ModalEnginePlatform:
         finally:
             self._instance_reads.pop(instance_id, None)
 
+    async def _resolve_revision(
+        self,
+        record: EngineInstanceRecord,
+    ) -> EngineInstanceRecord:
+        # Unrefreshed trainer apps may overwrite `engine_instance.revision` with a legacy ID or hash.
+        spawned = await self.kv.get(revision_key(record.instance_id))
+        if isinstance(spawned, str) and spawned:
+            return record.model_copy(update={"revision": spawned})
+        return record
+
     async def _read_live_instance(self, instance_id: str) -> EngineInstance | None:
         value = await self.kv.get(instance_key(instance_id))
         if value is None:
             return None
-        record = EngineInstanceRecord.model_validate(value)
+        record = await self._resolve_revision(
+            EngineInstanceRecord.model_validate(value)
+        )
         if record.state not in TERMINAL_STATES and await self._call_finished(
             instance_id, record.call_id
         ):
@@ -200,11 +256,17 @@ class ModalEnginePlatform:
         self._records[instance_id] = record
         return record.instance()
 
-    async def _spawn(self, definition_id: str, instance_id: str) -> str:
-        call_id = await self.spawn(definition_id, instance_id)
+    async def _spawn(
+        self, definition_id: str, instance_id: str
+    ) -> tuple[str, str | None]:
+        result = await self.spawn(definition_id, instance_id)
+        if isinstance(result, tuple):
+            call_id, revision = result
+        else:
+            call_id, revision = result, None
         await self.kv.put(call_key(instance_id), call_id)
         self._call_ids[instance_id] = call_id
-        return call_id
+        return call_id, revision
 
     async def _call_finished(
         self,
