@@ -6,26 +6,46 @@ are detached. Normalization over the recorded support also replays top-p.
 """
 
 import math
+from collections.abc import Mapping
+from typing import Any
 
 import numpy as np
 import torch
 import torch.distributed as dist
 
-REPLAY_LOSSES = frozenset({"mis", "score_centered", "score_centered_mis"})
+from spindle.stability.config import MAX_SAMPLING_MASK_SUPPORT_TOKENS
+
+MAX_HEAD_TAIL_SUPPORT_TOKENS = 128
+
+REPLAY_LOSSES = frozenset(
+    {"mis", "score_centered", "score_centered_tis", "score_centered_mis"}
+)
+
+
+def is_head_tail(config: Mapping[str, Any]) -> bool:
+    return bool(config.get("head_tail", 0.0))
 
 
 def validate_loss_config(name, config):
     allowed = {"sampling_temperature"}
-    if name != "score_centered":
+    if name in {"mis", "score_centered_mis"}:
         allowed |= {"mis_low", "mis_high"}
+    if name == "score_centered_tis":
+        allowed |= {"tis_clip"}
+    if name != "mis":
+        allowed |= {"head_tail"}
     if set(config) - allowed:
         raise ValueError(
             f"unsupported {name} loss_fn_config: {sorted(set(config) - allowed)}"
         )
     if any(not math.isfinite(value) for value in config.values()):
         raise ValueError("loss_fn_config values must be finite")
+    if "head_tail" in config and config["head_tail"] not in (0.0, 1.0):
+        raise ValueError("head_tail must be 0 or 1")
     if not 0 < config.get("mis_low", 0.2) <= config.get("mis_high", 5.0):
         raise ValueError("MIS thresholds must satisfy 0 < mis_low <= mis_high")
+    if "tis_clip" in config and config["tis_clip"] <= 0:
+        raise ValueError("tis_clip must be positive")
     if "sampling_temperature" not in config or config["sampling_temperature"] <= 0:
         raise ValueError("sampling_temperature must be explicitly set and positive")
 
@@ -35,7 +55,9 @@ def has_duplicate_tokens(values):
     return bool(np.any(ordered[1:] == ordered[:-1]))
 
 
-def validate_support(inputs, labels, weights, *, centered):
+def validate_support(inputs, labels, weights, *, centered, head_tail=False):
+    if head_tail and not centered:
+        raise ValueError("head_tail score centering requires sampling_mask_logprobs")
     required = {"sampling_mask_ids", "sampling_mask_offsets"}
     if centered:
         required.add("sampling_mask_logprobs")
@@ -72,6 +94,13 @@ def validate_support(inputs, labels, weights, *, centered):
         raise ValueError("sampling_mask_logprobs must align with support IDs")
     trained = np.asarray(weights) != 0
     lengths = np.diff(offsets)
+    max_width = (
+        MAX_HEAD_TAIL_SUPPORT_TOKENS if head_tail else MAX_SAMPLING_MASK_SUPPORT_TOKENS
+    )
+    if lengths.size and int(lengths.max()) > max_width:
+        raise ValueError(
+            f"sampling support width {int(lengths.max())} exceeds limit {max_width}"
+        )
     if np.any(trained & (lengths == 0)):
         raise ValueError("every trained target must have a recorded support")
     sampled = np.asarray(inputs["logprobs"].to_numpy()).reshape(-1)
@@ -91,7 +120,7 @@ def validate_support(inputs, labels, weights, *, centered):
             selected = matches[0] if matches.size else None
         if duplicate:
             raise ValueError("sampling support contains duplicate tokens")
-        if trained[i] and selected is None:
+        if trained[i] and selected is None and not head_tail:
             raise ValueError("every trained target must have a recorded support")
         if logq is not None:
             values = logq[start:end]
@@ -100,13 +129,38 @@ def validate_support(inputs, labels, weights, *, centered):
             elif support.size <= 8:
                 mass = sum(map(math.exp, values.tolist()))
             else:
-                mass = np.exp(values.astype(np.float64)).sum()
-            if not math.isclose(mass, 1, abs_tol=1e-4):
-                raise ValueError("sampling support probabilities must sum to one")
-            if trained[i] and not math.isclose(
-                logq[start + selected], sampled[i], abs_tol=1e-4
-            ):
-                raise ValueError("sampled logprob disagrees with support probability")
+                mass = float(np.exp(values.astype(np.float64)).sum())
+            if head_tail:
+                if mass <= 0.0 or mass > 1.0 + 1e-4:
+                    raise ValueError(
+                        "partial sampling head probabilities must sum to (0, 1]"
+                    )
+                if trained[i]:
+                    if int(labels[i]) < 0:
+                        raise ValueError("trained target token ID must be non-negative")
+                    sampled_lp = float(sampled[i])
+                    if not math.isfinite(sampled_lp) or sampled_lp > 0.0:
+                        raise ValueError("invalid sampled logprob")
+                    if selected is not None:
+                        if not math.isclose(
+                            logq[start + selected], sampled_lp, abs_tol=1e-4
+                        ):
+                            raise ValueError(
+                                "sampled logprob disagrees with support probability"
+                            )
+                    elif math.exp(sampled_lp) > max(0.0, 1.0 - mass) + 1e-4:
+                        raise ValueError(
+                            "sampled tail probability exceeds remaining tail mass"
+                        )
+            else:
+                if not math.isclose(mass, 1, abs_tol=1e-4):
+                    raise ValueError("sampling support probabilities must sum to one")
+                if trained[i] and not math.isclose(
+                    logq[start + selected], sampled[i], abs_tol=1e-4
+                ):
+                    raise ValueError(
+                        "sampled logprob disagrees with support probability"
+                    )
     return {
         "sampling_mask_ids": torch.tensor(ids, dtype=torch.long),
         "sampling_mask_offsets": torch.tensor(offsets, dtype=torch.long),
@@ -122,17 +176,25 @@ def mis_weights(log_ratio, low, high):
     return log_ratio.masked_fill(~keep, 0).exp().masked_fill(~keep, 0).detach()
 
 
+def tis_weights(log_ratio, clip):
+    return log_ratio.clamp(max=math.log(clip)).exp().detach()
+
+
 def policy_objective(logprobs, correction, sampling_logprobs, name, config):
-    ratio = (
-        torch.ones_like(logprobs)
-        if name == "score_centered"
-        else mis_weights(
+    if name == "score_centered":
+        ratio = torch.ones_like(logprobs)
+    elif name == "score_centered_tis":
+        ratio = tis_weights(
+            logprobs.detach() - sampling_logprobs,
+            config.get("tis_clip", 2.0),
+        )
+    else:
+        ratio = mis_weights(
             logprobs.detach() - sampling_logprobs,
             config.get("mis_low", 0.2),
             config.get("mis_high", 5.0),
         )
-    )
-    return ratio * logprobs - correction
+    return ratio * torch.where(ratio != 0, logprobs, 0.0) - correction
 
 
 class _SumVocabShards(torch.autograd.Function):
@@ -187,31 +249,53 @@ def replay_logprobs(logits, batch, *, tp_rank=0, tp_size=1, tp_group=None):
     chosen = ids == batch["labels"].reshape(-1)[rows]
     sampled = values.new_zeros(len(positions)).index_add(0, rows[chosen], logp[chosen])
     correction = values.new_zeros(len(positions))
+    p_detached = logp.detach().exp()
     diagnostics = {
         "entropy": correction.index_add(
-            0, rows, -(logp.detach().exp() * logp.detach())
+            0,
+            rows,
+            torch.where(p_detached > 0, -(p_detached * logp.detach()), 0.0),
         ),
     }
-    if batch["loss_name"] in {"score_centered", "score_centered_mis"}:
+    if batch["loss_name"] in {
+        "score_centered",
+        "score_centered_tis",
+        "score_centered_mis",
+    }:
         logq = batch["sampling_mask_logprobs"].to(logits.device)[source]
-        coefficients = logq.exp()
+        q = logq.exp()
+        p = p_detached
         diagnostics["sampler_trainer_kl"] = correction.index_add(
-            0, rows, coefficients * (logq - logp.detach())
+            0,
+            rows,
+            torch.where(q > 0, q * (logq - logp.detach()), 0.0),
         )
-        if batch["loss_name"] == "score_centered_mis":
-            coefficients = coefficients * mis_weights(
+        if batch["loss_name"] == "score_centered_tis":
+            clip = batch["loss_config"].get("tis_clip", 2.0)
+            coefficients = torch.minimum(p, clip * q)
+        elif batch["loss_name"] == "score_centered_mis":
+            coefficients = q * mis_weights(
                 logp.detach() - logq,
                 batch["loss_config"].get("mis_low", 0.2),
                 batch["loss_config"].get("mis_high", 5.0),
             )
-        correction = correction.index_add(0, rows, coefficients.detach() * logp)
-    log_ratio = sampled.detach() - batch["sampling_logprobs"].reshape(-1)
-    diagnostics["mis_masked_fraction"] = (
-        mis_weights(
-            log_ratio,
-            batch["loss_config"].get("mis_low", 0.2),
-            batch["loss_config"].get("mis_high", 5.0),
+        else:
+            coefficients = q
+        coeff = coefficients.detach()
+        correction = correction.index_add(
+            0, rows, coeff * torch.where(coeff != 0, logp, 0.0)
         )
-        == 0
-    ).float()
+    log_ratio = sampled.detach() - batch["sampling_logprobs"].reshape(-1)
+    if batch["loss_name"] == "score_centered_tis":
+        clip = batch["loss_config"].get("tis_clip", 2.0)
+        diagnostics["tis_clipped_fraction"] = (log_ratio > math.log(clip)).float()
+    else:
+        diagnostics["mis_masked_fraction"] = (
+            mis_weights(
+                log_ratio,
+                batch["loss_config"].get("mis_low", 0.2),
+                batch["loss_config"].get("mis_high", 5.0),
+            )
+            == 0
+        ).float()
     return sampled, correction, diagnostics

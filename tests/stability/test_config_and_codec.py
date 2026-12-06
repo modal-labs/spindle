@@ -498,3 +498,214 @@ def test_routed_experts_start_len_extract_pack_unpack_and_legacy_header() -> Non
             num_layers=2,
             experts_per_token=4,
         )
+
+
+def test_partial_top_k_capture_roundtrip_and_tail_validation() -> None:
+    prompt = [1, 2, 3]
+    # Token 10 is in the head; token 99 is in the tail (outside the head).
+    response = [10, 99]
+    meta = {
+        "output_token_sampling_mask": [[10, 20], [11, 21]],
+        "output_token_sampling_logprobs": [
+            [math.log(0.6), math.log(0.25)],
+            [math.log(0.5), math.log(0.3)],
+        ],
+        "output_token_sampling_selected_logprobs": [math.log(0.6), math.log(0.05)],
+        "cached_tokens": 1,
+    }
+    plan = CapturePlan(
+        sampling_mask=True,
+        sampling_probabilities=True,
+        sampling_probabilities_mode="top_k",
+    )
+    captured = extract_captured_sequence(
+        meta,
+        prompt,
+        response,
+        session_id="s-1",
+        sequence_id="req:0",
+        temperature=0.9,
+        plan=plan,
+        strip_meta=True,
+    )
+    assert list(meta.keys()) == ["cached_tokens"]
+    assert captured.sampling_mask_partial is True
+    packed = pack_capture(captured)
+    assert packed.header["format_version"] == 3
+    restored = unpack_capture(packed.header, dict(packed.chunks))
+    assert restored.sampling_mask_partial is True
+    np.testing.assert_allclose(
+        restored.sampling_logprobs,
+        [math.log(0.6), math.log(0.05)],
+        rtol=1e-6,  # type: ignore[arg-type]
+    )
+
+    # Missing selected logprobs (e.g. older SGLang) and impossible tail mass fail loudly.
+    with pytest.raises(ValueError, match="output_token_sampling_selected_logprobs"):
+        extract_captured_sequence(
+            {
+                "output_token_sampling_mask": [[10, 20], [11, 21]],
+                "output_token_sampling_logprobs": [
+                    [math.log(0.6), math.log(0.25)],
+                    [math.log(0.5), math.log(0.3)],
+                ],
+            },
+            prompt,
+            response,
+            session_id="s-1",
+            sequence_id="req:missing",
+            temperature=0.9,
+            plan=plan,
+        )
+    with pytest.raises(ValueError, match="exceeds remaining tail mass"):
+        extract_captured_sequence(
+            {
+                "output_token_sampling_mask": [[10, 20], [11, 21]],
+                "output_token_sampling_logprobs": [
+                    [math.log(0.6), math.log(0.25)],
+                    [math.log(0.5), math.log(0.3)],
+                ],
+                "output_token_sampling_selected_logprobs": [
+                    math.log(0.6),
+                    math.log(0.35),
+                ],
+            },
+            prompt,
+            response,
+            session_id="s-1",
+            sequence_id="req:bad-tail",
+            temperature=0.9,
+            plan=plan,
+        )
+
+
+def test_top_k_mode_interacts_cleanly_with_opt_in_and_sampling_params() -> None:
+    # Modifier-only request must remain active so resolve_capture_plan rejects it (HTTP 400).
+    assert stability_request_is_active({"sampling_probabilities_mode": "top_k"}) is True
+    assert (
+        stability_request_is_active(StabilityInfo(sampling_probabilities_mode="top_k"))
+        is True
+    )
+
+    allowed_recipe = RecipeStabilityConfig(
+        sampling_mask="allowed",
+        sampling_probabilities="allowed",
+    )
+    with pytest.raises(ValueError, match="requires sampling_probabilities capture"):
+        resolve_capture_plan({"sampling_probabilities_mode": "top_k"}, allowed_recipe)
+
+    # Auto mode routes unfiltered -> top_k and bounded filtered -> support, rejecting unbounded top_p.
+    plan_unfiltered = resolve_capture_plan(
+        {"sampling_probabilities": True},
+        allowed_recipe,
+        sampling_params={"temperature": 1.0, "top_k": -1, "top_p": 1.0},
+    )
+    assert plan_unfiltered is not None
+    assert plan_unfiltered.sampling_probabilities_mode == "top_k"
+
+    plan_filtered = resolve_capture_plan(
+        {"sampling_probabilities": True},
+        allowed_recipe,
+        sampling_params={"temperature": 1.0, "top_k": 64, "top_p": 0.95},
+    )
+    assert plan_filtered is not None
+    assert plan_filtered.sampling_probabilities_mode == "support"
+
+    with pytest.raises(ValueError, match="bounded top_k"):
+        resolve_capture_plan(
+            {"sampling_probabilities": True},
+            allowed_recipe,
+            sampling_params={"temperature": 1.0, "top_k": -1, "top_p": 0.95},
+        )
+
+    # Explicit top_k mode rejects any filtering (top_p < 1, top_k > 0, min_p > 0, greedy temp < 1e-6).
+    for bad_params in (
+        {"temperature": 1.0, "top_k": -1, "top_p": 0.95},
+        {"temperature": 1.0, "top_k": 64, "top_p": 1.0},
+        {"temperature": 1.0, "top_k": -1, "top_p": 1.0, "min_p": 0.05},
+        {"temperature": 0.0, "top_k": -1, "top_p": 1.0},
+        {"temperature": 5e-7, "top_k": -1, "top_p": 1.0},
+    ):
+        with pytest.raises(ValueError, match="requires unfiltered sampling"):
+            resolve_capture_plan(
+                {
+                    "sampling_probabilities": True,
+                    "sampling_probabilities_mode": "top_k",
+                },
+                allowed_recipe,
+                sampling_params=bad_params,
+            )
+
+    # top_k=0 and negative temperatures fail fast at planning time (matching SGLang).
+    with pytest.raises(ValueError, match="top_k must be -1"):
+        resolve_capture_plan(
+            {"sampling_probabilities": True},
+            allowed_recipe,
+            sampling_params={"temperature": 1.0, "top_k": 0, "top_p": 1.0},
+        )
+    with pytest.raises(ValueError, match="temperature must be a finite non-negative"):
+        resolve_capture_plan(
+            {"sampling_probabilities": True},
+            allowed_recipe,
+            sampling_params={"temperature": -0.5, "top_k": -1, "top_p": 1.0},
+        )
+
+    # Pinned recipe policy and non-Miles backends reject top_k mode at sample time.
+    pinned_support = RecipeStabilityConfig(
+        sampling_mask="allowed",
+        sampling_probabilities="allowed",
+        sampling_probabilities_mode="support",
+    )
+    with pytest.raises(ValueError, match="pinned to 'support'"):
+        resolve_capture_plan(
+            {"sampling_probabilities": True, "sampling_probabilities_mode": "top_k"},
+            pinned_support,
+            sampling_params={"temperature": 1.0, "top_k": -1, "top_p": 1.0},
+        )
+    with pytest.raises(ValueError, match="requires the Miles backend"):
+        resolve_capture_plan(
+            {"sampling_probabilities": True, "sampling_probabilities_mode": "top_k"},
+            allowed_recipe,
+            sampling_params={"temperature": 1.0, "top_k": -1, "top_p": 1.0},
+            supports_head_tail=False,
+        )
+    with pytest.raises(ValueError, match="non-Miles backends"):
+        resolve_capture_plan(
+            {"sampling_probabilities": True},
+            allowed_recipe,
+            sampling_params={"temperature": 1.0, "top_k": -1, "top_p": 1.0},
+            supports_head_tail=False,
+        )
+
+    # Legacy sampling_mask_top_k recipes still reject caller top_k > 4096 and cap config <= 4096.
+    legacy_recipe = RecipeStabilityConfig(
+        sampling_mask="allowed",
+        sampling_probabilities="allowed",
+        sampling_mask_top_k=64,
+    )
+    with pytest.raises(ValueError, match=r"bounded top_k \(1\.\.4096\)"):
+        resolve_capture_plan(
+            {"sampling_probabilities": True},
+            legacy_recipe,
+            sampling_params={"temperature": 1.0, "top_k": 10000, "top_p": 1.0},
+        )
+    with pytest.raises(ValueError):
+        RecipeStabilityConfig(
+            sampling_mask="allowed",
+            sampling_mask_top_k=5000,
+        )
+
+    # Bare record_stability_info=True works with default top_k / auto recipes without crashing.
+    default_top_k_recipe = RecipeStabilityConfig(
+        sampling_mask="default",
+        sampling_probabilities="default",
+        sampling_probabilities_mode="top_k",
+    )
+    bare_plan = resolve_capture_plan(
+        True,
+        default_top_k_recipe,
+        sampling_params={"temperature": 1.0, "top_k": -1, "top_p": 1.0},
+    )
+    assert bare_plan is not None
+    assert bare_plan.sampling_probabilities is True
+    assert bare_plan.sampling_probabilities_mode == "top_k"

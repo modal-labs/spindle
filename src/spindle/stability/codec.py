@@ -21,8 +21,13 @@ RouteEncoding = Literal["uint8", "bitpack", "int16", "uint16", "int32"]
 
 FORMAT_VERSION = 1
 INCREMENTAL_ROUTES_FORMAT_VERSION = 2
+PARTIAL_MASK_FORMAT_VERSION = 3
 SUPPORTED_FORMAT_VERSIONS = frozenset(
-    {FORMAT_VERSION, INCREMENTAL_ROUTES_FORMAT_VERSION}
+    {
+        FORMAT_VERSION,
+        INCREMENTAL_ROUTES_FORMAT_VERSION,
+        PARTIAL_MASK_FORMAT_VERSION,
+    }
 )
 DEFAULT_CHUNK_BYTES = 4 * 1024 * 1024
 REPLAY_FIELDS = frozenset(
@@ -47,6 +52,7 @@ SGLANG_CAPTURE_META_KEYS = (
     "routed_experts_per_token",
     "output_token_sampling_mask",
     "output_token_sampling_logprobs",
+    "output_token_sampling_selected_logprobs",
 )
 ROUTED_EXPERTS_WIRE_DTYPES: dict[str, np.dtype] = {
     "int32": np.dtype("<i4"),
@@ -75,6 +81,7 @@ class CapturedSequence:
     sampling_mask_offsets: np.ndarray | None = None
     sampling_mask_logprobs: np.ndarray | None = None
     sampling_logprobs: np.ndarray | None = None
+    sampling_mask_partial: bool = False
     ttl_seconds: float | None = None
     recorded_fields: frozenset[str] = field(default_factory=frozenset)
 
@@ -426,7 +433,9 @@ def pack_capture(
                 )
 
     created_at = float(sequence.created_at)
-    if sequence.routed_experts is not None and sequence.routed_experts_start_len > 0:
+    if sequence.sampling_mask_partial:
+        format_version = PARTIAL_MASK_FORMAT_VERSION
+    elif sequence.routed_experts is not None and sequence.routed_experts_start_len > 0:
         format_version = INCREMENTAL_ROUTES_FORMAT_VERSION
     else:
         format_version = FORMAT_VERSION
@@ -446,6 +455,8 @@ def pack_capture(
         "routes_meta": routes_meta,
         "chunks": chunk_meta,
     }
+    if sequence.sampling_mask_partial:
+        header["sampling_mask_partial"] = True
     if sequence.ttl_seconds is not None:
         header["expires_at"] = created_at + float(sequence.ttl_seconds)
     return PackedCapture(header=header, chunks=tuple(chunks))
@@ -567,6 +578,7 @@ def unpack_capture(
         sampling_mask_offsets=sampling_mask_offsets,
         sampling_mask_logprobs=sampling_mask_logprobs,
         sampling_logprobs=sampling_logprobs,
+        sampling_mask_partial=bool(header.get("sampling_mask_partial", False)),
         ttl_seconds=ttl,
         recorded_fields=recorded,
     )
@@ -578,8 +590,12 @@ def validate_sampling_supports(
     tokens: list[int],
     *,
     probabilities: bool = False,
+    selected_logprobs: object = None,
+    partial_support: bool = False,
 ) -> tuple[list[int], list[int], list[float] | None, list[float]]:
     """Validate token-aligned sampling masks and logprobs returned by SGLang."""
+    if partial_support and not probabilities:
+        raise ValueError("partial_support requires probabilities=True")
     if (
         not isinstance(supports, list)
         or not isinstance(logprobs, list)
@@ -589,6 +605,20 @@ def validate_sampling_supports(
         raise ValueError(
             "sampler did not return token-aligned sampling masks and sampling logprobs"
         )
+    if partial_support and (
+        not isinstance(selected_logprobs, list)
+        or len(selected_logprobs) != len(tokens)
+        or any(
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value > 0
+            for value in selected_logprobs
+        )
+    ):
+        raise ValueError(
+            "sampler did not return token-aligned output_token_sampling_selected_logprobs"
+        )
     ids: list[int] = []
     offsets: list[int] = [0]
     for token, support in zip(tokens, supports, strict=True):
@@ -596,39 +626,66 @@ def validate_sampling_supports(
             not isinstance(support, list)
             or not support
             or any(type(i) is not int or i < 0 for i in support)
-            or token not in support
+            or (not partial_support and token not in support)
             or len(set(support)) != len(support)
         ):
             raise ValueError(
                 "invalid sampling support: every emitted token must be in its mask"
+                if not partial_support
+                else "invalid sampling support: head rows must contain distinct non-negative token IDs"
             )
         ids.extend(support)
         offsets.append(len(ids))
     if probabilities:
         flat: list[float] = []
         chosen: list[float] = []
-        for token, support, row in zip(tokens, supports, logprobs, strict=True):
+        for idx, (token, support, row) in enumerate(
+            zip(tokens, supports, logprobs, strict=True)
+        ):
             if (
                 not isinstance(row, list)
                 or len(row) != len(support)
                 or any(
-                    not isinstance(value, (int, float))
+                    isinstance(value, bool)
+                    or not isinstance(value, (int, float))
                     or not math.isfinite(value)
                     or value > 0
                     for value in row
-                )
-                or not math.isclose(
-                    sum(math.exp(value) for value in row), 1, abs_tol=1e-4
                 )
             ):
                 raise ValueError(
                     "sampling support logprobs must be a normalized distribution over the mask"
                 )
+            mass = sum(math.exp(value) for value in row)
+            if partial_support:
+                if mass <= 0.0 or mass > 1.0 + 1e-4:
+                    raise ValueError(
+                        "partial sampling head probabilities must sum to (0, 1]"
+                    )
+                chosen_lp = float(selected_logprobs[idx])  # type: ignore[index]
+                if token in support:
+                    if not math.isclose(
+                        float(row[support.index(token)]), chosen_lp, abs_tol=1e-4
+                    ):
+                        raise ValueError(
+                            "selected sampling logprob disagrees with head logprob"
+                        )
+                elif math.exp(chosen_lp) > max(0.0, 1.0 - mass) + 1e-4:
+                    raise ValueError(
+                        "selected tail sampling probability exceeds remaining tail mass"
+                    )
+                chosen.append(chosen_lp)
+            else:
+                if not math.isclose(mass, 1, abs_tol=1e-4):
+                    raise ValueError("sampling support probabilities must sum to one")
+                chosen.append(float(row[support.index(token)]))
             flat.extend(float(value) for value in row)
-            chosen.append(float(row[support.index(token)]))
         return ids, offsets, flat, chosen
     if any(
-        not isinstance(value, (int, float)) or not math.isfinite(value) or value > 0
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value > 0
         for value in logprobs
     ):
         raise ValueError("invalid sampling logprobs")
@@ -707,12 +764,22 @@ def extract_captured_sequence(
     mask_offsets: np.ndarray | None = None
     mask_logprobs: np.ndarray | None = None
     sampling_logprobs: np.ndarray | None = None
+    sampling_mask_partial = False
     if plan.sampling_mask or plan.sampling_probabilities:
+        sampling_mask_partial = (
+            plan.sampling_probabilities and plan.sampling_probabilities_mode == "top_k"
+        )
         ids_list, offsets_list, flat_probs, chosen_probs = validate_sampling_supports(
             meta.get("output_token_sampling_mask"),
             meta.get("output_token_sampling_logprobs"),
             response_tokens,
             probabilities=plan.sampling_probabilities,
+            selected_logprobs=(
+                meta.get("output_token_sampling_selected_logprobs")
+                if sampling_mask_partial
+                else None
+            ),
+            partial_support=sampling_mask_partial,
         )
         mask_ids = np.asarray(ids_list, dtype=np.int64)
         mask_offsets = np.asarray(offsets_list, dtype=np.int64)
@@ -737,5 +804,6 @@ def extract_captured_sequence(
         sampling_mask_offsets=mask_offsets,
         sampling_mask_logprobs=mask_logprobs,
         sampling_logprobs=sampling_logprobs,
+        sampling_mask_partial=sampling_mask_partial,
         ttl_seconds=float(plan.ttl_seconds),
     )

@@ -110,12 +110,16 @@ def _post_asample(
     )
 
 
-@pytest.mark.parametrize("sdk_style", ["helper", "drop_in"])
+@pytest.mark.parametrize(
+    ("sdk_style", "prob_mode"),
+    [("helper", "support"), ("drop_in", "support"), ("drop_in", "top_k")],
+)
 def test_full_sdk_to_sidecar_to_capture_store_to_engine_roundtrip(
-    tmp_path: Path, sdk_style: str
+    tmp_path: Path, sdk_style: str, prob_mode: str
 ) -> None:
     store = InMemoryCaptureStore()
     seen_commands: list[ForwardBackwardInput] = []
+    is_top_k = prob_mode == "top_k"
 
     class _CapturingExecutor(TinkerStubExecutor):
         async def execute_forward_backward_batch(
@@ -130,31 +134,39 @@ def test_full_sdk_to_sidecar_to_capture_store_to_engine_roundtrip(
         assert "_spindle_capture" not in body
         assert body.get("return_routed_experts") is True
         assert body.get("return_sampling_mask") is True
-        assert body.get("sampling_logprobs_mode") == "support"
-        assert body["sampling_params"]["top_k"] == 64
+        assert body.get("sampling_logprobs_mode") == prob_mode
+        assert body["sampling_params"]["top_k"] == (-1 if is_top_k else 64)
         prompt = body["input_ids"]
-        response = [42, 43]
+        response = [42, 99] if is_top_k else [42, 43]
         routes = np.arange((len(prompt) + len(response) - 1) * 2 * 4, dtype="<i4")
-        return httpx.Response(
-            200,
-            json={
-                "meta_info": {
-                    "finish_reason": {"type": "stop"},
-                    "output_token_logprobs": [
-                        [math.log(0.75), 42],
-                        [math.log(0.75), 43],
-                    ],
-                    "routed_experts": base64.b64encode(routes.tobytes()).decode(
-                        "ascii"
-                    ),
-                    "output_token_sampling_mask": [[42, 99], [43, 98]],
-                    "output_token_sampling_logprobs": [
-                        [math.log(0.75), math.log(0.25)],
-                        [math.log(0.75), math.log(0.25)],
-                    ],
-                }
-            },
-        )
+        meta: dict[str, object] = {
+            "finish_reason": {"type": "stop"},
+            "output_token_logprobs": [
+                [math.log(0.6 if is_top_k else 0.75), response[0]],
+                [math.log(0.05 if is_top_k else 0.75), response[1]],
+            ],
+            "routed_experts": base64.b64encode(routes.tobytes()).decode("ascii"),
+            "output_token_sampling_mask": (
+                [[42, 43], [10, 11]] if is_top_k else [[42, 99], [43, 98]]
+            ),
+            "output_token_sampling_logprobs": (
+                [
+                    [math.log(0.6), math.log(0.25)],
+                    [math.log(0.5), math.log(0.3)],
+                ]
+                if is_top_k
+                else [
+                    [math.log(0.75), math.log(0.25)],
+                    [math.log(0.75), math.log(0.25)],
+                ]
+            ),
+        }
+        if is_top_k:
+            meta["output_token_sampling_selected_logprobs"] = [
+                math.log(0.6),
+                math.log(0.05),
+            ]
+        return httpx.Response(200, json={"meta_info": meta})
 
     sidecar_app = create_sidecar_app(
         SnapshotBulletin(tmp_path / "bulletin"),
@@ -215,7 +227,11 @@ def test_full_sdk_to_sidecar_to_capture_store_to_engine_roundtrip(
     )
 
     with serve(app) as url:
-        requested = StabilityInfo(routed_experts=True, sampling_probabilities=True)
+        requested = StabilityInfo(
+            routed_experts=True,
+            sampling_probabilities=True,
+            sampling_probabilities_mode="top_k" if is_top_k else None,
+        )
         if sdk_style == "drop_in":
             service = SpindleServiceClient(base_url=url, api_key="tml-test")
             training = service.create_lora_training_client(base_model="Qwen/Qwen3-8B")
@@ -235,7 +251,7 @@ def test_full_sdk_to_sidecar_to_capture_store_to_engine_roundtrip(
             sampling_params=types.SamplingParams(max_tokens=4, temperature=0.8),
         ).result()
         seq = sample_resp.sequences[0]
-        assert seq.tokens == [42, 43]
+        assert seq.tokens == ([42, 99] if is_top_k else [42, 43])
         assert seq.sequence_id
 
         tokens = prompt_tokens + seq.tokens
@@ -280,7 +296,85 @@ def test_full_sdk_to_sidecar_to_capture_store_to_engine_roundtrip(
         assert "sampling_mask_ids" in delivered_inputs
         assert "sampling_mask_offsets" in delivered_inputs
         assert "sampling_mask_logprobs" in delivered_inputs
-        assert delivered.loss_fn_config == {"sampling_temperature": 0.8}
+        expected_cfg = (
+            {"sampling_temperature": 0.8, "head_tail": 1.0}
+            if is_top_k
+            else {"sampling_temperature": 0.8}
+        )
+        assert delivered.loss_fn_config == expected_cfg
+        if is_top_k:
+            np.testing.assert_allclose(
+                delivered_inputs["logprobs"].to_numpy()[2:],
+                [math.log(0.6), math.log(0.05)],
+                rtol=1e-5,
+            )
+            with pytest.raises(
+                tinker.RequestFailedError, match="requires complete sampling support"
+            ):
+                training.forward_backward([datum], loss_fn="mis").result()
+            ce_datum = types.Datum(
+                model_input=types.ModelInput.from_ints(tokens[:-1]),
+                loss_fn_inputs={
+                    "target_tokens": tokens[1:],
+                    "weights": [0.0, 0.0, 1.0, 1.0],
+                },
+            ).with_provenance(
+                model_input=datum.model_input_spans,
+                loss_fn_inputs=datum.loss_fn_input_spans,
+            )
+            training.forward_backward([ce_datum], loss_fn="cross_entropy").result()
+            assert "sampling_mask_ids" not in seen_commands[-1].data[0].loss_fn_inputs
+            explicit_datum = types.Datum(
+                model_input=types.ModelInput.from_ints(tokens[:-1]),
+                loss_fn_inputs={
+                    "target_tokens": tokens[1:],
+                    "advantages": [0.0, 0.0, 1.0, 1.0],
+                    "logprobs": [0.0, 0.0, math.log(0.6), math.log(0.4)],
+                    "sampling_mask_ids": types.TensorData(
+                        data=[42, 43, 42, 43], dtype="int64", shape=[4]
+                    ),
+                    "sampling_mask_offsets": types.TensorData(
+                        data=[0, 0, 0, 2, 4], dtype="int64", shape=[5]
+                    ),
+                    "sampling_mask_logprobs": types.TensorData(
+                        data=[
+                            math.log(0.6),
+                            math.log(0.4),
+                            math.log(0.6),
+                            math.log(0.4),
+                        ],
+                        dtype="float32",
+                        shape=[4],
+                    ),
+                },
+            )
+            with pytest.raises(
+                tinker.RequestFailedError, match="cannot mix explicit sampling_mask"
+            ):
+                training.forward_backward(
+                    [datum, explicit_datum], loss_fn="score_centered"
+                ).result()
+            # Same guard when explicit sampling_mask_ids appears on a datum that also has provenance spans.
+            explicit_with_prov = explicit_datum.with_provenance(
+                model_input=datum.model_input_spans,
+                loss_fn_inputs=datum.loss_fn_input_spans,
+            )
+            with pytest.raises(
+                tinker.RequestFailedError, match="cannot mix explicit sampling_mask"
+            ):
+                training.forward_backward(
+                    [datum, explicit_with_prov], loss_fn="score_centered"
+                ).result()
+        else:
+            with pytest.raises(
+                tinker.RequestFailedError,
+                match="head_tail=1 cannot be used with complete sampling support captures",
+            ):
+                training.forward_backward(
+                    [datum],
+                    loss_fn="score_centered",
+                    loss_fn_config={"head_tail": 1.0},
+                ).result()
 
         session_id = service.holder.get_session_id()
         resp = httpx.post(
