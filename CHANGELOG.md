@@ -26,6 +26,7 @@ A Spindle server now serves Tinker's OpenAI-compatible API, so a stock OpenAI cl
 
 ### Fixed
 
+- LoRA sampler containers now run a background health watchdog against SGLang's `/health` endpoint and retire replicas after four consecutive failed probes, and sampler child supervisors retire the container when either process exits unexpectedly.
 - Named sampling checkpoints persist their metadata only on the configured bulletin volume, rather than duplicating it in the artifacts Dict. A fresh deployment using that volume can open their Tinker paths without the original artifacts Dict or trainer session.
 - Megatron full fine-tuning and Miles trainers return the same log-probs for repeated forwards of a packed batch on B200 and B300. A Triton miscompile in a flash-linear-attention kernel made them differ by up to 0.3 in probability. Existing deployments pick up the fix with `spindle deploy --refresh-trainer <config>`.
 - DeepSeek-V4.1-Flash DSPARK samplers no longer fail when a prompt-scoring request shares a speculative verify batch with a sampling request.
