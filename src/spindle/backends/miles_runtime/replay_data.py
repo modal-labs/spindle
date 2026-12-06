@@ -38,7 +38,12 @@ def install_distribution_sharding(conversion):
     conversion._package_shards = package
 
 
-def replay_row(inputs, targets: np.ndarray) -> dict:
+def replay_row(
+    inputs,
+    targets: np.ndarray,
+    *,
+    allow_partial_support: bool = False,
+) -> dict:
     row = {}
     n = len(targets)
     for name in (REPLAY_FIELDS - {"sampling_mask_logprobs"}) & inputs.keys():
@@ -127,9 +132,11 @@ def replay_row(inputs, targets: np.ndarray) -> dict:
                     else np.isin(candidates, support).all()
                 )
                 duplicate = has_duplicate_tokens(support)
-            if not contains or duplicate:
+            if (not allow_partial_support and not contains) or duplicate:
                 raise ValueError(
                     "each sampling support must contain its target and have no duplicate ids"
+                    if not allow_partial_support
+                    else "each sampling support must have no duplicate ids"
                 )
     probabilities = inputs.get("sampling_mask_logprobs")
     if probabilities is not None:

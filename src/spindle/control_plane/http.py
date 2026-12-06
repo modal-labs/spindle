@@ -727,7 +727,17 @@ def create_control_plane_app(
                 if recipe is not None
                 else getattr(definition, "stability_info", None)
             )
-            plan = resolve_capture_plan(record_stability, recipe_stability)
+            backend_name = (
+                getattr(recipe, "backend", None)
+                if recipe is not None
+                else getattr(definition, "backend", None)
+            )
+            plan = resolve_capture_plan(
+                record_stability,
+                recipe_stability,
+                sampling_params=request.get("sampling_params") or {},
+                supports_head_tail=backend_name != "megatron",
+            )
             if plan is not None:
                 capture_plan = plan.to_wire_dict()
         request_id = (

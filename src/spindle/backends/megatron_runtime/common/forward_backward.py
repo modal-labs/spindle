@@ -12,6 +12,7 @@ from tinker import ForwardBackwardOutput, TensorData
 from spindle.backends.candidate_logprobs import CandidateLogProbs
 from spindle.backends.score_centering import (
     REPLAY_LOSSES,
+    is_head_tail,
     policy_objective,
     replay_logprobs,
     validate_loss_config,
@@ -141,6 +142,7 @@ RL_LOSSES = frozenset(
         "dppo",
         "mis",
         "score_centered",
+        "score_centered_tis",
         "score_centered_mis",
     }
 )
@@ -161,6 +163,8 @@ def build_sequence_batches(
 
     loss_name = batch.loss_fn
     loss_config = _loss_config(loss_name, dict(batch.loss_fn_config))
+    if loss_name in REPLAY_LOSSES and is_head_tail(loss_config):
+        raise ValueError("head_tail score centering requires the Miles backend")
     sequence_batches = []
     for job_id, item in enumerate(batch.items):
         slot = adapter_slots[item.model_id] if adapter_slots is not None else None
@@ -975,6 +979,7 @@ def build_outputs(
                     "dppo": "MegatronDPPOLoss",
                     "mis": "MegatronMISLoss",
                     "score_centered": "MegatronScoreCenteredLoss",
+                    "score_centered_tis": "MegatronScoreCenteredTISLoss",
                     "score_centered_mis": "MegatronScoreCenteredMISLoss",
                 }[str(batch.loss_fn)],
                 loss_fn_outputs=loss_outputs,

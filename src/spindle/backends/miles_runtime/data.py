@@ -10,6 +10,7 @@ from tinker import ForwardBackwardOutput, TensorData
 from spindle.backends.contract import ForwardBatch
 from spindle.backends.score_centering import (
     REPLAY_LOSSES,
+    is_head_tail,
     validate_loss_config,
     validate_support,
 )
@@ -73,6 +74,9 @@ def prepare_batch(
         validate_loss_config(batch.loss_fn, dict(batch.loss_fn_config))
     if sequence_alignment < 1:
         raise ValueError("sequence_alignment must be at least 1")
+    head_tail = (
+        is_head_tail(batch.loss_fn_config) if batch.loss_fn in REPLAY_LOSSES else False
+    )
     entries: list[tuple[int, int, int, dict[str, Any], int]] = []
     for item_index, item in enumerate(batch.items):
         if item.model_id not in slots:
@@ -80,7 +84,12 @@ def prepare_batch(
         if not item.data:
             raise ValueError(f"forward_backward has no data for model {item.model_id}")
         for datum_index, datum in enumerate(item.data):
-            row = _datum_row(datum, batch.loss_fn, datum_index)
+            row = _datum_row(
+                datum,
+                batch.loss_fn,
+                datum_index,
+                head_tail=head_tail,
+            )
             target_length = int(row["target_len"])
             _align_row(row, sequence_alignment)
             entries.append(
@@ -214,7 +223,13 @@ def _metrics(complete, loss, tokens):
     return metrics
 
 
-def _datum_row(datum, loss_fn: str, datum_index: int) -> dict[str, Any]:
+def _datum_row(
+    datum,
+    loss_fn: str,
+    datum_index: int,
+    *,
+    head_tail: bool = False,
+) -> dict[str, Any]:
     inputs = datum.loss_fn_inputs
     input_tokens = np.asarray(datum.model_input.to_ints(), dtype=np.int64)
     if not input_tokens.size:
@@ -285,8 +300,9 @@ def _datum_row(datum, loss_fn: str, datum_index: int) -> dict[str, Any]:
             targets,
             row["weights"],
             centered=loss_fn != "mis",
+            head_tail=head_tail,
         )
-    row.update(replay_row(inputs, targets))
+    row.update(replay_row(inputs, targets, allow_partial_support=head_tail))
     return row
 
 
