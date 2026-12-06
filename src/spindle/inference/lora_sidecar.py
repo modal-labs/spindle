@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from stitch.types import VersionConstraint, VersionRef
 
 from spindle.stability import (
+    SGLANG_CAPTURE_META_KEYS,
     CapturePlan,
     CaptureStore,
     extract_captured_sequence,
@@ -32,6 +33,10 @@ from .streaming import ClosingStreamingResponse
 ABORT_TIMEOUT_SECONDS = 2.0
 ROUTING_CATALOG_PATH = Path("/tmp/spindle-routing-work.json")
 ROUTING_CATALOG_REFRESH_SECONDS = 0.5
+WEIGHT_VERSION_START_HEADER = "x-spindle-weight-version-start"
+WEIGHT_VERSION_END_HEADER = "x-spindle-weight-version-end"
+ACCEPT_VERSION_HEADERS_HEADER = "x-spindle-accept-version-headers"
+MAX_INLINE_STAMP_BYTES = 1 << 20
 
 
 def _routing_adapter(payload: dict) -> str:
@@ -168,10 +173,15 @@ def create_app(
         # Deduplicate scalar attempts. Preserve the existing batch-ID path;
         # its separate engine request IDs do not identify one shared attempt.
         replay_id = rid if isinstance(rid, str) else object()
+        accept_version_headers = (
+            request.headers.get(ACCEPT_VERSION_HEADERS_HEADER) == "1"
+        )
         response = await app.state.request_replay.run(
             replay_id,
             await request.body(),
-            lambda: generate_once(payload),
+            lambda: generate_once(
+                payload, accept_version_headers=accept_version_headers
+            ),
             request.is_disconnected,
         )
         if response is None:
@@ -204,11 +214,15 @@ def create_app(
         else:
             work["adapter"] = adapter
 
-    async def generate_once(payload: dict) -> Response:
+    async def generate_once(
+        payload: dict, *, accept_version_headers: bool = False
+    ) -> Response:
         rid = payload["rid"]
         remember_request(payload)
         try:
-            return await generate_response(payload)
+            return await generate_response(
+                payload, accept_version_headers=accept_version_headers
+            )
         finally:
             forget_request(rid)
 
@@ -241,7 +255,9 @@ def create_app(
         payload["lora_path"] = ref.identity
         return ref.version
 
-    async def generate_response(payload: dict) -> Response:
+    async def generate_response(
+        payload: dict, *, accept_version_headers: bool = False
+    ) -> Response:
         capture_spec = payload.pop("_spindle_capture", None)
         served_version = await resolve_adapter(payload)
         if isinstance(served_version, Response):
@@ -249,6 +265,26 @@ def create_app(
 
         remember_request(payload, payload.get("lora_path", "base"))
         response = await _post_generate(app.state.client, payload)
+        version_headers = (
+            {
+                WEIGHT_VERSION_START_HEADER: str(served_version),
+                WEIGHT_VERSION_END_HEADER: str(served_version),
+            }
+            if served_version is not None and response.is_success
+            else None
+        )
+        needs_capture = capture_spec is not None and response.is_success
+        needs_inline_stamp = version_headers is not None and (
+            not accept_version_headers
+            or len(response.content) <= MAX_INLINE_STAMP_BYTES
+        )
+        if not needs_capture and not needs_inline_stamp:
+            return Response(
+                content=response.content,
+                status_code=response.status_code,
+                media_type=response.headers.get("content-type"),
+                headers=version_headers,
+            )
         try:
             body = response.json()
         except ValueError:
@@ -256,35 +292,40 @@ def create_app(
                 content=response.content,
                 status_code=response.status_code,
                 media_type=response.headers.get("content-type"),
+                headers=version_headers,
             )
-        if served_version is not None and isinstance(body, dict):
+        if version_headers is not None and isinstance(body, dict):
             metadata = body.setdefault("meta_info", {})
             metadata["weight_version_start"] = served_version
             metadata["weight_version_end"] = served_version
-        if (
-            capture_spec is not None
-            and response.status_code < 400
-            and isinstance(body, dict)
-        ):
-            if capture_store is None:
-                return JSONResponse(
-                    {
-                        "error": "stability capture store is not configured on this replica"
-                    },
-                    status_code=500,
-                )
-            try:
-                await _persist_capture(
-                    capture_store,
-                    body,
-                    payload.get("input_ids") or (),
-                    capture_spec,
-                    num_layers=capture_num_layers,
-                    experts_per_token=capture_experts_per_token,
-                )
-            except ValueError as exc:
-                return JSONResponse({"error": str(exc)}, status_code=400)
-        return JSONResponse(body, status_code=response.status_code)
+        if needs_capture and isinstance(body, dict):
+            if _is_aborted_generation(body):
+                meta = body.get("meta_info")
+                if isinstance(meta, dict):
+                    for key in SGLANG_CAPTURE_META_KEYS:
+                        meta.pop(key, None)
+            else:
+                if capture_store is None:
+                    return JSONResponse(
+                        {
+                            "error": "stability capture store is not configured on this replica"
+                        },
+                        status_code=500,
+                    )
+                try:
+                    await _persist_capture(
+                        capture_store,
+                        body,
+                        payload.get("input_ids") or (),
+                        capture_spec,
+                        num_layers=capture_num_layers,
+                        experts_per_token=capture_experts_per_token,
+                    )
+                except ValueError as exc:
+                    return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse(
+            body, status_code=response.status_code, headers=version_headers
+        )
 
     @app.post("/tokenize")
     async def tokenize(request: Request) -> Response:
@@ -501,6 +542,16 @@ async def _abort(client: httpx.AsyncClient, rid) -> None:
             )
     except TimeoutError:
         pass
+
+
+def _is_aborted_generation(body: dict) -> bool:
+    meta = body.get("meta_info")
+    if not isinstance(meta, dict):
+        return False
+    finish = meta.get("finish_reason")
+    if isinstance(finish, dict):
+        finish = finish.get("type")
+    return finish == "abort"
 
 
 def _response_tokens(body: dict) -> list[int]:
