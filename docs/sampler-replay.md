@@ -32,10 +32,39 @@ stability_info = {
     "routed_experts": "allowed",          # "off" | "allowed" | "default"
     "sampling_mask": "default",           # "off" | "allowed" | "default"
     "sampling_probabilities": "allowed",  # implies sampling_mask
-    "sampling_mask_top_k": 64,            # optional implicit top_k cap
+    "sampling_probabilities_mode": "auto",  # "auto" | "support" | "top_k"
+    "sampling_mask_top_k": 64,            # optional implicit top_k cap (support mode only)
     "ttl_seconds": 86400,                 # retention inside a live session (24h default)
 }
 ```
+
+### Filtered vs. unfiltered score centering
+
+Score centering (`score_centered`, `score_centered_tis`, `score_centered_mis`)
+supports two sampling regimes without altering `SamplingParams`:
+
+- **Unfiltered (`top_k == -1`, `top_p == 1.0`, `temperature >= 1e-6`)**: captures
+  each token's top-32 behavior probabilities and chosen-token logprob
+  (`sampling_probabilities_mode="top_k"`), stores `format_version=3`
+  (`sampling_mask_partial=True`), and trains with head+tail score centering
+  (`loss_fn_config["head_tail"] = 1.0`) via Miles's `score_centering` module.
+- **Filtered (`top_k >= 1` or `top_p < 1.0` or greedy `temperature < 1e-6`)**:
+  captures the exact realized support (`sampling_probabilities_mode="support"`)
+  and requires greedy sampling or bounded `top_k` (`1..4096`). Filtered
+  sampling cannot use `sampling_probabilities_mode="top_k"` because head+tail
+  normalizes over the full vocabulary.
+
+With `sampling_probabilities_mode="auto"` (the recipe default when
+`sampling_mask_top_k` is unset), `/api/v1/asample` selects `"top_k"` for
+unfiltered requests and `"support"` for bounded filtered requests, failing fast
+with HTTP 400 on unbounded `top_p < 1.0`. Complete and partial captures cannot
+be mixed in one `forward_backward` call, and `head_tail=1` is rejected on
+complete support captures.
+
+Default importance-sampling bounds are `mis_low=0.2, mis_high=5.0` for `mis` and
+`score_centered_mis` (override via `loss_fn_config`, e.g. `{"mis_low": 0.5,
+"mis_high": 5.0}` to match arXiv:2609.20807 Table 1) and `tis_clip=2.0` for
+`score_centered_tis`.
 
 | Recipe policy | Bare `record_stability_info=True` | `StabilityInfo(field=True)` | `StabilityInfo` field omitted (`None`) or `False` |
 | --- | --- | --- | --- |

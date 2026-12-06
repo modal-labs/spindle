@@ -2,6 +2,7 @@
 
 import math
 
+import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
@@ -15,7 +16,7 @@ from spindle.backends.megatron_runtime.common.forward_backward import (
     pack_microbatches,
     pad_microbatches,
 )
-from spindle.backends.score_centering import replay_logprobs
+from spindle.backends.score_centering import replay_logprobs, validate_support
 from spindle.backends.miles_runtime.data import prepare_batch
 
 
@@ -59,7 +60,9 @@ def native_loss(logits, batch):
     return _loss(lp, {**batch, "score_correction": correction})[0]
 
 
-@pytest.mark.parametrize("loss", ["score_centered", "score_centered_mis"])
+@pytest.mark.parametrize(
+    "loss", ["score_centered", "score_centered_tis", "score_centered_mis"]
+)
 def test_constant_advantage_has_zero_expected_gradient_even_with_masking(loss):
     q = [0.1, 0.3, 0.6]
     batch = make_batch([0, 2, 3], q, q, loss=loss)
@@ -179,7 +182,9 @@ def test_tensor_parallel_gradient_matches_unsharded_reference(tmp_path):
     mp.spawn(_check_vocab_partition, args=(f"file://{tmp_path}/rendezvous",), nprocs=2)
 
 
-@pytest.mark.parametrize("name", ["mis", "score_centered", "score_centered_mis"])
+@pytest.mark.parametrize(
+    "name", ["mis", "score_centered", "score_centered_tis", "score_centered_mis"]
+)
 @pytest.mark.parametrize("backend", ["miles", "megatron"])
 def test_replay_requires_explicit_temperature_and_support(name, backend):
     datum = Datum(
@@ -197,3 +202,51 @@ def test_replay_requires_explicit_temperature_and_support(name, backend):
         prepare({})
     with pytest.raises(ValueError, match="replay tensors"):
         prepare({"sampling_temperature": 0.8})
+
+
+@pytest.mark.parametrize("target", [0, 1])
+def test_exact_support_tis_zero_prob_candidate_stays_finite(target: int) -> None:
+    logits = torch.tensor([[0.0, -torch.inf]], dtype=torch.float32, requires_grad=True)
+    batch = {
+        "token_indices": torch.tensor([0]),
+        "labels": torch.tensor([target]),
+        "sampling_logprobs": torch.tensor([math.log(0.5)]),
+        "sampling_mask_ids": torch.tensor([0, 1]),
+        "sampling_mask_offsets": torch.tensor([0, 2]),
+        "sampling_mask_logprobs": torch.tensor([math.log(0.5), math.log(0.5)]),
+        "loss_name": "score_centered_tis",
+        "loss_config": {"sampling_temperature": 1.0, "tis_clip": 2.0},
+        "loss_mask": torch.tensor([1.0]),
+        "advantages": torch.tensor([1.0]),
+    }
+    lp, correction, diagnostics = replay_logprobs(logits, batch)
+    loss, _ = _loss(lp, {**batch, "score_correction": correction})
+    assert torch.isfinite(loss)
+    assert torch.isfinite(diagnostics["entropy"]).all()
+    loss.backward()
+    assert torch.isfinite(logits.grad[:, 0]).all()
+
+
+@pytest.mark.parametrize(
+    ("head_tail", "width"),
+    [(True, 129), (False, 4097)],
+)
+def test_validate_support_rejects_oversized_support_width(
+    head_tail: bool, width: int
+) -> None:
+    ids = list(range(width))
+    logq = [-math.log(width)] * width
+    inputs = {
+        "logprobs": TensorData(data=[-math.log(width)], dtype="float32", shape=[1]),
+        "sampling_mask_ids": TensorData(data=ids, dtype="int64", shape=[width]),
+        "sampling_mask_offsets": TensorData(data=[0, width], dtype="int64", shape=[2]),
+        "sampling_mask_logprobs": TensorData(data=logq, dtype="float32", shape=[width]),
+    }
+    with pytest.raises(ValueError, match="exceeds limit"):
+        validate_support(
+            inputs,
+            labels=np.array([0], dtype=np.int64),
+            weights=np.array([1.0], dtype=np.float32),
+            centered=True,
+            head_tail=head_tail,
+        )

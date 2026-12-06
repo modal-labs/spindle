@@ -38,7 +38,12 @@ def install_distribution_sharding(conversion):
     conversion._package_shards = package
 
 
-def replay_row(inputs, targets: np.ndarray) -> dict:
+def replay_row(
+    inputs,
+    targets: np.ndarray,
+    *,
+    allow_partial_support: bool = False,
+) -> dict:
     row = {}
     n = len(targets)
     for name in (REPLAY_FIELDS - {"sampling_mask_logprobs"}) & inputs.keys():
@@ -127,9 +132,11 @@ def replay_row(inputs, targets: np.ndarray) -> dict:
                     else np.isin(candidates, support).all()
                 )
                 duplicate = has_duplicate_tokens(support)
-            if not contains or duplicate:
+            if (not allow_partial_support and not contains) or duplicate:
                 raise ValueError(
                     "each sampling support must contain its target and have no duplicate ids"
+                    if not allow_partial_support
+                    else "each sampling support must have no duplicate ids"
                 )
     probabilities = inputs.get("sampling_mask_logprobs")
     if probabilities is not None:
@@ -152,6 +159,29 @@ def replay_row(inputs, targets: np.ndarray) -> dict:
             )
         row["sampling_mask_logprobs"] = values.astype(np.float32)
     return row
+
+
+def validate_row_limits(
+    slot_rows, *, vocab_size: int | None, max_tokens: int | None
+) -> None:
+    """Check token IDs and datum length before dispatching to any GPU rank."""
+    for _, row in slot_rows:
+        tokens = row.get("target_len", 0)
+        if max_tokens is not None and tokens > max_tokens:
+            raise ValueError(
+                f"a datum has {tokens} tokens; this deployment trains "
+                f"at most {max_tokens} per datum"
+            )
+        if vocab_size is None:
+            continue
+        for name in ("target_tokens", "tokens", "sampling_mask_ids"):
+            values = np.asarray(row.get(name, ()))
+            if values.size and (values.min() < 0 or values.max() >= vocab_size):
+                field = "model_input" if name == "tokens" else name
+                raise ValueError(
+                    f"{field} token IDs must be below the model's vocabulary size "
+                    f"({vocab_size})"
+                )
 
 
 def validate_routed_experts(

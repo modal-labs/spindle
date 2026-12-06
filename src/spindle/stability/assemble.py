@@ -34,8 +34,12 @@ class _DatumLike(Protocol):
     def loss_fn_inputs(self) -> Mapping[str, _TensorLike]: ...
 
 
-MASK_REQUIRED_LOSSES = frozenset({"mis", "score_centered", "score_centered_mis"})
-PROBS_REQUIRED_LOSSES = frozenset({"score_centered", "score_centered_mis"})
+MASK_REQUIRED_LOSSES = frozenset(
+    {"mis", "score_centered", "score_centered_tis", "score_centered_mis"}
+)
+PROBS_REQUIRED_LOSSES = frozenset(
+    {"score_centered", "score_centered_tis", "score_centered_mis"}
+)
 
 ALL_CAPTURES = RECORDED_FIELDS
 MEGATRON_CAPTURES = frozenset({"sampling_mask", "sampling_probabilities"})
@@ -141,12 +145,16 @@ def assemble_payload(
 
     new_data: list[object] = []
     temperatures: set[float] = set()
+    partial_modes: set[bool] = set()
+    has_explicit_mask = False
     for datum in payload.data:
+        if "sampling_mask_ids" in datum.loss_fn_inputs:
+            has_explicit_mask = True
         model_spans, loss_spans = datum_provenance_spans(datum)
         if model_spans is None or loss_spans is None:
             new_data.append(datum)
             continue
-        assembled_datum, datum_temps = _assemble_datum(
+        assembled_datum, datum_temps, datum_partial = _assemble_datum(
             datum,
             model_spans,
             loss_spans,
@@ -158,10 +166,42 @@ def assemble_payload(
         )
         new_data.append(assembled_datum)
         temperatures.update(datum_temps)
+        partial_modes.update(datum_partial)
 
     loss_fn_config = (
         dict(payload.loss_fn_config) if payload.loss_fn_config is not None else None
     )
+    if len(partial_modes) > 1:
+        raise ValueError(
+            "cannot mix complete sampling support and partial top-k captures "
+            "in one forward_backward call"
+        )
+    if partial_modes == {True}:
+        if has_explicit_mask and (
+            loss_fn_config is None
+            or "head_tail" not in loss_fn_config
+            or loss_fn_config["head_tail"] != 1.0
+        ):
+            raise ValueError(
+                "cannot mix explicit sampling_mask inputs with partial top-k "
+                "provenance captures unless head_tail=1 is set explicitly"
+            )
+        if loss_fn_config is None or "head_tail" not in loss_fn_config:
+            loss_fn_config = dict(loss_fn_config or {})
+            loss_fn_config["head_tail"] = 1.0
+        elif loss_fn_config["head_tail"] == 0.0:
+            raise ValueError(
+                "head_tail=0 cannot be used with partial top-k sampling captures"
+            )
+    elif (
+        partial_modes == {False}
+        and loss_fn_config is not None
+        and "head_tail" in loss_fn_config
+        and loss_fn_config["head_tail"] == 1.0
+    ):
+        raise ValueError(
+            "head_tail=1 cannot be used with complete sampling support captures"
+        )
     if temperatures and (
         loss_fn_config is None or "sampling_temperature" not in loss_fn_config
     ):
@@ -284,7 +324,7 @@ def _assemble_datum(
     session_id: str | None,
     supported_captures: frozenset[str],
     auto_apply_mask: bool = True,
-) -> tuple[DatumModel, set[float]]:
+) -> tuple[DatumModel, set[float], set[bool]]:
     if not required_fields_for_loss(loss_fn) and any(
         sequences.get(span.sequence_id) is None for span in (*model_spans, *loss_spans)
     ):
@@ -293,6 +333,7 @@ def _assemble_datum(
                 model_input=datum.model_input,
                 loss_fn_inputs=dict(datum.loss_fn_inputs),
             ),
+            set(),
             set(),
         )
 
@@ -377,12 +418,21 @@ def _assemble_datum(
                 auto_apply_mask
                 and bool(sampled_loss_seqs)
                 and any(
-                    "sampling_mask" in seq.recorded_fields for seq in sampled_loss_seqs
+                    "sampling_mask" in seq.recorded_fields
+                    and not seq.sampling_mask_partial
+                    for seq in sampled_loss_seqs
                 )
             )
         )
     )
+    partial_modes: set[bool] = set()
     if should_apply_mask:
+        if loss_fn == "mis" and any(
+            seq.sampling_mask_partial for seq in sampled_loss_seqs
+        ):
+            raise ValueError(
+                "loss 'mis' requires complete sampling support, not partial top-k captures"
+            )
         id_parts: list[np.ndarray] = []
         offset_parts: list[np.ndarray] = [np.zeros(1, dtype=np.int64)]
         prob_parts: list[np.ndarray] = []
@@ -410,6 +460,11 @@ def _assemble_datum(
                 raise ValueError(
                     f"sequence {seq.sequence_id!r} is missing recorded 'sampling_probabilities'"
                 )
+            if not need_mask and seq.sampling_mask_partial:
+                raise ValueError(
+                    f"cannot auto-apply partial top-k capture for sequence {seq.sequence_id!r} "
+                    f"with loss {loss_fn!r}"
+                )
             start = span.offset
             end = span.offset + span.length
             id_start = int(seq.sampling_mask_offsets[start])
@@ -426,6 +481,7 @@ def _assemble_datum(
                 start:end
             ]
             temperatures.add(seq.temperature or 1.0)
+            partial_modes.add(seq.sampling_mask_partial)
             running += int(span_ids.size)
             pos += span.length
 
@@ -448,4 +504,5 @@ def _assemble_datum(
             loss_fn_inputs=inputs,
         ),
         temperatures,
+        partial_modes,
     )
