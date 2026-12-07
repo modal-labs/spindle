@@ -6,6 +6,9 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ### Added
 
+- `inference_rdma=True` allocates a full GPU node for a sampler and honors `platform.modal.exclude_reserved_capacity`.
+
+- Experimental Inkling-2-Small attention and unembedding multi-LoRA on an eight-B300 trainer, with a separate sampler. Routed experts stay frozen; create clients with `train_mlp=False`.
 - Head+tail score centering (`arXiv:2609.20807` Eq. 14) supports unfiltered full-vocabulary sampling (`top_k == -1`, `top_p == 1.0`, `temperature >= 1e-6`) for `score_centered`, `score_centered_tis`, and `score_centered_mis` on Miles trainers without clamping `top_k`. `sampling_probabilities_mode` defaults to `"auto"` on recipes (selecting `"top_k"` for unfiltered sampling and `"support"` for bounded filtered sampling, while rejecting unbounded `top_p < 1.0` at `/api/v1/asample`). Training delegates head+tail estimation to Miles's `score_centering` module with `loss_fn_config["head_tail"] = 1.0`.
 - `spindle.ServiceClient` and `spindle.tinker.modal_proxy_headers` attach Modal proxy-auth headers automatically for trusted HTTPS `*.modal.run` and `*.modal.direct` origins when `MODAL_PROXY_*` environment variables are set, or for any `base_url` when `modal_key` and `modal_secret` are passed explicitly.
 - Server-side stability info capture stores MoE routed experts, sampling masks, and sampling support logprobs off the client RPC hot path in per-session Modal Dicts, keyed by `sequence_id` and referenced from training via `Datum.with_provenance`. Set per-field policies (`off`, `allowed`, `default`) and `sampling_mask_top_k` in `BaseConfig.stability_info`; stock Tinker SDK clients pass `record_stability_info=True`, while `spindle.tinker` (`ServiceClient`, `TrainingClient`, `SamplingClient`, and builder helpers) accepts `StabilityInfo(...)` for Spindle-exclusive fields.
