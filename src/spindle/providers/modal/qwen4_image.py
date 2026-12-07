@@ -16,3 +16,15 @@ image_01_d89d45e = (
     .pip_install(*QWEN4_TOKENIZER_PACKAGES)
     .add_local_python_source("spindle", ignore=ignore_config_source)
 )
+
+
+image_02_461c0b0 = (
+    runtime_image_for(
+        image=SGLANG_IMAGE,
+        branch=SGLANG_BRANCH,
+        revision="461c0b0ce3ce928c7f6c17b4594eec19af32c2a1",
+        core_packages=CORE_SAMPLER_PACKAGES,
+    )
+    .pip_install(*QWEN4_TOKENIZER_PACKAGES)
+    .add_local_python_source("spindle", ignore=ignore_config_source)
+)

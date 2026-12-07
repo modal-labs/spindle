@@ -106,6 +106,8 @@ TRAINER_IMAGES = {
 SAMPLER_IMAGES = {
     # https://github.com/modal-projects/sglang/pull/120 Qwen4 checkpoint and tokenizer compatibility.
     "sglang-v0.5.23-d89d45e-qwen4": qwen4_image.image_01_d89d45e,
+    # https://github.com/modal-projects/sglang/pull/120 Qwen4 gated QKV LoRA buffer dimensions.
+    "sglang-v0.5.23-461c0b0-qwen4": qwen4_image.image_02_461c0b0,
     # https://github.com/modal-projects/sglang/pull/104 Exact speculative top-k replay in mixed scoring batches
     "sglang-v0.5.23-3db151a": rollout_image.image_04_3db151a,
     # https://github.com/modal-projects/sglang/pull/103 Build the DSPARK draft block metadata without host sequence lengths
