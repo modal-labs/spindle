@@ -15,6 +15,7 @@ class Config(Parent):
     trainer_env = {
         **Parent.trainer_env,
         "HF_MODULES_CACHE": "/tmp/huggingface/modules",
+        "CUBLAS_WORKSPACE_CONFIG": ":4096:8",
     }
     inference_gpu = "B300"
     inference_cpu = 32
@@ -39,6 +40,7 @@ class Config(Parent):
         "miles_cfg.expert_model_parallel_size": 4,
         "miles_cfg.max_lora_slots": 4,
         "miles_cfg.cli_options.moe_permute_fusion": False,
+        "miles_cfg.cli_options.deterministic_mode": True,
         "miles_cfg.cli_options.custom_model_provider_path": (
             "miles_plugins.models.qwen3_8_next.model_provider."
             "get_qwen3_8_next_model_provider"

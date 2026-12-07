@@ -331,7 +331,8 @@ The 16K and 32K recipes train rank-32 adapters on QSA attention, routed and
 shared MLPs, and the language output head. Replicated GDN projections, the PLE
 n-gram table and the vision stack remain frozen. These are text recipes and do
 not train the vision merger. Trainer and sampler images retain Qwen4's FP4 K/V
-round trip.
+round trip. The trainer uses deterministic MoE token reduction so repeated
+forwards and checkpoint-restored scores agree.
 
 Qwen4 uses tokenizer code from its model repository rather than a serialized
 fast tokenizer. These definitions opt in with `--trust-tokenizer-code`; other
