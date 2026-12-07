@@ -46,7 +46,6 @@ class Config(Parent):
         "sglang_cfg.max_loaded_loras": 16,
         "sglang_cfg.max_running_requests": 32,
         "sglang_cfg.max_queued_requests": 64,
-        "sglang_cfg.language_only": True,
         "sglang_cfg.dtype": "bfloat16",
         "sglang_cfg.disable_prefill_cuda_graph": True,
         "sglang_cfg.linear_attn_prefill_backend": "flashinfer",

@@ -12,7 +12,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from statistics import mean
-from typing import cast
+from typing import Literal, cast
 
 import numpy as np
 import tinker
@@ -47,6 +47,7 @@ class Config:
     eval_problems: int = 8
     lora_rank: int = 32
     learning_rate: float = 3e-5
+    reasoning_effort: Literal["low", "high", "xhigh", "off"] = "low"
 
 
 @dataclasses.dataclass
@@ -93,7 +94,7 @@ def play(
                 tokenize=True,
                 add_generation_prompt=True,
                 enable_thinking=False,
-                reasoning_effort="low",
+                reasoning_effort=config.reasoning_effort,
                 return_dict=False,
             ),
         )
@@ -184,10 +185,16 @@ def main() -> None:
     parser.add_argument("--save-step", type=int)
     parser.add_argument("--restore-step", type=int)
     parser.add_argument("--trust-tokenizer-code", action="store_true")
+    parser.add_argument(
+        "--reasoning-effort",
+        choices=("low", "high", "xhigh", "off"),
+        default=Config.reasoning_effort,
+    )
     args = parser.parse_args()
     config = Config(
         model=args.tokenizer[0],
         tokenizer_revision=args.tokenizer[1],
+        reasoning_effort=args.reasoning_effort,
         total_steps=args.total_steps,
         save_step=args.save_step,
         restore_step=args.restore_step,

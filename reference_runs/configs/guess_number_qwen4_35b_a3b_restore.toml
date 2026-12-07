@@ -1,7 +1,7 @@
 config = "qwen4-35b-a3b-lora-32k"
 script = "../scripts/guess_number.py"
 
-script_args = ["--trust-tokenizer-code"]
+script_args = ["--trust-tokenizer-code", "--reasoning-effort", "off"]
 
 [workload]
 tokenizer_model = "Qwen/Qwen4-35B-A3B"
@@ -11,7 +11,7 @@ save_step = 2
 restore_step = 4
 
 [config_overrides]
-name = "guess-number-qwen4-35b-a3b-restore"
+name = "guess-qwen4-35b-a3b-restore"
 trainer_gpu = "B300"
 trainer_max_instances = 1
 trainer_max_clients_per_instance = 1

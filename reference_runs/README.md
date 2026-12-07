@@ -335,5 +335,7 @@ round trip.
 
 Qwen4 uses tokenizer code from its model repository rather than a serialized
 fast tokenizer. These definitions opt in with `--trust-tokenizer-code`; other
-reference definitions keep their existing tokenizer loader. Install `tiktoken` and `xgrammar`
+reference definitions keep their existing tokenizer loader. The Qwen4 guessing
+reference also selects `--reasoning-effort off` to match its disabled-thinking
+prompts. Install `tiktoken` and `xgrammar`
 in the reference client's environment before running them.

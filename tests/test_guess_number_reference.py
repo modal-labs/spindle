@@ -55,6 +55,7 @@ def test_multiturn_history_and_format_penalty(invalid_scores: bool) -> None:
 
     def prompt(messages: list[dict], **kwargs: object) -> list[int]:
         assert kwargs["tokenize"] is True
+        assert kwargs["reasoning_effort"] == "off"
         histories.append(list(messages))
         return [10, 11]
 
@@ -66,7 +67,7 @@ def test_multiturn_history_and_format_penalty(invalid_scores: bool) -> None:
     sampler = SimpleNamespace(
         sample=lambda *args: future(SimpleNamespace(sequences=[next(responses)]))
     )
-    config = workload.Config("model", "a" * 40)
+    config = workload.Config("model", "a" * 40, reasoning_effort="off")
     if invalid_scores:
         with pytest.raises(ValueError, match="invalid logprobs"):
             workload.play(sampler, tokenizer, 42, 0, config)
