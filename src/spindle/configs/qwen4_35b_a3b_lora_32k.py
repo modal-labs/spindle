@@ -27,6 +27,7 @@ class Config(Parent):
         "miles_cfg.tensor_model_parallel_size": 1,
         "miles_cfg.expert_model_parallel_size": 4,
         "miles_cfg.max_lora_slots": 4,
+        "miles_cfg.cli_options.moe_permute_fusion": False,
         "miles_cfg.cli_options.custom_model_provider_path": (
             "miles_plugins.models.qwen3_8_next.model_provider."
             "get_qwen3_8_next_model_provider"
