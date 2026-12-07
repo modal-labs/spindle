@@ -319,3 +319,21 @@ the label; advantages subtract the group's mean reward. Checkpoints are saved
 every ten updates. `--smoke` uses two updates, four groups, eight held-out
 problems and evaluation after every update. This workload tests checkpoint
 saving, not restoration.
+
+## Qwen4 text LoRA
+
+`configs/dapo_qwen4_35b_a3b.toml` runs the DAPO workload on Qwen4-35B-A3B.
+`configs/guess_number_qwen4_35b_a3b_restore.toml` runs six retained guessing-game
+updates with a checkpoint save and optimizer restore. Both pin the tokenizer
+and weights revision and use four B300 trainer GPUs and two B300 sampler GPUs.
+
+The 16K and 32K recipes train rank-32 adapters on QSA attention, routed and
+shared MLPs, and the language output head. Replicated GDN projections, the PLE
+n-gram table and the vision stack remain frozen. These are text recipes and do
+not train the vision merger. Trainer and sampler images retain Qwen4's FP4 K/V
+round trip.
+
+Qwen4 uses tokenizer code from its model repository rather than a serialized
+fast tokenizer. These definitions opt in with `--trust-tokenizer-code`; other
+reference definitions keep their existing tokenizer loader. Install `tiktoken` and `xgrammar`
+in the reference client's environment before running them.

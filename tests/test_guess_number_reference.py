@@ -54,6 +54,7 @@ def test_multiturn_history_and_format_penalty(invalid_scores: bool) -> None:
     responses = iter([sequence(i, valid=not invalid_scores) for i in range(4)])
 
     def prompt(messages: list[dict], **kwargs: object) -> list[int]:
+        assert kwargs["tokenize"] is True
         histories.append(list(messages))
         return [10, 11]
 

@@ -1,0 +1,20 @@
+config = "qwen4-35b-a3b-lora-32k"
+script = "../scripts/guess_number.py"
+
+script_args = ["--trust-tokenizer-code"]
+
+[workload]
+tokenizer_model = "Qwen/Qwen4-35B-A3B"
+tokenizer_revision = "e45bb9529f2e6c3f4c2c91984926a3e1619f296d"
+total_steps = 6
+save_step = 2
+restore_step = 4
+
+[config_overrides]
+name = "guess-number-qwen4-35b-a3b-restore"
+trainer_gpu = "B300!"
+trainer_max_instances = 1
+trainer_max_clients_per_instance = 1
+inference_gpu = "B300!"
+inference_max_replicas = 1
+"miles_cfg.max_lora_slots" = 1

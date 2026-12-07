@@ -49,6 +49,8 @@ from . import (
     miles_v011_image,
     miles_v012_image,
     miles_v020_image,
+    miles_qwen4_image,
+    qwen4_image,
     rollout_image,
 )
 from .deployment import trainer_deployment_env
@@ -77,6 +79,8 @@ from .usage import USAGE_ROOT, sample_meter, start_usage_meter, usage_volume
 # Named images are frozen: add a new name instead of editing one. See docs/deployment-configs.md#images.
 # Each entry notes the fork PR that last changed its commit.
 TRAINER_IMAGES = {
+    # https://github.com/modal-projects/miles/pull/61 Qwen4 text LoRA and matched K/V quantization.
+    "miles-v0.2.0-25bc887-qwen4": miles_qwen4_image.image_01_25bc887,
     # https://github.com/modal-projects/miles/pull/16 Support Tinker SDK 0.29+ in Miles' Tinker layer
     "miles-v0.1.1-fdd808c": miles_v011_image.image_01_fdd808c,
     # https://github.com/modal-projects/miles/pull/42 Support per-adapter seeds in the v0.1.1 LoRA slot API
@@ -100,6 +104,8 @@ TRAINER_IMAGES = {
     "megatron-2d1fa8d-fla06": megatron_fla_image,
 }
 SAMPLER_IMAGES = {
+    # https://github.com/modal-projects/sglang/pull/120 Qwen4 checkpoint and tokenizer compatibility.
+    "sglang-v0.5.23-d89d45e-qwen4": qwen4_image.image_01_d89d45e,
     # https://github.com/modal-projects/sglang/pull/104 Exact speculative top-k replay in mixed scoring batches
     "sglang-v0.5.23-3db151a": rollout_image.image_04_3db151a,
     # https://github.com/modal-projects/sglang/pull/103 Build the DSPARK draft block metadata without host sequence lengths

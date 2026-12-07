@@ -1,0 +1,45 @@
+from spindle.configs.qwen36_35b_a3b_lora_32k import Config as Parent
+
+
+class Config(Parent):
+    name = "qwen4-35b-a3b-lora-32k"
+    trainer_image = "miles-v0.2.0-25bc887-qwen4"
+    inference_image = "sglang-v0.5.23-d89d45e-qwen4"
+    model = "Qwen/Qwen4-35B-A3B"
+    weights_revision = "e45bb9529f2e6c3f4c2c91984926a3e1619f296d"
+    trainer_gpu = "B300"
+    trainer_gpus_per_node = 4
+    trainer_cpu = 64
+    trainer_memory_mib = 262144
+    trainer_max_clients_per_instance = 4
+    trainer_env = {
+        **Parent.trainer_env,
+        "HF_MODULES_CACHE": "/tmp/huggingface/modules",
+    }
+    inference_gpu = "B300"
+    inference_cpu = 32
+    inference_memory_mib = 262144
+    inference_max_replicas = 1
+    overrides = {
+        "miles_cfg.model_type": "qwen4-35B-A3B",
+        "miles_cfg.megatron_to_hf_mode": "raw",
+        "miles_cfg.lora_type": "canonical_lora",
+        "miles_cfg.tensor_model_parallel_size": 1,
+        "miles_cfg.expert_model_parallel_size": 4,
+        "miles_cfg.max_lora_slots": 4,
+        "miles_cfg.cli_options.custom_model_provider_path": (
+            "miles_plugins.models.qwen3_8_next.model_provider."
+            "get_qwen3_8_next_model_provider"
+        ),
+        "sglang_cfg.max_loaded_loras": 16,
+        "sglang_cfg.max_running_requests": 32,
+        "sglang_cfg.max_queued_requests": 64,
+        "sglang_cfg.language_only": True,
+        "sglang_cfg.dtype": "bfloat16",
+        "sglang_cfg.disable_prefill_cuda_graph": True,
+        "sglang_cfg.linear_attn_prefill_backend": "flashinfer",
+        "sglang_cfg.mamba_ssm_dtype": "float32",
+    }
+
+
+config = Config()

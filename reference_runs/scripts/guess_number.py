@@ -17,7 +17,7 @@ from typing import cast
 import numpy as np
 import tinker
 from tinker import types
-from transformers import PreTrainedTokenizerFast
+from transformers import AutoTokenizer, PreTrainedTokenizerBase, PreTrainedTokenizerFast
 
 from dapo_math import datum
 
@@ -78,7 +78,7 @@ def response_text(text: str) -> str:
 
 def play(
     sampler: tinker.SamplingClient,
-    tokenizer: PreTrainedTokenizerFast,
+    tokenizer: PreTrainedTokenizerBase,
     answer: int,
     seed: int,
     config: Config,
@@ -90,6 +90,7 @@ def play(
             list[int],
             tokenizer.apply_chat_template(
                 messages,
+                tokenize=True,
                 add_generation_prompt=True,
                 enable_thinking=False,
                 reasoning_effort="low",
@@ -131,7 +132,7 @@ def play(
 
 def sample(
     sampler: tinker.SamplingClient,
-    tokenizer: PreTrainedTokenizerFast,
+    tokenizer: PreTrainedTokenizerBase,
     answers: list[int],
     count: int,
     seed: int,
@@ -182,6 +183,7 @@ def main() -> None:
     parser.add_argument("--initial-evaluations", type=int)
     parser.add_argument("--save-step", type=int)
     parser.add_argument("--restore-step", type=int)
+    parser.add_argument("--trust-tokenizer-code", action="store_true")
     args = parser.parse_args()
     config = Config(
         model=args.tokenizer[0],
@@ -212,8 +214,17 @@ def main() -> None:
             stream.write(json.dumps(line, allow_nan=False) + "\n")
         print(json.dumps(line, allow_nan=False), flush=True)
 
-    tokenizer = PreTrainedTokenizerFast.from_pretrained(
-        config.model, revision=config.tokenizer_revision
+    tokenizer = cast(
+        PreTrainedTokenizerBase,
+        (
+            AutoTokenizer.from_pretrained(
+                config.model, revision=config.tokenizer_revision, trust_remote_code=True
+            )
+            if args.trust_tokenizer_code
+            else PreTrainedTokenizerFast.from_pretrained(
+                config.model, revision=config.tokenizer_revision
+            )
+        ),
     )
     answers = random.Random(config.seed).sample(range(1024), 1024)
     held_out = answers[int(1024 * 0.9) :][: config.eval_problems]

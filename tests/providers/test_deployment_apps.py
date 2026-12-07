@@ -30,6 +30,8 @@ from spindle.providers.modal import (
     miles_v011_image,
     miles_v012_image,
     miles_v020_image,
+    miles_qwen4_image,
+    qwen4_image,
     rollout_image,
 )
 from spindle.providers.modal.fft_pool import FFTPoolSpec
@@ -703,6 +705,8 @@ FORK_IMAGE_MODULES = (
     miles_v011_image,
     miles_v012_image,
     miles_v020_image,
+    miles_qwen4_image,
+    qwen4_image,
     rollout_image,
     deepseek_v41_image,
     glm53_image,
