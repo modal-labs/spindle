@@ -12,6 +12,10 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 - Incremental routed-expert capture accepts `routed_experts_start_len` on `StabilityInfo` and `StabilitySamplingClient.sample()` / `sample_async()` so multi-turn trajectories capture only new turn routes without re-reading earlier prefix tokens from SGLang.
 - Miles v0.2.0 LoRA trainers support asynchronous checkpoint persistence and remote rank-0 sampler publishing. Checkpoints capture detached host snapshots on the GPU lane and write DCP shards directly into the checkpoint directory on a background concurrency group, so other models keep training without waiting for storage writes. Set `checkpoint_persistence_concurrency` on a `BaseConfig` (default `1`) to control how many checkpoint saves persist at once.
 
+### Changed
+
+- Qwen LoRA recipes that trained on `miles-v0.2.0-e814245` (Qwen2.5, Qwen3, Qwen3.5 and Qwen3.8) now train on `miles-v0.2.0-9e5c16c`. Its native multi-LoRA layers skip adapter slots that have no tokens in a batch, so calls that use few of a recipe's slots take less trainer time. On Qwen3-4B with one of 8 slots in use, a `forward_backward` at 2,048 tokens per GPU took 0.53 s, against 0.85 s for the previous slot code on the same host. For the same weights, log-probabilities and losses were bit-identical on the recipes tested, and training stayed within run-to-run noise. After a deploy, running trainers finish their current runs and new runs start on the new image. Checkpoints saved on `miles-v0.2.0-e814245` restore on it and log a `spindle_checkpoint_revision_mismatch` event. `gpt-oss-20b-lora-32k`, `gpt-oss-20b-lora-64k`, `kimi-k3-lora-32k` and `nemotron3-nano-30b-a3b-lora-64k` stay on `miles-v0.2.0-e814245`.
+
 ### Removed
 
 - Removed `spindle.sample_with_replay`, `spindle.replay`, and the client pass-through `return_routed_experts` / `return_sampling_mask` / `return_sampling_probabilities` sampling flags in favor of server-side `record_stability_info` and `Datum.with_provenance`.
