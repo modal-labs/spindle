@@ -12,7 +12,7 @@ from .image_dependencies import (
 from .rollout_image import CORE_SAMPLER_PACKAGES
 
 BASE_IMAGE = "radixark/miles:inkling-2-mini@sha256:fd701e76034c497b2c9d14fed51dc54c7f98a75daf4b8ba32a03cfc69990fb17"
-MILES_COMMIT = "12229c62ea053123b1d23248d935f02757d0c958"
+MILES_COMMIT = "143055990bddd314ad94b68f8487c9a76a7f8270"
 SGLANG_COMMIT = "4625c4486274e6dc046d42e0510d9dfaf5580b40"
 
 runtime = (

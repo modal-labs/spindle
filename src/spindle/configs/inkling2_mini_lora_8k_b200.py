@@ -7,7 +7,7 @@ class Config(SmallConfig):
     name = "inkling2-mini-lora-8k-b200"
     model = "thinkingmachines/Inkling-2-Mini"
     weights_revision = "fcd43a4241eb71e9f56f5f4d4bb125438cc613d9"
-    trainer_image = "miles-v0.2.0-12229c6-inkling2-mini-attn"
+    trainer_image = "miles-v0.2.0-1430559-inkling2-mini-attn"
     inference_image = "sglang-inkling2-mini-4625c44"
     trainer_gpu = "B200"
     trainer_gpus_per_node = 1
