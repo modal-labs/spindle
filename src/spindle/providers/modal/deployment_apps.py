@@ -80,7 +80,7 @@ from .usage import USAGE_ROOT, sample_meter, start_usage_meter, usage_volume
 # Each entry notes the fork PR that last changed its commit.
 TRAINER_IMAGES = {
     # https://github.com/modal-projects/miles/pull/61 Qwen4 text LoRA and matched K/V quantization.
-    "miles-v0.2.0-25bc887-qwen4": miles_qwen4_image.image_01_25bc887,
+    "miles-v0.2.0-f700fd1-qwen4": miles_qwen4_image.image_01_f700fd1,
     # https://github.com/modal-projects/miles/pull/16 Support Tinker SDK 0.29+ in Miles' Tinker layer
     "miles-v0.1.1-fdd808c": miles_v011_image.image_01_fdd808c,
     # https://github.com/modal-projects/miles/pull/42 Support per-adapter seeds in the v0.1.1 LoRA slot API

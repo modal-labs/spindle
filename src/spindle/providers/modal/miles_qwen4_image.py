@@ -44,4 +44,4 @@ def runtime_image(miles_commit: str) -> modal.Image:
     )
 
 
-image_01_25bc887 = runtime_image("25bc88796af8abf116fdd260bb6c48dd8dfd37ae")
+image_01_f700fd1 = runtime_image("f700fd14444d974247a5aba018bf2bd9fa4aaf6f")
