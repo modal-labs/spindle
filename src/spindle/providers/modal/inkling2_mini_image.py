@@ -4,6 +4,7 @@ import modal
 
 from .image_dependencies import (
     CORE_PACKAGES,
+    MEGATRON_RUNTIME_CHECK,
     MEGATRON_RUNTIME_PACKAGES,
     STITCH_PACKAGE,
     TINKER_PACKAGE,
@@ -32,7 +33,8 @@ sampler_image = runtime.pip_install(
 trainer_runtime_image = (
     runtime.env(
         {
-            "PYTHONPATH": "/root/Megatron-LM:$PYTHONPATH",
+            # Keep the pinned telemetry API ahead of Modal-injected dependencies.
+            "PYTHONPATH": "/root/Megatron-LM:/opt/sglang/lib/python3.12/site-packages:$PYTHONPATH",
             "CUDA_DEVICE_MAX_CONNECTIONS": "1",
             "SPINDLE_MILES_API": "0.2",
         }
@@ -45,6 +47,7 @@ trainer_runtime_image = (
         + " && git -C /root/miles checkout --detach "
         + MILES_COMMIT,
         "pip install --no-deps --no-build-isolation -e /root/miles",
+        MEGATRON_RUNTIME_CHECK,
     )
 )
 trainer_image = trainer_runtime_image.add_local_python_source(
