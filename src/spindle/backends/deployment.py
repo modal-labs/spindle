@@ -83,6 +83,8 @@ def backend_config(spec, asset_path="/assets/pending"):
         and spec.trainer_max_clients_per_batch < 1
     ):
         raise ValueError("trainer_max_clients_per_batch must be positive")
+    if spec.checkpoint_persistence_concurrency < 1:
+        raise ValueError("checkpoint_persistence_concurrency must be positive")
     if spec.backend == "megatron":
         if spec.trainer_nodes != 1:
             raise ValueError("multi-node training currently requires Miles")
@@ -90,6 +92,8 @@ def backend_config(spec, asset_path="/assets/pending"):
             raise ValueError("Megatron requires full parameterization")
         if spec.trainer_max_clients_per_instance != 1:
             raise ValueError("FFT trainers admit one client per instance")
+        if spec.checkpoint_persistence_concurrency != 1:
+            raise ValueError("Megatron requires checkpoint_persistence_concurrency: 1")
         if spec.sampler_persistence_concurrency != 1:
             raise ValueError("Megatron requires sampler_persistence_concurrency: 1")
         settings = spec.megatron_cfg

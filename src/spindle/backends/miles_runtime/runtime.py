@@ -27,11 +27,18 @@ from spindle.startup_timing import BACKEND_COMPONENT, timeline
 from . import nemotron_h_omni
 from .native_checkpoint import materialize_adapter
 from .out_of_memory import OUT_OF_MEMORY
-from .replay_data import install_bridge_replay, validate_routed_experts
+from .replay_data import (
+    install_bridge_replay,
+    validate_routed_experts,
+    validate_row_limits,
+)
+from .score_centering import validate_score_centering_runtime
 from .volumes import checkpoint_volume_path, sync_checkpoint_volume
 
 # CPU-side data helpers can be imported without the optional GPU runtime.
 _runtime_import_error = None
+_ACTOR_UNREACHABLE_ERRORS: tuple[type[BaseException], ...] = ()
+_AGREED_PERSIST_ERRORS: tuple[type[BaseException], ...] = ()
 try:
     import ray
     from miles.ray.specs import train as train_specs
@@ -44,10 +51,43 @@ try:
     from miles.utils.external_utils.model_args_utils import load_model_args
     from miles.utils.logging_utils import configure_logger
     from miles.utils.lora import arguments as lora_arguments
+    from miles.utils.workers.worker_handle import WorkerUnreachableError
+
+    _ACTOR_UNREACHABLE_ERRORS = (WorkerUnreachableError, ray.exceptions.RayActorError)
+    try:
+        from miles.backends.training_utils.checkpoint.adapter.adapter_state import (
+            RanksFailedError,
+            SnapshotIdMismatchError,
+        )
+
+        _AGREED_PERSIST_ERRORS = (RanksFailedError, SnapshotIdMismatchError)
+    except ImportError:
+        pass
 except ModuleNotFoundError as exc:
     if exc.name not in {"ray", "miles"}:
         raise
     _runtime_import_error = exc
+
+
+def _is_agreed_persist_error(exc: BaseException) -> bool:
+    if not _AGREED_PERSIST_ERRORS:
+        return False
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, _AGREED_PERSIST_ERRORS):
+            return True
+        cause = getattr(cur, "cause", None)
+        if isinstance(cause, BaseException) and isinstance(
+            cause, _AGREED_PERSIST_ERRORS
+        ):
+            return True
+        cur = cur.__cause__
+    return False
+
+
+PERSIST_CHECKPOINT_TIMEOUT_S = 1800.0
 
 try:
     # Miles v0.1.2 runs the trainer controller as a worker reached by handle.
@@ -80,6 +120,9 @@ class MilesRuntime:
             from . import v020
 
             self._v020 = v020
+        self.supports_async_checkpoint = self._v020 is not None and hasattr(
+            tinker_runtime.MilesBackend, "capture_slot_checkpoint"
+        )
         # Record the commit actually installed from the branch in this image.
         self.revision = subprocess.check_output(
             [
@@ -150,6 +193,18 @@ class MilesRuntime:
         loss_fn_config: dict[str, float],
         forward_only: bool,
     ) -> list[dict[str, Any]]:
+        args = getattr(self, "_args", None)
+        vocab_size = getattr(args, "vocab_size", None)
+        validate_row_limits(
+            slot_rows,
+            vocab_size=vocab_size,
+            max_tokens=getattr(args, "seq_length", None),
+        )
+        validate_score_centering_runtime(
+            loss_fn,
+            loss_fn_config,
+            vocab_size=vocab_size,
+        )
         if any("routed_experts" in row for _, row in slot_rows):
             validate_routed_experts(
                 slot_rows,
@@ -194,6 +249,79 @@ class MilesRuntime:
                 self._trainer._execute_slots("save_slot_weights", slot=slot, path=path)
             )
         _materialize_capture(path)
+
+    def capture_slot_checkpoint(
+        self, slot: int, snapshot_id: str, *, include_optimizer: bool = True
+    ) -> dict[str, Any]:
+        return self._run(
+            self._bridge.capture_slot_checkpoint(
+                slot, snapshot_id, include_optimizer=include_optimizer
+            )
+        )
+
+    def persist_slot_checkpoint(
+        self,
+        snapshot_id: str,
+        directory: str,
+        *,
+        cross_node: bool = False,
+        timeout: float = PERSIST_CHECKPOINT_TIMEOUT_S,
+    ) -> str:
+        if self._closed:
+            raise BackendFailed("Miles runtime is closed")
+        if self._failure is not None:
+            raise BackendFailed("Miles trainer is unavailable") from self._failure
+        try:
+            result = self._call(
+                self._bridge.persist_slot_checkpoint(
+                    snapshot_id, directory, cross_node=cross_node, timeout=timeout
+                )
+            )
+            _check_result(result)
+            return result
+        except Exception as exc:
+            # Agreed errors leave the trainer cell healthy; only fatal failures fence the runtime.
+            if _is_agreed_persist_error(exc):
+                raise
+            self._failure = exc
+            raise BackendFailed(f"Miles trainer failed: {exc}") from exc
+
+    def drop_slot_checkpoint(self, snapshot_id: str) -> None:
+        self._run_best_effort(self._bridge.drop_slot_checkpoint(snapshot_id))
+
+    def capture_sampler_snapshot(
+        self, *, slot: int, capture_id: str, rank: int, alpha: float
+    ) -> None:
+        self._run(self._bridge.capture_sampler_snapshot(slot, rank, alpha, capture_id))
+
+    def publish_sampler_snapshot(
+        self,
+        *,
+        capture_id: str,
+        model_id: str,
+        publish_version: int,
+        bulletin_root: str,
+        bulletin_volume: str | None = None,
+        timeout: float = PERSIST_CHECKPOINT_TIMEOUT_S,
+    ) -> None:
+        if self._closed:
+            raise BackendFailed("Miles runtime is closed")
+        if self._failure is not None:
+            raise BackendFailed("Miles trainer is unavailable") from self._failure
+        try:
+            self._call(
+                self._bridge.publish_sampler_snapshot(
+                    capture_id,
+                    model_id,
+                    publish_version,
+                    bulletin_root,
+                    bulletin_volume,
+                    timeout=timeout,
+                )
+            )
+        except (*_ACTOR_UNREACHABLE_ERRORS, TimeoutError) as exc:
+            self._failure = exc
+            raise BackendFailed(f"Miles trainer failed: {exc}") from exc
 
     def export_slot_peft(
         self,
@@ -435,6 +563,13 @@ _WORKER_ENV_VARS = (
 )
 
 
+def _loss_mask(row: dict[str, Any]) -> np.ndarray:
+    mask = np.zeros(row["target_len"], dtype=np.int32)
+    if not row.get("padding"):
+        mask[: row.get("unpadded_target_len", row["target_len"])] = 1
+    return mask
+
+
 def _array_bridge(trainer, *, native=False):
     """Miles's ``_execute_batch`` builds per-token Python lists and returns log
     probabilities with ``.tolist()``; this keeps rows and outputs as arrays."""
@@ -444,10 +579,7 @@ def _array_bridge(trainer, *, native=False):
             self, method, batch_id, slot_datums, loss_fn, loss_fn_config
         ):
             train_data = tinker_runtime._build_train_data(slot_datums)
-            # Data-parallel padding rows come from pad_slot_rows with zero weights.
-            train_data["loss_masks"] = [
-                np.ones(row["target_len"], np.int32) for _, row in slot_datums
-            ]
+            train_data["loss_masks"] = [_loss_mask(row) for _, row in slot_datums]
             # Miles slices these per context-parallel rank with list ``+`` or
             # ``torch.cat``; an array would reach ``torch.cat``.
             for key in ("loss_weights", "advantages", "rollout_log_probs"):

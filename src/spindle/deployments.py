@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -18,6 +19,7 @@ from spindle.backends.deployment import (
     resolve_draft_asset_path,
 )
 from spindle.configuration import BaseConfig
+from spindle.stability import RecipeStabilityConfig
 
 # Modal's smallest ephemeral disk request.
 MIN_EPHEMERAL_DISK_MIB = 524_288
@@ -104,6 +106,7 @@ class DeploymentConfig(BaseModel):
         """Copy the recipe and attach backend settings."""
         _validate_recipe(recipe)
         pinned = BaseConfig(**_jsonable(vars(recipe)))
+        RecipeStabilityConfig.model_validate(pinned.stability_info)
         for field in ("trainer_disk_mib", "inference_disk_mib"):
             disk = getattr(pinned, field)
             if disk and disk < MIN_EPHEMERAL_DISK_MIB:
@@ -206,6 +209,7 @@ class DeploymentConfig(BaseModel):
             recipe.backend,
             recipe.miles_cfg,
             recipe.megatron_cfg,
+            recipe.checkpoint_persistence_concurrency,
             recipe.sampler_persistence_concurrency,
             recipe.trainer_gpu,
             recipe.trainer_gpus_per_node,
@@ -214,15 +218,19 @@ class DeploymentConfig(BaseModel):
             recipe.trainer_cpu,
             recipe.trainer_memory_mib,
             recipe.trainer_disk_mib,
-            recipe.trainer_max_instances,
             recipe.trainer_max_clients_per_instance,
             recipe.trainer_max_clients_per_batch,
             recipe.trainer_timeout_s,
             recipe.trainer_env,
             recipe.trainer_image,
+            recipe.stability_info,
             self.trainer_settings,
             self.spindle_version,
         )
+
+    def trainer_revision(self) -> str:
+        payload = json.dumps(self.trainer_identity(), sort_keys=True, default=str)
+        return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
     def inference_identity(self) -> tuple:
         recipe = self.recipe
@@ -252,6 +260,7 @@ class DeploymentConfig(BaseModel):
             recipe.inference_env,
             # cache_wait pools publish routing observations; others do not.
             recipe.inference_lora_routing,
+            recipe.stability_info,
             self.inference_settings,
             self.spindle_version,
         )

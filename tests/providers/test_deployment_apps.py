@@ -102,6 +102,11 @@ def test_trainer_declaration_and_executor_configuration(
     monkeypatch.setattr(deployment_apps, "shared_kv", lambda: "store")
     monkeypatch.setattr(
         deployment_apps,
+        "deployment_kv",
+        lambda *args: SimpleNamespace(read=lambda _name: row.model_dump(mode="json")),
+    )
+    monkeypatch.setattr(
+        deployment_apps,
         "volumes_for",
         lambda spec: {"/assets": SimpleNamespace(reload=lambda: reloaded.append(True))},
     )
@@ -115,6 +120,7 @@ def test_trainer_declaration_and_executor_configuration(
     assert os.environ["SPINDLE_FRONTEND_APP_ID"] == "ap-frontend"
     args, kwargs = calls[0]
     assert args == ("store", f"spindle.backends.{backend}:build_executor")
+    assert kwargs["revision"] == row.trainer_revision()
     assert kwargs["max_models"] == clients
     assert kwargs["nproc"] == nproc
     assert (
@@ -125,6 +131,83 @@ def test_trainer_declaration_and_executor_configuration(
     assert config[row.recipe.backend]["hf_checkpoint"] == row.asset_path
     assert config["checkpoint_dir"] == "/checkpoints"
     assert reloaded == [True]
+
+
+@pytest.mark.parametrize(
+    ("case", "frontend_app_id", "should_run", "expects_kv_read"),
+    [
+        ("matching", "ap-frontend", True, True),
+        ("stale", "ap-frontend", False, True),
+        ("empty_frontend", "", True, False),
+        ("registry_error", "ap-frontend", True, True),
+    ],
+)
+def test_trainer_live_registry_check(
+    builders, monkeypatch, caplog, case, frontend_app_id, should_run, expects_kv_read
+):
+    monkeypatch.setenv("SPINDLE_FRONTEND_APP_ID", "")
+    row = deployment()
+    live = row.model_copy(deep=True)
+    live.recipe.trainer_env = {**live.recipe.trainer_env, "BUMP": "1"}
+    _, trainer = deployment_apps.build_trainer_app(row, image="test")
+    reads = []
+    runs = []
+
+    def fake_deployment_kv(*args):
+        reads.append(args)
+        if case == "registry_error":
+            raise RuntimeError("volume unavailable")
+        record = live if case == "stale" else row
+        return SimpleNamespace(read=lambda _name: record.model_dump(mode="json"))
+
+    monkeypatch.setattr(deployment_apps, "deployment_kv", fake_deployment_kv)
+    monkeypatch.setattr(deployment_apps, "log_scheduled_gpus", lambda _role: None)
+    monkeypatch.setattr(deployment_apps, "run_trainer", lambda *args: runs.append(args))
+
+    trainer("instance-a", row.model_dump_json(), frontend_app_id)
+    assert bool(reads) is expects_kv_read
+    assert bool(runs) is should_run
+    if case == "registry_error":
+        assert "live registry check failed" in caplog.text
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_multinode_trainer_checks_live_registry_only_on_rank_zero(
+    builders, monkeypatch, rank
+):
+    monkeypatch.setenv("SPINDLE_FRONTEND_APP_ID", "")
+    row = deployment("qwen38-27b-lora-256k")
+    live = row.model_copy(deep=True)
+    live.recipe.trainer_env = {**live.recipe.trainer_env, "BUMP": "1"}
+    monkeypatch.setattr(modal, "clustered", lambda **_: lambda fn: fn)
+    _, trainer = deployment_apps.build_trainer_app(row, image="test")
+    reads = []
+    runs = []
+    monkeypatch.setattr(
+        modal.experimental,
+        "get_cluster_info",
+        lambda: SimpleNamespace(rank=rank),
+    )
+    monkeypatch.setattr(
+        deployment_apps,
+        "deployment_kv",
+        lambda *args: (
+            reads.append(args)
+            or SimpleNamespace(read=lambda _name: live.model_dump(mode="json"))
+        ),
+    )
+    monkeypatch.setattr(deployment_apps, "log_scheduled_gpus", lambda _role: None)
+    monkeypatch.setattr(deployment_apps, "run_trainer", lambda *args: runs.append(args))
+
+    if rank == 0:
+        with pytest.raises(RuntimeError, match="stale trainer call"):
+            trainer("instance-a", row.model_dump_json(), "ap-frontend")
+        assert len(reads) == 1
+        assert runs == []
+    else:
+        trainer("instance-a", row.model_dump_json(), "ap-frontend")
+        assert reads == []
+        assert len(runs) == 1
 
 
 @pytest.mark.parametrize("kind", ["lora", "base", "latest", "pinned"])
@@ -156,14 +239,23 @@ def test_pool_starts_native_server_and_correct_sidecar(builders, monkeypatch, ki
     assert "compute_region" not in settings
     assert "routing_region" not in settings
 
-    calls, commands, stops = [], [], []
+    calls, commands, stops, watches, supervisors = [], [], [], [], []
     process = object()
     monkeypatch.setattr(
         subprocess, "Popen", lambda argv, **kw: commands.append(argv) or process
     )
     monkeypatch.setattr(deployment_apps, "log_scheduled_gpus", lambda role: None)
     monkeypatch.setattr(deployment_apps, "wait_http", lambda *args: None)
-    monkeypatch.setattr(deployment_apps, "supervise_children", lambda *args: None)
+    monkeypatch.setattr(
+        deployment_apps,
+        "supervise_children",
+        lambda *args, **kw: supervisors.append((args, kw)),
+    )
+    monkeypatch.setattr(
+        deployment_apps,
+        "watch_health",
+        lambda *args, **kw: watches.append((args, kw)),
+    )
     monkeypatch.setattr(
         deployment_apps,
         "start_lora_sidecar",
@@ -177,6 +269,29 @@ def test_pool_starts_native_server_and_correct_sidecar(builders, monkeypatch, ki
     monkeypatch.setattr(deployment_apps, "terminate", stops.append)
     replica = server()
     replica.start()
+    assert supervisors == [
+        (
+            (process, process),
+            {
+                "stop": replica.shutdown,
+                "on_exit": deployment_apps.retire_container,
+            },
+        )
+    ]
+    if kind == "lora":
+        assert watches == [
+            (
+                ("http://127.0.0.1:8001/health",),
+                {
+                    "sidecar": process,
+                    "engine": process,
+                    "stop": replica.shutdown,
+                    "on_unhealthy": deployment_apps.retire_container,
+                },
+            )
+        ]
+    else:
+        assert watches == []
     assert commands[0][2] == "spindle.inference.sglang"
     assert commands[0][3] == row.asset_path
     native = json.loads(commands[0][4])
@@ -204,6 +319,7 @@ def test_pool_starts_native_server_and_correct_sidecar(builders, monkeypatch, ki
             None if kind == "latest" else 0 if kind == "base" else 7
         )
     replica.stop()
+    assert replica.shutdown.is_set()
     assert stops == [process, process]
 
 
@@ -347,7 +463,11 @@ def test_pool_launch_uses_only_generic_deployment_app(monkeypatch, kind):
         "run",
         lambda command, **kwargs: calls.append((command, kwargs)),
     )
-    assert module.deploy_pool(spec, config=row) == "https://pool"
+    monkeypatch.delenv("SPINDLE_FRONTEND_APP_ID", raising=False)
+    deploy_kwargs = {"config": row}
+    if kind == "lora":
+        deploy_kwargs["frontend_app_id"] = "ap-frontend"
+    assert module.deploy_pool(spec, **deploy_kwargs) == "https://pool"
     command, kwargs = calls[0]
     assert (
         command[command.index("-m") + 1]
@@ -357,6 +477,9 @@ def test_pool_launch_uses_only_generic_deployment_app(monkeypatch, kind):
         json.loads(kwargs["env"][deployment_configs.POOL_CONFIG_ENV])["recipe"]["name"]
         == row.name
     )
+    if kind == "lora":
+        assert kwargs["env"]["SPINDLE_FRONTEND_APP_ID"] == "ap-frontend"
+        assert "SPINDLE_FRONTEND_APP_ID" not in os.environ
 
 
 @pytest.mark.parametrize("kind", ["lora", "full"])
@@ -408,16 +531,24 @@ def test_provisioner_rejects_wrong_settings_and_uses_saved_config(
     assert app.tags["spindle_role"] == "inference-provisioner"
 
     calls = []
+    monkeypatch.delenv("SPINDLE_FRONTEND_APP_ID", raising=False)
     monkeypatch.setattr(
         deployment_apps,
         "deploy_lora",
-        lambda pool, *, config, platform=None: (
-            calls.append((pool, config)) or "https://pool"
+        lambda pool, *, config, platform=None, frontend_app_id=None: (
+            calls.append((pool, config, frontend_app_id)) or "https://pool"
         ),
     )
     pool = LoraPoolSpec(row.definition_id)
     assert provision(row.model_dump_json(), pool.as_dict()) == "https://pool"
     assert calls[0][1].name == row.name
+    assert calls[0][2] is None
+    assert (
+        provision(row.model_dump_json(), pool.as_dict(), "ap-frontend")
+        == "https://pool"
+    )
+    assert calls[1][2] == "ap-frontend"
+    assert "SPINDLE_FRONTEND_APP_ID" not in os.environ
     changed = row.model_copy(deep=True)
     changed.recipe.name = "other-model"
     with pytest.raises(ValueError, match="inference settings"):
@@ -549,6 +680,8 @@ UNUSED_IMAGE_WHITELIST = {
     "miles-v0.1.2-464efc9-glm53",
     # DeepSeek-V4.1-Flash sampler image in Spindle 0.1.8 and earlier.
     "sglang-v0.5.21-a3e0e17",
+    # DeepSeek-V4.1-Flash DSPARK sampler image before the draft metadata fix.
+    "sglang-v0.5.23-3db151a",
 }
 
 
@@ -887,6 +1020,37 @@ def test_samplers_keep_sglang_caches_local_unless_the_recipe_moves_them(builders
         row, LoraPoolSpec(row.definition_id), image="test"
     )
     assert app.servers["Server"][0]["env"]["SGLANG_CACHE_DIR"] == "/tmp/sglang"
+
+
+def test_build_rollout_app_sets_frontend_app_id_env(builders, monkeypatch):
+    row = deployment()
+    pool = LoraPoolSpec(row.definition_id)
+    monkeypatch.delenv("SPINDLE_FRONTEND_APP_ID", raising=False)
+
+    app_unset, _ = deployment_apps.build_rollout_app(row, pool, image="test")
+    assert "SPINDLE_FRONTEND_APP_ID" not in app_unset.servers["Server"][0]["env"]
+
+    app, _ = deployment_apps.build_rollout_app(
+        row, pool, image="test", frontend_app_id="ap-frontend-123"
+    )
+    assert (
+        app.servers["Server"][0]["env"]["SPINDLE_FRONTEND_APP_ID"] == "ap-frontend-123"
+    )
+    assert "SPINDLE_FRONTEND_APP_ID" not in os.environ
+
+    monkeypatch.setenv("SPINDLE_FRONTEND_APP_ID", "ap-from-env")
+    app_explicit, _ = deployment_apps.build_rollout_app(
+        row, pool, image="test", frontend_app_id="ap-frontend-123"
+    )
+    assert (
+        app_explicit.servers["Server"][0]["env"]["SPINDLE_FRONTEND_APP_ID"]
+        == "ap-frontend-123"
+    )
+    app_from_env, _ = deployment_apps.build_rollout_app(row, pool, image="test")
+    assert (
+        app_from_env.servers["Server"][0]["env"]["SPINDLE_FRONTEND_APP_ID"]
+        == "ap-from-env"
+    )
 
 
 def test_launchers_do_not_reparse_backend_config(builders, monkeypatch):

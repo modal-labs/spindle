@@ -49,6 +49,8 @@ def deployed(monkeypatch):
         fail=None,
         images=[],
         weights=[],
+        rollout_builds=[],
+        frontend_lookups=[],
     )
 
     class FakeApp:
@@ -109,11 +111,18 @@ def deployed(monkeypatch):
         ),
     )
     monkeypatch.setattr(cli.modal, "enable_output", lambda: nullcontext())
-    monkeypatch.setattr(
-        cli,
-        "build_rollout_app",
-        lambda row, pool, platform: (FakeApp(pool.app_name, "pool"), None),
-    )
+
+    def lookup_frontend_app_id(frontend, environment):
+        state.frontend_lookups.append((frontend, environment))
+        return f"ap-{frontend}" if state.platform is not None else None
+
+    monkeypatch.setattr(cli, "frontend_app_id", lookup_frontend_app_id)
+
+    def build_rollout(row, pool, platform, *, frontend_app_id=None):
+        state.rollout_builds.append((pool.app_name, frontend_app_id))
+        return FakeApp(pool.app_name, "pool"), None
+
+    monkeypatch.setattr(cli, "build_rollout_app", build_rollout)
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(
         cli,
@@ -367,8 +376,14 @@ def test_inference_changes_refresh_existing_pools_and_retry_before_frontend(
     assert deployed.configs[0]["recipe"]["inference_max_replicas"] == 8
     deployed.fail = None
     deployed.calls.clear()
+    deployed.rollout_builds.clear()
+    deployed.frontend_lookups.clear()
     cli.deploy([changed])
     assert deployed.calls == ["inference", "pool", "frontend"]
+    assert deployed.frontend_lookups == [
+        (row.recipe.platform["frontend"], row.recipe.platform["modal"]["environment"])
+    ]
+    assert deployed.rollout_builds == [(pool.app_name, "ap-spindle")]
 
 
 @pytest.mark.parametrize(
@@ -804,7 +819,14 @@ def test_app_flag_names_every_app_after_the_frontend(deployed):
     assert deployed.calls == ["frontend"]
 
 
-def test_stop_stops_the_frontend_then_pool_creators_then_pools(monkeypatch, capsys):
+@pytest.mark.parametrize("force_color", [False, True])
+def test_stop_stops_the_frontend_then_pool_creators_then_pools(
+    monkeypatch, capsys, force_color
+):
+    if force_color:
+        monkeypatch.setenv("FORCE_COLOR", "1")
+        monkeypatch.setenv("CLICOLOR_FORCE", "1")
+        monkeypatch.setenv("TERM", "screen-256color")
     listed = [
         ("my-spindle-lora-qwen35-9b-lora-16k", "deployed"),
         ("my-spindle-trainer-qwen35-9b-lora-16k", "deployed"),
@@ -823,7 +845,17 @@ def test_stop_stops_the_frontend_then_pool_creators_then_pools(monkeypatch, caps
         calls.append(command[3:])
         if command[3:5] == ["app", "list"]:
             rows = [{"description": name, "state": state} for name, state in listed]
-            return subprocess.CompletedProcess(command, 0, json.dumps(rows), "")
+            env = kwargs.get("env", {})
+            colored = force_color and (
+                env.get("FORCE_COLOR")
+                or env.get("CLICOLOR_FORCE")
+                or env.get("TERM") != "dumb"
+                or not env.get("NO_COLOR")
+            )
+            output = json.dumps(rows)
+            if colored:
+                output = "\x1b[1m" + output + "\x1b[0m"
+            return subprocess.CompletedProcess(command, 0, output, "")
         if command[5].endswith("-latest"):
             return subprocess.CompletedProcess(
                 command, 1, "", "App is already stopped."

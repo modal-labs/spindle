@@ -9,6 +9,57 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 - `inference_rdma=True` allocates a full GPU node for a sampler and honors `platform.modal.exclude_reserved_capacity`.
 
 - Experimental Inkling-2-Small attention and unembedding multi-LoRA on an eight-B300 trainer, with a separate sampler. Routed experts stay frozen; create clients with `train_mlp=False`.
+- Head+tail score centering (`arXiv:2609.20807` Eq. 14) supports unfiltered full-vocabulary sampling (`top_k == -1`, `top_p == 1.0`, `temperature >= 1e-6`) for `score_centered`, `score_centered_tis`, and `score_centered_mis` on Miles trainers without clamping `top_k`. `sampling_probabilities_mode` defaults to `"auto"` on recipes (selecting `"top_k"` for unfiltered sampling and `"support"` for bounded filtered sampling, while rejecting unbounded `top_p < 1.0` at `/api/v1/asample`). Training delegates head+tail estimation to Miles's `score_centering` module with `loss_fn_config["head_tail"] = 1.0`.
+- `spindle.ServiceClient` and `spindle.tinker.modal_proxy_headers` attach Modal proxy-auth headers automatically for trusted HTTPS `*.modal.run` and `*.modal.direct` origins when `MODAL_PROXY_*` environment variables are set, or for any `base_url` when `modal_key` and `modal_secret` are passed explicitly.
+- Server-side stability info capture stores MoE routed experts, sampling masks, and sampling support logprobs off the client RPC hot path in per-session Modal Dicts, keyed by `sequence_id` and referenced from training via `Datum.with_provenance`. Set per-field policies (`off`, `allowed`, `default`) and `sampling_mask_top_k` in `BaseConfig.stability_info`; stock Tinker SDK clients pass `record_stability_info=True`, while `spindle.tinker` (`ServiceClient`, `TrainingClient`, `SamplingClient`, and builder helpers) accepts `StabilityInfo(...)` for Spindle-exclusive fields.
+- Incremental routed-expert capture accepts `routed_experts_start_len` on `StabilityInfo` and `StabilitySamplingClient.sample()` / `sample_async()` so multi-turn trajectories capture only new turn routes without re-reading earlier prefix tokens from SGLang.
+- Miles v0.2.0 LoRA trainers support asynchronous checkpoint persistence and remote rank-0 sampler publishing. Checkpoints capture detached host snapshots on the GPU lane and write DCP shards directly into the checkpoint directory on a background concurrency group, so other models keep training without waiting for storage writes. Set `checkpoint_persistence_concurrency` on a `BaseConfig` (default `1`) to control how many checkpoint saves persist at once.
+
+### Removed
+
+- Removed `spindle.sample_with_replay`, `spindle.replay`, and the client pass-through `return_routed_experts` / `return_sampling_mask` / `return_sampling_probabilities` sampling flags in favor of server-side `record_stability_info` and `Datum.with_provenance`.
+
+### Fixed
+
+- Rolling deploys now track trainer revisions by recipe settings rather than Modal image ID, so updating a recipe drains stale running trainers, cancels queued stale trainers immediately, and routes new training runs onto fresh trainers. Scaling `trainer_max_instances` keeps healthy running trainers in place.
+- Miles `score_centered` and `mis` losses reconstruct zigzag-sharded rollout log probabilities under all-gather context parallelism, and Miles clears loss masks on data-parallel and sequence-alignment padding tokens so DRO does not train on synthetic tokens.
+- LoRA sampler containers now run a background health watchdog against SGLang's `/health` endpoint and retire replicas after four consecutive failed probes, and sampler child supervisors retire the container when either process exits unexpectedly.
+
+## 0.1.10 - 2026-12-03
+
+A Spindle server now serves Tinker's OpenAI-compatible API, so a stock OpenAI client can sample base models and saved checkpoints. Named sampling checkpoints open from a fresh deployment, sampling requests reach the samplers sooner, and the Beam recipe trains at 64K context.
+
+### Added
+
+- A Spindle server serves Tinker's OpenAI-compatible API at `/oai/api/v1/chat/completions` and `/oai/api/v1/completions`, so a stock OpenAI client can sample base models and saved checkpoints. It accepts the API key as a bearer token, streams replies, and returns token IDs on request. It serves LoRA configs; full-parameter configs and scoped runs do not support it yet.
+- Megatron full-parameter training accepts `[T, K]` candidate targets and weights, including mixed candidate counts in one batch, for scoring and custom losses. Candidate scores share one vocabulary softmax in both the chunked output head and tensor-parallel path.
+- A guess-the-number reference workload trains through the stock Tinker SDK and records game reward, success rate, timings and sampling/training KL. Its typed workload settings include the tokenizer pins and total steps. An optional save/train-ahead/restore schedule tests checkpoint continuation with optimizer state. Plots distinguish retained and discarded updates. An evaluation-only mode repeats the same seeded step-0 evaluation and plots its distribution across image pairs.
+- The shared-server example serves Kimi K3, GLM-5.3 Flash, Nemotron 3.5 Super VL and Beam.
+
+### Changed
+
+- The Beam LoRA recipe trains at 64K context. `beam-501b-a23b-lora-5k` becomes `beam-501b-a23b-lora-64k`, on the same hardware and images, and its trainer uses fused attention. The reference-run index adds a 41-update run of the 64K recipe.
+- Sampling requests start sooner. The `execute_sample` workers reuse their connection to the sampler pool instead of opening one per request, which took about 0.1 s. The frontend and the `execute_sample` workers each keep two idle CPU containers while in use, so a burst of requests no longer waits for new containers. A request with more than 100 samples now sends them all at once instead of 100 at a time.
+- DeepSeek-V4.1-Flash DSPARK samplers run at most 64 requests at a time, the size of their decode CUDA graphs, and queue at most 8 more. Past that, a replica answers busy, and the router retries the request on another replica.
+- Reference-run index entries now record the configured sampler image in `inference_image` and drop the redundant `miles_commit` field.
+- `gpt-oss-20b-lora-32k` and `gpt-oss-20b-lora-64k` train on `miles-v0.2.0-e814245` and sample on `sglang-v0.5.23-e003cf9`. To restore a checkpoint saved on their previous Miles v0.1.1 image, set `trainer_image` back to `miles-v0.1.1-52a7a99`; Miles v0.2.0 uses a different checkpoint format.
+- Tinker SDK clients now use the SDK's default pyqwest HTTP transport. Spindle used to switch them to httpx's HTTP/2 client, which received long-polled sampling results up to a second late when many requests were in flight.
+- The DeepSeek-V4.1-Flash 32K and 64K recipes sample on `sglang-v0.5.23-a1e4ba6`. With DSPARK speculative decoding, their samplers used to give up on a CUDA graph for draft metadata on their first requests and prepare it more slowly for the rest of their life. Decode steps at small batch sizes take about 5% less time. Samplers switch over at their next deploy.
+- `qwen35-4b-fft-64k` trains on the new `megatron-2d1fa8d-fla06` image, which is `megatron-2d1fa8d` with flash-linear-attention 0.6.0 instead of 0.4.2. Losses are unchanged, and steps take the same time or slightly less. The other Megatron configs and the Megatron default stay on `megatron-2d1fa8d`.
+
+### Fixed
+
+- Large sampling responses carry the served LoRA weight version in HTTP headers. Stability capture still records oversized responses and skips aborted generations.
+
+- Named sampling checkpoints persist their metadata only on the configured bulletin volume, rather than duplicating it in the artifacts Dict. A fresh deployment using that volume can open their Tinker paths without the original artifacts Dict or trainer session.
+- Megatron full fine-tuning and Miles trainers return the same log-probs for repeated forwards of a packed batch on B200 and B300. A Triton miscompile in a flash-linear-attention kernel made them differ by up to 0.3 in probability. Existing deployments pick up the fix with `spindle deploy --refresh-trainer <config>`.
+- DeepSeek-V4.1-Flash DSPARK samplers no longer fail when a prompt-scoring request shares a speculative verify batch with a sampling request.
+
+## 0.1.9 - 2026-11-19
+
+New LoRA recipes train Kimi K3, Beam 501B-A23B, GLM-5.3 Flash at 256K context and DeepSeek-V4.1-Flash-1017 at 64K context. Miles LoRA training states now restore after a trainer image update that keeps the same checkpoint format, and removing a config stops its sampler pools.
+
+### Added
 
 - A two-node Qwen3.8-27B DAPO-Math reference definition uses the shared Tinker workload.
 - DAPO-Math references validate checkpoint restoration by replaying an Adam momentum step and sampling the restored adapter after the measured workload.
@@ -21,6 +72,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ### Changed
 
+- `qwen35-9b-instruct-lora-16k` trains on one B200 instead of eight H100s, and samples on B200 only, with the `modal-labs/Qwen3.5-9B-DFlash` drafter. It no longer falls back to H200 samplers. Older checkpoints also need the old eight-H100 layout; see "Older Qwen3.5-9B instruct 16K checkpoints" in docs/deployment-configs.md.
 - `qwen38-27b-lora-256k` uses `miles-v0.2.0-8c5de26` and local trainer compiler caches to avoid corrupt generated modules observed with shared caches. Checkpoints saved with the previous `miles-v0.1.1-52a7a99` default cannot restore with the new image. Set `trainer_image` back to `miles-v0.1.1-52a7a99` to restore those checkpoints.
 - Miles LoRA checkpoints restore on a trainer running a different Miles commit, as long as the checkpoint format, adapter layout, base model and LoRA settings match. Before, any commit change rejected the restore, so moving a config to a newer image stranded its saved training states. Training states saved with 0.1.7 or earlier now restore on the current v0.1.x images without setting `trainer_image`. Checkpoints saved on `miles-v0.1.x` images still don't restore on `miles-v0.2.0` images, which use a different checkpoint format.
 - A checkpoint that a Miles v0.2.0 trainer refuses to load, for example because its expert adapters don't match, now fails only that request. Before, it stopped the trainer and every model on it.
@@ -28,6 +80,8 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ### Fixed
 
+- `qwen35-9b-lora-64k` and `qwen35-9b-lora-128k` start again. They split the model across four GPUs (tensor parallel size 4) instead of eight, because the Miles native adapters they use since 0.1.8 reject eight for Qwen3.5-9B. `qwen35-9b-lora-128k` and the shared-server recipe built on it train on four B200s instead of eight H200s.
+- Removing a config with `spindle remove` or `DELETE /api/v1/spindle/deployments/{name}` also stops its LoRA and full fine-tuning sampler pools. Before, they kept running, and billing for warm replicas, until stopped by hand.
 - Miles v0.2.0 trainers can gather checkpoint and sampler captures across nodes without racing checkpoint persistence.
 - Reference plots leave gaps for missing measurements instead of joining timing points across a restart.
 - Long-sequence training requests with expert-routing replay no longer fail with intermittent 503 errors.
@@ -49,7 +103,6 @@ Qwen3.5 LoRA recipes now train the linear-attention layers, and the dense Qwen a
 
 ### Changed
 
-- `qwen35-9b-instruct-lora-16k` trains on one B200 instead of eight H100s, and samples on B200 only, with the `modal-labs/Qwen3.5-9B-DFlash` drafter. It no longer falls back to H200 samplers. Older checkpoints also need the old eight-H100 layout; see "Older Qwen3.5-9B instruct 16K checkpoints" in docs/deployment-configs.md.
 - The Qwen3.5-2B, Qwen3.5-4B and Qwen3.5-9B-Base LoRA recipes now also train the linear-attention layers, which make up three of every four layers. Checkpoints these recipes saved before this change can't be loaded into them. To keep using one, load it into a variant with the old targets, as described in [Older Qwen3.5 LoRA checkpoints](docs/deployment-configs.md#older-qwen35-lora-checkpoints).
 - Single-node dense Qwen2.5, Qwen3, Qwen3.5, Qwen3.8 and Nemotron-3 Nano LoRA recipes use Miles native canonical adapters with independent projection factors and a sampler image supporting canonical GDN targets. Nano uses FP32 expert reductions and deterministic kernels so repeated scores and optimizer replay agree. Older checkpoints require their original trainer image and adapter layout.
 - Miles multi-target scoring shares one vocabulary softmax across mixed candidate counts in supported scoring modes, preserving each datum's output shape and batch order.

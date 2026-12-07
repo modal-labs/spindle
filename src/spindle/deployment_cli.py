@@ -203,9 +203,10 @@ def deploy(configs, *, refresh_trainers=(), refresh_inference=(), run_steps=None
             if pool.frontend == platform["frontend"] and not app_is_missing(
                 pool.app_name, environment
             ):
-                build_rollout_app(deployment, pool, platform)[0].deploy(
-                    environment_name=environment, tag=deployment_tag()
-                )
+                app_id = frontend_app_id(platform["frontend"], environment)
+                build_rollout_app(deployment, pool, platform, frontend_app_id=app_id)[
+                    0
+                ].deploy(environment_name=environment, tag=deployment_tag())
 
     def register():
         # An older frontend serves recipes without a registry; carry them over.
@@ -299,8 +300,13 @@ def deployment_apps(frontend, environment):
     command = [sys.executable, "-m", "modal", "app", "list", "--json"]
     if environment:
         command += ["--env", environment]
+    environment_vars = {**os.environ, "NO_COLOR": "1", "TERM": "dumb"}
+    for key in ("FORCE_COLOR", "CLICOLOR_FORCE"):
+        environment_vars.pop(key, None)
     rows = json.loads(
-        subprocess.run(command, check=True, capture_output=True, text=True).stdout
+        subprocess.run(
+            command, check=True, capture_output=True, text=True, env=environment_vars
+        ).stdout
     )
     prefixes = [f"{frontend}-{role}-" for role in APP_ROLES]
 

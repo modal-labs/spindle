@@ -1,11 +1,19 @@
 import asyncio
+import importlib.util
+import sys
+import types
+from collections.abc import Sequence
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
+from tinker import Datum, ModelInput, TensorData
 
+from spindle.backends import ForwardBatch, ForwardItem
 from spindle.backends.miles_runtime import runtime as miles_runtime
+from spindle.backends.miles_runtime.data import pad_slot_rows, prepare_batch
 from spindle.backends.miles_runtime.runtime import (
     MilesRuntime,
     _allow_allgather_cp_bshd_multi_lora,
@@ -414,21 +422,25 @@ def test_allgather_cp_guard_is_skipped_only_for_bshd(allgather_cp, qkv_format, s
     assert args.allgather_cp is allgather_cp
 
 
-def test_array_bridge_keeps_the_miles_contract(monkeypatch):
-    """Rows go to the workers as arrays (RL fields as tensors, which Miles
-    slices per context-parallel rank) and come back ordered by sample index."""
-
+@pytest.fixture
+def bridge_store(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     class MilesBackend:
-        def __init__(self, trainer, router_url, dp_size=1):
+        def __init__(
+            self, trainer: SimpleNamespace, router_url: str, dp_size: int = 1
+        ) -> None:
             self.trainer = trainer
 
-    def build_train_data(slot_datums):
+    def build_train_data(slot_datums: Sequence[tuple[int, dict]]) -> dict:
         rows = [row for _, row in slot_datums]
-        return {
-            "tokens": [row["tokens"] for row in rows],
-            "advantages": [row["advantages"] for row in rows],
-            "rollout_log_probs": [row["sampling_logprobs"] for row in rows],
-        }
+        data: dict = {"tokens": [row["tokens"] for row in rows]}
+        for source, target in (
+            ("weights", "loss_weights"),
+            ("advantages", "advantages"),
+            ("sampling_logprobs", "rollout_log_probs"),
+        ):
+            if source in rows[0]:
+                data[target] = [row[source] for row in rows]
+        return data
 
     store = SimpleNamespace(values=[], removed=[])
     store.put = lambda value, value_spec: store.values.append(value) or 0
@@ -449,6 +461,13 @@ def test_array_bridge_keeps_the_miles_contract(monkeypatch):
         SimpleNamespace(get_instance=lambda: store),
         raising=False,
     )
+
+    return store
+
+
+def test_array_bridge_keeps_the_miles_contract(bridge_store: SimpleNamespace) -> None:
+    """Rows go to the workers as arrays (RL fields as tensors, which Miles
+    slices per context-parallel rank) and come back ordered by sample index."""
 
     async def forward_backward(*, batch_id, data_ref):
         per_datum = [
@@ -488,14 +507,109 @@ def test_array_bridge_keeps_the_miles_contract(monkeypatch):
     bridge = _array_bridge(SimpleNamespace(forward_backward=forward_backward))
     outputs = asyncio.run(bridge._execute_batch("forward_backward", 1, rows, "ppo", {}))
 
-    (sent,) = store.values
+    (sent,) = bridge_store.values
     assert [mask.tolist() for mask in sent["loss_masks"]] == [[1, 1, 1], [1, 1]]
     assert all(isinstance(v, torch.Tensor) for v in sent["advantages"])
     assert all(isinstance(v, torch.Tensor) for v in sent["rollout_log_probs"])
     assert [o["loss"] for o in outputs] == [1.0, 2.0]
     assert [o["logprobs"].tolist() for o in outputs] == [[-1.0] * 3, [-2.0] * 2]
     assert outputs[0]["logprobs"].dtype == np.float32
-    assert store.removed == [0]
+    assert bridge_store.removed == [0]
+
+
+@pytest.mark.parametrize(
+    "loss_fn", ["cross_entropy", "importance_sampling", "ppo", "dro"]
+)
+def test_array_bridge_zero_masks_alignment_and_dp_padding(
+    bridge_store: SimpleNamespace, loss_fn: str
+) -> None:
+    async def forward_backward(*, batch_id: int, data_ref: int) -> list[dict]:
+        return [
+            {
+                "per_datum": [
+                    {
+                        "sample_index": idx,
+                        "loss": torch.tensor(0.0),
+                        "logprobs": torch.zeros(len(mask)),
+                    }
+                    for idx, mask in enumerate(bridge_store.values[-1]["loss_masks"])
+                ]
+            }
+        ]
+
+    inputs = {
+        "target_tokens": TensorData(data=[20, 30, 40], dtype="int64", shape=[3]),
+    }
+    if loss_fn == "cross_entropy":
+        inputs["weights"] = TensorData(data=[0.5, 1.0, 2.0], dtype="float32", shape=[3])
+    else:
+        inputs["advantages"] = TensorData(
+            data=[1.5, -0.5, 2.0], dtype="float32", shape=[3]
+        )
+        inputs["logprobs"] = TensorData(
+            data=[-0.4, -1.2, -0.8], dtype="float32", shape=[3]
+        )
+    batch = ForwardBatch(
+        items=(ForwardItem("a", (Datum(ModelInput.from_ints([10, 20, 30]), inputs),)),),
+        loss_fn=loss_fn,
+        loss_fn_config={"beta": 0.05} if loss_fn == "dro" else {},
+    )
+    unaligned = prepare_batch(batch, {"a": 0}, sequence_alignment=1)
+    aligned = prepare_batch(batch, {"a": 0}, sequence_alignment=8)
+    padded_rows = pad_slot_rows(aligned.slot_rows, 2)
+
+    bridge = _array_bridge(SimpleNamespace(forward_backward=forward_backward))
+    asyncio.run(
+        bridge._execute_batch(
+            "forward_backward", 1, unaligned.slot_rows, loss_fn, batch.loss_fn_config
+        )
+    )
+    asyncio.run(
+        bridge._execute_batch(
+            "forward_backward", 2, padded_rows, loss_fn, batch.loss_fn_config
+        )
+    )
+
+    ref_sent, padded_sent = bridge_store.values
+    assert [mask.tolist() for mask in ref_sent["loss_masks"]] == [[1, 1, 1]]
+    assert [mask.tolist() for mask in padded_sent["loss_masks"]] == [
+        [1, 1, 1, 0, 0, 0, 0],
+        [0],
+    ]
+
+    def row_loss(sent: dict, idx: int, lp: torch.Tensor) -> torch.Tensor:
+        mask = torch.as_tensor(sent["loss_masks"][idx], dtype=lp.dtype)
+        if loss_fn == "cross_entropy":
+            obj = lp * sent["loss_weights"][idx]
+        else:
+            slp = sent["rollout_log_probs"][idx]
+            adv = sent["advantages"][idx]
+            if loss_fn == "importance_sampling":
+                obj = torch.exp(lp - slp) * adv
+            elif loss_fn == "ppo":
+                ratio = torch.exp(lp - slp)
+                obj = torch.minimum(ratio * adv, torch.clamp(ratio, 0.8, 1.2) * adv)
+            else:
+                obj = lp * adv - 0.5 * 0.05 * (lp - slp) ** 2
+        return -(obj * mask).sum()
+
+    aligned_lp = torch.tensor(
+        [-0.6, -1.0, -0.9, -2.5, -3.0, -4.0, -1.5], requires_grad=True
+    )
+    pad_lp = torch.tensor([-5.0], requires_grad=True)
+    aligned_loss = row_loss(padded_sent, 0, aligned_lp)
+    pad_loss = row_loss(padded_sent, 1, pad_lp)
+    assert pad_loss.item() == 0.0
+    (aligned_loss + pad_loss).backward()
+    assert pad_lp.grad is not None and pad_lp.grad.item() == 0.0
+    assert aligned_lp.grad is not None
+    torch.testing.assert_close(aligned_lp.grad[3:], torch.zeros(4), rtol=0, atol=0)
+
+    ref_lp = aligned_lp[:3].detach().clone().requires_grad_()
+    ref_loss = row_loss(ref_sent, 0, ref_lp)
+    ref_loss.backward()
+    torch.testing.assert_close(aligned_loss, ref_loss, rtol=0, atol=0)
+    torch.testing.assert_close(aligned_lp.grad[:3], ref_lp.grad, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("seed", [None, 0, 42])
@@ -536,3 +650,175 @@ def test_seed_failure_invalidates_runtime_before_optimizer_creation():
         runtime.load_slot(0, 8, 32, seed=42)
     with pytest.raises(BackendFailed, match="unavailable"):
         runtime.load_slot(0, 8, 32)
+
+
+def _stub_module(monkeypatch, name: str) -> types.ModuleType:
+    module = types.ModuleType(name)
+    monkeypatch.setitem(sys.modules, name, module)
+    parent_name, _, child_name = name.rpartition(".")
+    if parent_name:
+        parent = sys.modules.get(parent_name) or _stub_module(monkeypatch, parent_name)
+        setattr(parent, child_name, module)
+    return module
+
+
+def test_v020_publish_sampler_targets_rank_zero_only_and_fences_unreachable(
+    monkeypatch,
+):
+    _stub_module(
+        monkeypatch, "miles.backends.training_utils.checkpoint.adapter.parametrization"
+    ).base_model_fingerprint = lambda config: "fp"
+    _stub_module(monkeypatch, "miles.ray.placement_group").create_trainer_handles = None
+    specs = _stub_module(monkeypatch, "miles.ray.specs.train")
+    specs.ACTOR_ROLE = "actor"
+    specs.TrainerSpec = type(
+        "TrainerSpec", (), {"create": classmethod(lambda cls, c: c)}
+    )
+    specs.compute_trainer_configs = lambda args: []
+    _stub_module(
+        monkeypatch, "miles.ray.train.init_request"
+    ).TrainerControllerInitRequest = None
+    _stub_module(monkeypatch, "miles.ray.wiring").compute_backend_capability = None
+    _stub_module(monkeypatch, "miles.utils.hf_utils.config").load_hf_config = (
+        lambda path: SimpleNamespace(to_dict=dict)
+    )
+    _stub_module(
+        monkeypatch, "miles.utils.lora.hf_lora_targets"
+    ).get_hf_lora_targets = lambda config: ()
+
+    v020_path = Path(__file__).parents[2] / "src/spindle/backends/miles_runtime/v020.py"
+    spec = importlib.util.spec_from_file_location(
+        "spindle.backends.miles_runtime._test_v020", v020_path
+    )
+    v020 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(v020)
+
+    rank0_calls: list[tuple[str, dict]] = []
+    persist_calls: list[tuple[str, str, dict]] = []
+
+    class FakeRayWorkerHandle:
+        """Mirrors RayWorkerHandle.__getattr__: any unknown attr returns an async callable."""
+
+        def __getattr__(self, name: str):
+            async def rpc_call(*args, **kwargs):
+                if name == "execute_slot_rank0":
+                    rank0_calls.append((args[0], kwargs))
+                    return None
+                raise AssertionError(f"unexpected RPC {name!r}")
+
+            return rpc_call
+
+    async def fake_bridge_persist(snapshot_id: str, directory: str, **kwargs):
+        persist_calls.append((snapshot_id, directory, kwargs))
+        return directory
+
+    trainer_handle = FakeRayWorkerHandle()
+    bridge = v020.AdapterBridge(
+        SimpleNamespace(
+            trainer=trainer_handle,
+            persist_slot_checkpoint=fake_bridge_persist,
+        ),
+        SimpleNamespace(
+            hf_checkpoint="base",
+            lora_type="canonical_lora",
+            experts_shared_outer_loras=False,
+        ),
+    )
+
+    asyncio.run(
+        bridge.publish_sampler_snapshot(
+            "cap-1", "tenant-a", 3, "/bulletin", "bulletin-vol", timeout=30.0
+        )
+    )
+    assert rank0_calls == [
+        (
+            "publish_sampler_snapshot",
+            {
+                "timeout": 30.0,
+                "capture_id": "cap-1",
+                "model_id": "tenant-a",
+                "publish_version": 3,
+                "bulletin_root": "/bulletin",
+                "bulletin_volume": "bulletin-vol",
+            },
+        )
+    ]
+
+    result = asyncio.run(
+        bridge.persist_slot_checkpoint(
+            "snap-1", "/checkpoints/s1", cross_node=True, timeout=60.0
+        )
+    )
+    assert result == "/checkpoints/s1"
+    assert persist_calls == [
+        ("snap-1", "/checkpoints/s1", {"timeout": 60.0, "cross_node": True})
+    ]
+
+    # MilesRuntime.persist_slot_checkpoint and publish_sampler_snapshot fence on unreachable/timeout errors.
+    class FakeUnreachableError(Exception):
+        pass
+
+    monkeypatch.setattr(
+        miles_runtime, "_ACTOR_UNREACHABLE_ERRORS", (FakeUnreachableError,)
+    )
+    runtime = MilesRuntime.__new__(MilesRuntime)
+    runtime._closed = False
+    runtime._failure = None
+    runtime._call = asyncio.run
+
+    async def fail_persist(*args, **kwargs):
+        raise FakeUnreachableError("worker died")
+
+    async def timeout_publish(*args, **kwargs):
+        raise TimeoutError("sampler publish timed out")
+
+    runtime._bridge = SimpleNamespace(
+        persist_slot_checkpoint=fail_persist,
+        publish_sampler_snapshot=fail_persist,
+    )
+    with pytest.raises(BackendFailed, match="worker died"):
+        runtime.persist_slot_checkpoint("snap-1", "/checkpoints/s1")
+    assert isinstance(runtime._failure, FakeUnreachableError)
+
+    runtime._failure = None
+    with pytest.raises(BackendFailed, match="worker died"):
+        runtime.publish_sampler_snapshot(
+            capture_id="cap-1",
+            model_id="tenant-a",
+            publish_version=1,
+            bulletin_root="/bulletin",
+        )
+    assert isinstance(runtime._failure, FakeUnreachableError)
+
+    runtime._failure = None
+    runtime._bridge = SimpleNamespace(publish_sampler_snapshot=timeout_publish)
+    with pytest.raises(BackendFailed, match="timed out"):
+        runtime.publish_sampler_snapshot(
+            capture_id="cap-1",
+            model_id="tenant-a",
+            publish_version=1,
+            bulletin_root="/bulletin",
+        )
+    assert isinstance(runtime._failure, TimeoutError)
+
+    # Agreed persist errors (direct or wrapped via RayTaskError.cause) must not fence the shared runtime.
+    class FakeAgreedPersistError(Exception):
+        pass
+
+    class FakeRayTaskError(Exception):
+        def __init__(self, cause: Exception) -> None:
+            super().__init__(str(cause))
+            self.cause = cause
+
+    monkeypatch.setattr(
+        miles_runtime, "_AGREED_PERSIST_ERRORS", (FakeAgreedPersistError,)
+    )
+    runtime._failure = None
+
+    async def fail_agreed(*args, **kwargs):
+        raise FakeRayTaskError(FakeAgreedPersistError("target exists"))
+
+    runtime._bridge = SimpleNamespace(persist_slot_checkpoint=fail_agreed)
+    with pytest.raises(FakeRayTaskError, match="target exists"):
+        runtime.persist_slot_checkpoint("snap-1", "/checkpoints/s1")
+    assert runtime._failure is None

@@ -21,6 +21,7 @@ LossFn = Literal[
     "dppo",
     "mis",
     "score_centered",
+    "score_centered_tis",
     "score_centered_mis",
 ]
 

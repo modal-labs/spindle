@@ -8,7 +8,7 @@ from math import prod
 import numpy as np
 
 from spindle.backends.score_centering import has_duplicate_tokens
-from spindle.replay import REPLAY_FIELDS
+from spindle.stability.codec import REPLAY_FIELDS
 
 _replay_builder = None
 _sharded_package = None
@@ -38,7 +38,12 @@ def install_distribution_sharding(conversion):
     conversion._package_shards = package
 
 
-def replay_row(inputs, targets: np.ndarray) -> dict:
+def replay_row(
+    inputs,
+    targets: np.ndarray,
+    *,
+    allow_partial_support: bool = False,
+) -> dict:
     row = {}
     n = len(targets)
     for name in (REPLAY_FIELDS - {"sampling_mask_logprobs"}) & inputs.keys():
@@ -50,7 +55,9 @@ def replay_row(inputs, targets: np.ndarray) -> dict:
             raise ValueError(
                 f"{name} must be a dense int64 tensor with a matching shape"
             )
-        if hasattr(tensor, "to_numpy"):
+        if hasattr(tensor, "to_numpy_compact"):
+            values = np.asarray(tensor.to_numpy_compact()).reshape(-1)
+        elif hasattr(tensor, "to_numpy"):
             values = np.asarray(tensor.to_numpy()).reshape(-1)
         else:
             data = tensor.data
@@ -75,7 +82,10 @@ def replay_row(inputs, targets: np.ndarray) -> dict:
                     "routed_experts must have shape [input_tokens, layers, experts_per_token]"
                 )
             # Range checks precede narrowing; admission owns the resulting array.
-            row[name] = {"values": values.astype(np.int32), "shape": shape}
+            route_dtype = (
+                np.int16 if not values.size or values.max() <= 32767 else np.int32
+            )
+            row[name] = {"values": values.astype(route_dtype), "shape": shape}
         else:
             if shape != [len(values)]:
                 raise ValueError(f"{name} must be one-dimensional")
@@ -122,9 +132,11 @@ def replay_row(inputs, targets: np.ndarray) -> dict:
                     else np.isin(candidates, support).all()
                 )
                 duplicate = has_duplicate_tokens(support)
-            if not contains or duplicate:
+            if (not allow_partial_support and not contains) or duplicate:
                 raise ValueError(
                     "each sampling support must contain its target and have no duplicate ids"
+                    if not allow_partial_support
+                    else "each sampling support must have no duplicate ids"
                 )
     probabilities = inputs.get("sampling_mask_logprobs")
     if probabilities is not None:
@@ -147,6 +159,29 @@ def replay_row(inputs, targets: np.ndarray) -> dict:
             )
         row["sampling_mask_logprobs"] = values.astype(np.float32)
     return row
+
+
+def validate_row_limits(
+    slot_rows, *, vocab_size: int | None, max_tokens: int | None
+) -> None:
+    """Check token IDs and datum length before dispatching to any GPU rank."""
+    for _, row in slot_rows:
+        tokens = row.get("target_len", 0)
+        if max_tokens is not None and tokens > max_tokens:
+            raise ValueError(
+                f"a datum has {tokens} tokens; this deployment trains "
+                f"at most {max_tokens} per datum"
+            )
+        if vocab_size is None:
+            continue
+        for name in ("target_tokens", "tokens", "sampling_mask_ids"):
+            values = np.asarray(row.get(name, ()))
+            if values.size and (values.min() < 0 or values.max() >= vocab_size):
+                field = "model_input" if name == "tokens" else name
+                raise ValueError(
+                    f"{field} token IDs must be below the model's vocabulary size "
+                    f"({vocab_size})"
+                )
 
 
 def validate_routed_experts(
@@ -202,15 +237,42 @@ def validate_routed_experts(
             )
 
 
-def add_replay_to_train_data(train_data: dict, datums: list[dict]) -> None:
+def _miles_route_dtype(runtime) -> np.dtype:
+    """Use int16 only when the installed Miles runtime explicitly advertises int16 routes."""
+    dtypes = vars(runtime).get("ROLLOUT_DATA_TENSOR_DTYPES")
+    if not isinstance(dtypes, dict):
+        try:
+            # Optional GPU-only Miles package; absent in CPU tests.
+            from miles.ray.rollout.train_data_conversion import (
+                ROLLOUT_DATA_TENSOR_DTYPES,
+            )
+
+            dtypes = ROLLOUT_DATA_TENSOR_DTYPES
+        except ImportError:
+            dtypes = None
+    if isinstance(dtypes, dict) and dtypes.get("rollout_routed_experts") == "int16":
+        return np.dtype(np.int16)
+    return np.dtype(np.int32)
+
+
+def add_replay_to_train_data(
+    train_data: dict,
+    datums: list[dict],
+    *,
+    route_dtype: np.dtype | type | None = None,
+) -> None:
     routes = [datum.get("routed_experts") for datum in datums]
     if any(r is not None for r in routes):
         if not all(r is not None for r in routes):
             raise ValueError(
                 "router replay must be supplied for every datum in a batch"
             )
+        target_dtype = np.dtype(np.int32 if route_dtype is None else route_dtype)
+        if any(np.asarray(r["values"]).dtype == np.int32 for r in routes):
+            target_dtype = np.dtype(np.int32)
         train_data["rollout_routed_experts"] = [
-            np.asarray(r["values"], dtype=np.int32).reshape(r["shape"]) for r in routes
+            np.asarray(r["values"], dtype=target_dtype).reshape(r["shape"])
+            for r in routes
         ]
     if any("sampling_mask_ids" in d for d in datums):
         train_data["rollout_sampling_mask_ids"] = [
@@ -238,9 +300,15 @@ def install_bridge_replay(runtime) -> None:
     if original is _replay_builder:
         return
 
+    route_dtype = _miles_route_dtype(runtime)
+
     def build(slot_datums):
         result = original(slot_datums)
-        add_replay_to_train_data(result, [datum for _, datum in slot_datums])
+        add_replay_to_train_data(
+            result,
+            [datum for _, datum in slot_datums],
+            route_dtype=route_dtype,
+        )
         return result
 
     _replay_builder = build

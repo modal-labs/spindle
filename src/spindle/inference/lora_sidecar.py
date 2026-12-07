@@ -14,18 +14,29 @@ import httpx
 import modal
 import uvicorn
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from stitch.types import VersionConstraint, VersionRef
 
+from spindle.stability import (
+    SGLANG_CAPTURE_META_KEYS,
+    CapturePlan,
+    CaptureStore,
+    extract_captured_sequence,
+)
 from spindle.startup_timing import timeline
 
 from .bulletin import SnapshotBulletin, SnapshotNotFound
 from .request_replay import RequestReplay
+from .streaming import ClosingStreamingResponse
 
 
 ABORT_TIMEOUT_SECONDS = 2.0
 ROUTING_CATALOG_PATH = Path("/tmp/spindle-routing-work.json")
 ROUTING_CATALOG_REFRESH_SECONDS = 0.5
+WEIGHT_VERSION_START_HEADER = "x-spindle-weight-version-start"
+WEIGHT_VERSION_END_HEADER = "x-spindle-weight-version-end"
+ACCEPT_VERSION_HEADERS_HEADER = "x-spindle-accept-version-headers"
+MAX_INLINE_STAMP_BYTES = 1 << 20
 
 
 def _routing_adapter(payload: dict) -> str:
@@ -45,6 +56,9 @@ def create_app(
     upstream_url: str,
     *,
     transport: httpx.AsyncBaseTransport | None = None,
+    capture_store: CaptureStore | None = None,
+    capture_num_layers: int | None = None,
+    capture_experts_per_token: int | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -159,10 +173,15 @@ def create_app(
         # Deduplicate scalar attempts. Preserve the existing batch-ID path;
         # its separate engine request IDs do not identify one shared attempt.
         replay_id = rid if isinstance(rid, str) else object()
+        accept_version_headers = (
+            request.headers.get(ACCEPT_VERSION_HEADERS_HEADER) == "1"
+        )
         response = await app.state.request_replay.run(
             replay_id,
             await request.body(),
-            lambda: generate_once(payload),
+            lambda: generate_once(
+                payload, accept_version_headers=accept_version_headers
+            ),
             request.is_disconnected,
         )
         if response is None:
@@ -180,51 +199,92 @@ def create_app(
         work = app.state.request_work.get(rid)
         if work is None:
             sampling = payload.get("sampling_params") or {}
+            prompt = payload.get("input_ids", payload.get("prompt"))
             app.state.request_work[rid] = dict(
                 rid=rid,
                 adapter=adapter,
-                prefill_tokens=len(payload.get("input_ids", ())),
-                decode_tokens=sampling.get("max_new_tokens", 1),
+                prefill_tokens=len(prompt) if isinstance(prompt, list) else 0,
+                decode_tokens=sampling.get(
+                    "max_new_tokens",
+                    payload.get("max_tokens")
+                    or payload.get("max_completion_tokens")
+                    or 1,
+                ),
             )
         else:
             work["adapter"] = adapter
 
-    async def generate_once(payload: dict) -> Response:
+    async def generate_once(
+        payload: dict, *, accept_version_headers: bool = False
+    ) -> Response:
         rid = payload["rid"]
         remember_request(payload)
         try:
-            return await generate_response(payload)
+            return await generate_response(
+                payload, accept_version_headers=accept_version_headers
+            )
         finally:
-            if isinstance(rid, str):
-                app.state.routing_requests.pop(rid, None)
-                app.state.request_work.pop(rid, None)
+            forget_request(rid)
 
-    async def generate_response(payload: dict) -> Response:
+    def forget_request(rid) -> None:
+        if isinstance(rid, str):
+            app.state.routing_requests.pop(rid, None)
+            app.state.request_work.pop(rid, None)
+
+    async def resolve_adapter(payload: dict) -> int | Response | None:
         run_id = payload.pop("weight_run_id", None)
         constraint = VersionConstraint.from_payload(payload)
         payload.pop("weight_version", None)
-        served_version = None
-        if run_id is not None:
-            try:
-                ref, registration_error = await _prepare_adapter(
-                    app, bulletin, str(run_id), constraint
-                )
-                if registration_error is not None:
-                    return Response(
-                        content=registration_error.content,
-                        status_code=registration_error.status_code,
-                        media_type=registration_error.headers.get("content-type"),
-                    )
-                payload["lora_path"] = ref.identity
-                served_version = ref.version
-            except (SnapshotNotFound, ValueError) as exc:
-                return JSONResponse(
-                    {"error": f"adapter version is not ready: {exc}"},
-                    status_code=409,
-                )
+        if run_id is None:
+            return None
+        try:
+            ref, registration_error = await _prepare_adapter(
+                app, bulletin, str(run_id), constraint
+            )
+        except (SnapshotNotFound, ValueError) as exc:
+            return JSONResponse(
+                {"error": f"adapter version is not ready: {exc}"},
+                status_code=409,
+            )
+        if registration_error is not None:
+            return Response(
+                content=registration_error.content,
+                status_code=registration_error.status_code,
+                media_type=registration_error.headers.get("content-type"),
+            )
+        payload["lora_path"] = ref.identity
+        return ref.version
+
+    async def generate_response(
+        payload: dict, *, accept_version_headers: bool = False
+    ) -> Response:
+        capture_spec = payload.pop("_spindle_capture", None)
+        served_version = await resolve_adapter(payload)
+        if isinstance(served_version, Response):
+            return served_version
 
         remember_request(payload, payload.get("lora_path", "base"))
         response = await _post_generate(app.state.client, payload)
+        version_headers = (
+            {
+                WEIGHT_VERSION_START_HEADER: str(served_version),
+                WEIGHT_VERSION_END_HEADER: str(served_version),
+            }
+            if served_version is not None and response.is_success
+            else None
+        )
+        needs_capture = capture_spec is not None and response.is_success
+        needs_inline_stamp = version_headers is not None and (
+            not accept_version_headers
+            or len(response.content) <= MAX_INLINE_STAMP_BYTES
+        )
+        if not needs_capture and not needs_inline_stamp:
+            return Response(
+                content=response.content,
+                status_code=response.status_code,
+                media_type=response.headers.get("content-type"),
+                headers=version_headers,
+            )
         try:
             body = response.json()
         except ValueError:
@@ -232,12 +292,104 @@ def create_app(
                 content=response.content,
                 status_code=response.status_code,
                 media_type=response.headers.get("content-type"),
+                headers=version_headers,
             )
-        if served_version is not None and isinstance(body, dict):
+        if version_headers is not None and isinstance(body, dict):
             metadata = body.setdefault("meta_info", {})
             metadata["weight_version_start"] = served_version
             metadata["weight_version_end"] = served_version
-        return JSONResponse(body, status_code=response.status_code)
+        if needs_capture and isinstance(body, dict):
+            if _is_aborted_generation(body):
+                meta = body.get("meta_info")
+                if isinstance(meta, dict):
+                    for key in SGLANG_CAPTURE_META_KEYS:
+                        meta.pop(key, None)
+            else:
+                if capture_store is None:
+                    return JSONResponse(
+                        {
+                            "error": "stability capture store is not configured on this replica"
+                        },
+                        status_code=500,
+                    )
+                try:
+                    await _persist_capture(
+                        capture_store,
+                        body,
+                        payload.get("input_ids") or (),
+                        capture_spec,
+                        num_layers=capture_num_layers,
+                        experts_per_token=capture_experts_per_token,
+                    )
+                except ValueError as exc:
+                    return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse(
+            body, status_code=response.status_code, headers=version_headers
+        )
+
+    @app.post("/tokenize")
+    async def tokenize(request: Request) -> Response:
+        response = await app.state.client.post(
+            "/tokenize",
+            content=await request.body(),
+            headers={"content-type": "application/json"},
+        )
+        return Response(
+            content=response.content,
+            status_code=response.status_code,
+            media_type=response.headers.get("content-type"),
+        )
+
+    @app.post("/v1/chat/completions")
+    @app.post("/v1/completions")
+    async def openai(request: Request) -> Response:
+        payload = await request.json()
+        payload["rid"] = f"spindle-{uuid.uuid4().hex}"
+        path = request.url.path
+        if payload.get("stream"):
+            response = await openai_response(path, payload)
+        else:
+            response = await app.state.request_replay.run(
+                object(),
+                b"",
+                lambda: openai_response(path, payload),
+                request.is_disconnected,
+            )
+            if response is None:
+                response = Response(status_code=499)
+        response.headers["x-spindle-replica"] = os.environ.get("MODAL_TASK_ID", "local")
+        return response
+
+    async def openai_response(path: str, payload: dict) -> Response:
+        rid = payload["rid"]
+        error = await resolve_adapter(payload)
+        if isinstance(error, Response):
+            return error
+        remember_request(payload, payload.get("lora_path", "base"))
+        client = app.state.client
+        upstream = None
+        streaming = False
+        try:
+            upstream = await client.send(
+                client.build_request("POST", path, json=payload), stream=True
+            )
+            media_type = upstream.headers.get("content-type")
+            if (media_type or "").startswith("text/event-stream"):
+                streaming = True
+                return _relay(client, upstream, rid, forget_request)
+            return Response(
+                content=await upstream.aread(),
+                status_code=upstream.status_code,
+                media_type=media_type,
+            )
+        except asyncio.CancelledError:
+            await _abort(client, rid)
+            raise
+        finally:
+            if not streaming:
+                if upstream is not None:
+                    await upstream.aclose()
+                forget_request(rid)
 
     return app
 
@@ -325,6 +477,33 @@ async def _prepare_adapter(
     return await asyncio.shield(task)
 
 
+def _relay(
+    client: httpx.AsyncClient, upstream: httpx.Response, rid, forget
+) -> StreamingResponse:
+    finished = False
+
+    async def body():
+        nonlocal finished
+        async for chunk in upstream.aiter_raw():
+            yield chunk
+        finished = True
+
+    async def cleanup() -> None:
+        try:
+            await upstream.aclose()
+            if not finished:
+                await _abort(client, rid)
+        finally:
+            forget(rid)
+
+    return ClosingStreamingResponse(
+        body(),
+        cleanup=cleanup,
+        status_code=upstream.status_code,
+        media_type=upstream.headers.get("content-type"),
+    )
+
+
 async def _adapter_is_registered(
     client: httpx.AsyncClient, name: str, path: str
 ) -> bool:
@@ -365,6 +544,54 @@ async def _abort(client: httpx.AsyncClient, rid) -> None:
         pass
 
 
+def _is_aborted_generation(body: dict) -> bool:
+    meta = body.get("meta_info")
+    if not isinstance(meta, dict):
+        return False
+    finish = meta.get("finish_reason")
+    if isinstance(finish, dict):
+        finish = finish.get("type")
+    return finish == "abort"
+
+
+def _response_tokens(body: dict) -> list[int]:
+    meta = body.get("meta_info") or {}
+    token_logprobs = meta.get("output_token_logprobs")
+    if token_logprobs:
+        return [
+            int(item["token_id"]) if isinstance(item, dict) else int(item[1])
+            for item in token_logprobs
+        ]
+    return [int(token) for token in (body.get("output_ids") or ())]
+
+
+async def _persist_capture(
+    store: CaptureStore,
+    body: dict,
+    input_ids: list[int] | tuple[int, ...],
+    spec: dict,
+    *,
+    num_layers: int | None = None,
+    experts_per_token: int | None = None,
+) -> None:
+    meta = body.setdefault("meta_info", {})
+    plan = CapturePlan.model_validate(spec["plan"])
+    captured = await asyncio.to_thread(
+        extract_captured_sequence,
+        meta,
+        [int(t) for t in input_ids],
+        _response_tokens(body),
+        session_id=str(spec["session_id"]),
+        sequence_id=str(spec["sequence_id"]),
+        temperature=float(spec.get("temperature", 1.0)),
+        plan=plan,
+        num_layers=num_layers,
+        experts_per_token=experts_per_token,
+        strip_meta=True,
+    )
+    await store.write_sequence(captured)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="0.0.0.0")
@@ -372,14 +599,30 @@ def main() -> None:
     parser.add_argument("--upstream-url", required=True)
     parser.add_argument("--bulletin-root", required=True)
     parser.add_argument("--bulletin-volume", default="")
+    parser.add_argument("--capture-store", choices=("none", "dict"), default="none")
+    parser.add_argument("--capture-app-id", default="")
+    parser.add_argument("--capture-num-layers", type=int, default=None)
+    parser.add_argument("--capture-experts-per-token", type=int, default=None)
     args = parser.parse_args()
 
     refresh = None
     if args.bulletin_volume:
         refresh = modal.Volume.from_name(args.bulletin_volume, version=2).reload
     bulletin = SnapshotBulletin(Path(args.bulletin_root), refresh=refresh)
+    capture_store: CaptureStore | None = None
+    if args.capture_store == "dict":
+        # Avoid importing provider-specific Modal store when capture is disabled.
+        from spindle.providers.modal.capture_store import ModalDictCaptureStore
+
+        capture_store = ModalDictCaptureStore(app_id=args.capture_app_id or None)
     uvicorn.run(
-        create_app(bulletin, args.upstream_url),
+        create_app(
+            bulletin,
+            args.upstream_url,
+            capture_store=capture_store,
+            capture_num_layers=args.capture_num_layers,
+            capture_experts_per_token=args.capture_experts_per_token,
+        ),
         host=args.host,
         port=args.port,
     )

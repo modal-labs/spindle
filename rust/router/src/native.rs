@@ -27,6 +27,8 @@ const GATEWAY_FALLBACK: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Gateway stickiness headers; a pinned upstream replaces them.
 const AFFINITY_HEADERS: &[&str] = &["modal-session-id", "modal-routing-affinity-key"];
+/// Skip parsing multi-megabyte responses (e.g. routed_experts) just for prefill timing.
+const MAX_PREFILL_SAMPLE_BYTES: usize = 1 << 20;
 
 #[derive(Deserialize)]
 struct Config {
@@ -93,6 +95,9 @@ struct Timing {
 }
 /// A retracted request restarts prefill, so its timestamps span two prefills.
 fn prefill_sample(body: &[u8]) -> Option<(usize, f64)> {
+    if body.len() > MAX_PREFILL_SAMPLE_BYTES {
+        return None;
+    }
     let t = serde_json::from_slice::<Completion>(body).ok()?.meta_info;
     (t.num_retractions == 0).then(|| {
         (
@@ -192,7 +197,7 @@ async fn forward(s: &Service, mut g: Generate) -> Reply {
         let mut headers = HeaderMap::new();
         for (k, v) in s.headers.iter().chain(g.headers.iter()) {
             let owned = k.eq_ignore_ascii_case("modal-flash-upstream")
-                || (decision.upstream.is_some()
+                || ((decision.upstream.is_some() || attempt > 1)
                     && AFFINITY_HEADERS.iter().any(|h| k.eq_ignore_ascii_case(h)));
             if owned {
                 continue;
@@ -487,5 +492,20 @@ impl NativeRuntime {
 impl Drop for NativeRuntime {
     fn drop(&mut self) {
         self.service.stop.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{prefill_sample, MAX_PREFILL_SAMPLE_BYTES};
+
+    #[test]
+    fn prefill_sample_parses_small_responses_and_skips_oversized_ones() {
+        let small = br#"{"meta_info":{"prompt_tokens":5120,"cached_tokens":1024,"forward_entry_time":100.0,"prefill_finished_time":100.5}}"#;
+        assert_eq!(prefill_sample(small), Some((4096, 0.5)));
+
+        let mut large = small.to_vec();
+        large.resize(MAX_PREFILL_SAMPLE_BYTES + 1, b' ');
+        assert_eq!(prefill_sample(&large), None);
     }
 }

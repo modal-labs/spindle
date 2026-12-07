@@ -25,9 +25,19 @@ def worker():
             pass
 
         def replica(self):
+            if state.get("gateway_affinity") and self.command == "POST":
+                return "worker" if self.headers.get("Modal-Session-ID") else "idle"
             return self.headers.get("Modal-Flash-Upstream", "worker:8000").split(":")[0]
 
-        def reply(self, value, status=200, *, replica="worker", replay_state=None):
+        def reply(
+            self,
+            value,
+            status=200,
+            *,
+            replica="worker",
+            replay_state=None,
+            extra_headers=None,
+        ):
             data = json.dumps(value).encode()
             self.send_response(status)
             self.send_header("content-type", "application/json")
@@ -36,6 +46,8 @@ def worker():
                 self.send_header("x-spindle-replica", replica)
             if replay_state is not None:
                 self.send_header("x-spindle-replay-state", replay_state)
+            for key, header_value in (extra_headers or {}).items():
+                self.send_header(key, header_value)
             self.end_headers()
             try:
                 self.wfile.write(data)
@@ -96,6 +108,10 @@ def worker():
                 )
                 return
             status = state["statuses"].pop(0) if state["statuses"] else 200
+            if state.get("reject_first_replica"):
+                full = state.setdefault("full_replica", self.replica())
+                if self.replica() == full:
+                    status = 503
             self.reply(
                 {
                     "meta_info": {"completion_tokens": 1, **state.get("meta_info", {})},
@@ -103,6 +119,7 @@ def worker():
                 },
                 status,
                 replica=self.replica(),
+                extra_headers=state.get("response_headers"),
             )
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -356,3 +373,76 @@ def test_an_unset_prefill_rate_is_measured_from_completed_requests(
         assert second.routing["prefill_tokens_per_second"] == measured
 
     with_router(worker, test, prefill_tokens_per_second=configured)
+
+
+def test_oversized_response_skips_prefill_rate_measurement(worker):
+    worker["meta_info"] = dict(
+        prompt_tokens=5120,
+        cached_tokens=1024,
+        forward_entry_time=100.0,
+        prefill_finished_time=100.5,
+        routed_experts="A" * (1 << 20),
+    )
+    worker["response_headers"] = {
+        "x-spindle-weight-version-start": "7",
+        "x-spindle-weight-version-end": "7",
+    }
+
+    async def test(router):
+        first = await dispatch(
+            router,
+            worker,
+            request_id="first",
+            headers={"x-spindle-accept-version-headers": "1"},
+        )
+        second = await dispatch(router, worker, request_id="second")
+        assert (
+            second.routing["prefill_tokens_per_second"]
+            == first.routing["prefill_tokens_per_second"]
+        )
+        assert first.response.headers["x-spindle-weight-version-start"] == "7"
+        assert first.response.headers["x-spindle-weight-version-end"] == "7"
+        first_headers = {k.lower(): v for k, v in worker["requests"][0][0].items()}
+        assert first_headers["x-spindle-accept-version-headers"] == "1"
+
+    with_router(worker, test, prefill_tokens_per_second=None)
+
+
+def test_full_replica_is_retried_on_another_worker(worker):
+    worker["observations"] = {"a": {}, "b": {}}
+    worker["reject_first_replica"] = True
+
+    async def test(router):
+        response = await dispatch(router, worker)
+        assert response.response.status_code == 200
+        replicas = [
+            headers["modal-flash-upstream"].split(":")[0]
+            for headers, _ in worker["requests"]
+        ]
+        assert len(replicas) == 2
+        assert replicas[0] == worker["full_replica"]
+        assert replicas[1] != replicas[0]
+        assert len(set(rids(worker))) == 2
+
+    with_router(worker, test)
+
+
+def test_gateway_fallback_releases_affinity_after_a_busy_response(worker):
+    worker["observations"] = {"worker": {"unobservable": True}}
+    worker["gateway_affinity"] = True
+    worker["reject_first_replica"] = True
+
+    async def test(router):
+        response = await dispatch(router, worker)
+        assert response.response.status_code == 200
+        assert response.replica == "idle"
+        attempts = [
+            {key.lower(): value for key, value in headers.items()}
+            for headers, _ in worker["requests"]
+        ]
+        assert len(attempts) == 2
+        assert attempts[0]["modal-session-id"] == "session"
+        assert "modal-session-id" not in attempts[1]
+        assert "modal-flash-upstream" not in attempts[1]
+
+    with_router(worker, test)

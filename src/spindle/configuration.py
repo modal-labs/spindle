@@ -56,6 +56,7 @@ class BaseConfig:
     trainer_image = ""
     # A built-in sampler image name or module:attribute; empty uses the default.
     inference_image = ""
+    checkpoint_persistence_concurrency = 1
     sampler_persistence_concurrency = 8
 
     inference_gpu = "H100"
@@ -91,6 +92,7 @@ class BaseConfig:
     miles_cfg = {}
     megatron_cfg = {}
     sglang_cfg = {}
+    stability_info = {}
     session_idle_timeout_s = 300
     pool_idle_timeout_s = 300
     sweep_interval_s = 300

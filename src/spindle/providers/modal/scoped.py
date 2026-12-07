@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import threading
 import time
 import uuid
 from dataclasses import asdict, replace
@@ -21,6 +22,7 @@ from spindle.engines import Engine, gpu_count
 from spindle.inference.sampling import sample_task
 from spindle.inference.serving import (
     SGLANG_ENV,
+    retire_container,
     start_fft_sidecar,
     start_sglang,
     supervise_children,
@@ -40,6 +42,7 @@ from .kv import ModalSessionKeyValueStores, shared_kv
 from .megatron_image import image as default_trainer_image
 from .rollout_image import image_01_c4182b2 as default_sampler_image
 from .sampling import ModalSamplingTaskPlatform
+from .sampler_storage import ModalSamplerStorage
 from .scoped_assignment import claim_model
 from .scoped_control import ScopedControlPlane
 from .scoped_pins import forget_pin_route, pin_demand, publish_pin, touch_pin
@@ -100,9 +103,11 @@ def register_sampler(
     class Sampler:
         sidecar = None
         sglang = None
+        shutdown = None
 
         @modal.enter()
         def start(self):
+            self.shutdown = threading.Event()
             run_id = model_id
             if slot is not None:
                 run_id = modal.Dict.from_name(registry_name)[f"slot:{slot}"]
@@ -130,11 +135,18 @@ def register_sampler(
                 pinned_version=version,
                 scoped_registry=registry_name if slot is not None else None,
             )
-            self.supervisor = supervise_children(self.sglang, self.sidecar)
+            self.supervisor = supervise_children(
+                self.sglang,
+                self.sidecar,
+                stop=self.shutdown,
+                on_exit=retire_container,
+            )
             wait_http("http://127.0.0.1:8000/health", self.sidecar, 1800)
 
         @modal.exit()
         def stop(self):
+            if self.shutdown is not None:
+                self.shutdown.set()
             terminate(self.sidecar)
             terminate(self.sglang)
 
@@ -417,7 +429,7 @@ def build_app(
         serialized=True,
         timeout=1200,
         secrets=[*telemetry_secrets, api_secret],
-        volumes={"/checkpoints": checkpoints},
+        volumes={"/checkpoints": checkpoints, "/bulletin": bulletin},
     )
     @modal.concurrent(max_inputs=128)
     @modal.asgi_app(requires_proxy_auth=False)
@@ -438,6 +450,7 @@ def build_app(
 
         stores = ModalSessionKeyValueStores()
         storage = ModalCheckpointStorage(checkpoints)
+        sampler_storage = ModalSamplerStorage(bulletin)
         plane = ScopedControlPlane(
             shared_kv(),
             ModalEnginePlatform(shared_kv(), spawn_engine),
@@ -447,6 +460,8 @@ def build_app(
             sampling_task_stores=stores,
             sampling_tasks=ModalSamplingTaskPlatform(stores, spawn_sampling),
             read_checkpoint_metadata=storage.read_metadata,
+            read_sampler_artifact=sampler_storage.read,
+            write_sampler_artifact=sampler_storage.write,
             list_checkpoints=storage.list,
             delete_checkpoint=storage.delete,
             checkpoint_root=storage.root,

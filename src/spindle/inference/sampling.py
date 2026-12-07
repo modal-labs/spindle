@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import random
 import socket
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
@@ -17,7 +18,12 @@ if TYPE_CHECKING:
 
 from spindle.telemetry.sample_stats import SampleAttempt, event_sink, timing_metadata
 from spindle.telemetry.http_trace import HTTPTrace
-from spindle.replay import capture_replay
+from spindle.stability import (
+    CapturePlan,
+    StabilityInfo,
+    parse_stability_request,
+)
+from spindle.stability.config import sampling_filter_state
 
 RETRY_INITIAL_DELAY_SECONDS = 1.0
 RETRY_MAX_DELAY_SECONDS = 5.0
@@ -33,15 +39,20 @@ TCP_KEEPALIVE_OPTIONS = (
     (socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 5),
 )
 GatewayResolver = Callable[[], Awaitable[tuple[str, ...]]]
-REPLAY_FLAGS = (
+REMOVED_REPLAY_FLAGS = (
     "return_routed_experts",
     "return_sampling_mask",
     "return_sampling_probabilities",
 )
+WEIGHT_VERSION_START_HEADER = "x-spindle-weight-version-start"
+WEIGHT_VERSION_END_HEADER = "x-spindle-weight-version-end"
+ACCEPT_VERSION_HEADERS_HEADER = "x-spindle-accept-version-headers"
 
 
-def keepalive_transport() -> httpx.AsyncHTTPTransport:
-    return httpx.AsyncHTTPTransport(socket_options=list(TCP_KEEPALIVE_OPTIONS))
+def keepalive_transport(**kwargs: Any) -> httpx.AsyncHTTPTransport:
+    return httpx.AsyncHTTPTransport(
+        socket_options=list(TCP_KEEPALIVE_OPTIONS), **kwargs
+    )
 
 
 async def sample_task(
@@ -76,9 +87,37 @@ async def sample_task(
         stop_token_ids_only=stop_token_ids_only,
     )
     validate_sample_request(request)
-    replay_flags = {key: request.get(key, False) for key in REPLAY_FLAGS}
-    if replay_flags["return_sampling_probabilities"]:
-        replay_flags["return_sampling_mask"] = True
+    capture_plan = _capture_plan(task)
+    sampling_logprobs_mode = (
+        capture_plan.sampling_probabilities_mode
+        if capture_plan is not None and capture_plan.sampling_probabilities
+        else None
+    )
+    if sampling_logprobs_mode == "top_k":
+        raw_params = request.get("sampling_params") or {}
+        is_filtered, _, _, _ = sampling_filter_state(raw_params)
+        if is_filtered:
+            raise ValueError(
+                "sampling_probabilities_mode='top_k' requires unfiltered sampling "
+                "(temperature >= 1e-6, top_k == -1, top_p == 1.0, min_p == 0)"
+            )
+    sglang_capture_flags = {
+        "return_routed_experts": bool(capture_plan and capture_plan.routed_experts),
+        "return_sampling_mask": bool(
+            capture_plan
+            and (capture_plan.sampling_mask or capture_plan.sampling_probabilities)
+        ),
+        "return_sampling_probabilities": bool(
+            capture_plan and capture_plan.sampling_probabilities
+        ),
+    }
+    if (
+        capture_plan is not None
+        and capture_plan.sampling_mask_top_k is not None
+        and (params.get("top_k") is None or int(params["top_k"]) <= 0)
+    ):
+        params["top_k"] = capture_plan.sampling_mask_top_k
+    capture_session_id = task.get("session_id") or session_id
     model_id = task.get("model_id")
     version = task.get("publish_version")
     latest = bool(task.get("latest"))
@@ -88,6 +127,16 @@ async def sample_task(
     last_n = request.get("prompt_logprobs_last_n")
     # SGLang leaves the first scored position empty, so start one token early.
     logprob_start_len = len(prompt) - last_n - 1 if last_n else 0
+    routed_experts_start_len = (
+        capture_plan.routed_experts_start_len
+        if capture_plan is not None and capture_plan.routed_experts
+        else 0
+    )
+    if routed_experts_start_len > len(prompt):
+        raise ValueError(
+            f"routed_experts_start_len ({routed_experts_start_len}) exceeds "
+            f"prompt length ({len(prompt)})"
+        )
     if data_parallel_size < 1:
         raise ValueError("data_parallel_size must be positive")
     request_id = str(task["request_id"])
@@ -147,7 +196,19 @@ async def sample_task(
                     routing_session_id=routing_session_id,
                     cache_affinity_id=cache_affinity_id,
                     routed_dp_rank=routed_dp_rank,
-                    replay_flags=replay_flags,
+                    replay_flags=sglang_capture_flags,
+                    sampling_logprobs_mode=sampling_logprobs_mode,
+                    routed_experts_start_len=routed_experts_start_len,
+                    capture_spec=(
+                        {
+                            "session_id": capture_session_id,
+                            "sequence_id": f"{request_id}:{index}",
+                            "plan": capture_plan.to_wire_dict(),
+                            "temperature": float(params.get("temperature", 1.0)),
+                        }
+                        if capture_plan is not None and capture_session_id
+                        else None
+                    ),
                     prompt_logprobs=prompt_logprobs and index == 0,
                     topk_prompt_logprobs=(topk_prompt_logprobs if index == 0 else 0),
                     logprob_start_len=logprob_start_len,
@@ -166,17 +227,6 @@ async def sample_task(
         )
 
     sequences = [_sequence(output) for output in outputs]
-    if any(replay_flags.values()):
-        for sequence, output in zip(sequences, outputs, strict=True):
-            sequence["replay"] = capture_replay(
-                output.get("meta_info") or {},
-                sequence["tokens"],
-                prompt_tokens=len(prompt),
-                temperature=params.get("temperature", 1.0),
-                routes=replay_flags["return_routed_experts"],
-                mask=replay_flags["return_sampling_mask"],
-                probabilities=replay_flags["return_sampling_probabilities"],
-            )
     if stats is not None:
         meta = outputs[0].get("meta_info") or {}
         stats.update(sequence_stats[0])
@@ -224,6 +274,9 @@ async def _sample_one(
     cache_affinity_id: str | None,
     routed_dp_rank: int,
     replay_flags: dict[str, bool],
+    sampling_logprobs_mode: str | None = None,
+    routed_experts_start_len: int = 0,
+    capture_spec: dict[str, Any] | None = None,
     prompt_logprobs: bool,
     topk_prompt_logprobs: int,
     logprob_start_len: int,
@@ -251,9 +304,11 @@ async def _sample_one(
         }
     )
     if replay_flags["return_sampling_probabilities"]:
-        body["sampling_logprobs_mode"] = "support"
+        body["sampling_logprobs_mode"] = sampling_logprobs_mode or "support"
     if replay_flags["return_routed_experts"]:
-        body["routed_experts_start_len"] = 0
+        body["routed_experts_start_len"] = routed_experts_start_len
+    if capture_spec is not None:
+        body["_spindle_capture"] = capture_spec
     if cache_affinity_id is not None:
         body["session_id"] = cache_affinity_id
     if prompt_logprobs or topk_prompt_logprobs:
@@ -308,7 +363,11 @@ async def _sample_one(
         modal_session_id = routing_session_id
         if reroute_attempt:
             modal_session_id = f"{routing_session_id}:retry-{reroute_attempt}"
-        headers = {**(base_headers or {}), "Modal-Session-ID": modal_session_id}
+        headers = {
+            **(base_headers or {}),
+            "Modal-Session-ID": modal_session_id,
+            ACCEPT_VERSION_HEADERS_HEADER: "1",
+        }
         if model_id is not None:
             constrain_request(
                 body,
@@ -389,6 +448,7 @@ async def _sample_one(
                 result = response.json()
                 if not isinstance(result, dict):
                     raise ValueError("SGLang returned a non-object response")
+                _apply_weight_version_headers(result, response.headers)
                 attempt_result.update(
                     generated_tokens=len(_sequence(result)["tokens"]),
                     **timing_metadata(result.get("meta_info") or {}),
@@ -445,6 +505,175 @@ async def _sample_one(
         delay = min(RETRY_MAX_DELAY_SECONDS, delay * 2)
 
 
+OPENAI_RETRY_TIMEOUT_SECONDS = 900.0
+OPENAI_RETRY_STATUSES = frozenset({409, 502, 503, 504})
+
+
+async def openai_task(
+    task: dict[str, Any],
+    gateway: str,
+    *,
+    client: httpx.AsyncClient,
+    headers: dict[str, str] | None = None,
+    context_length: int | None = None,
+    context_reserve_tokens: int = 1,
+    timeout: float = 3000.0,
+    retry_timeout: float = OPENAI_RETRY_TIMEOUT_SECONDS,
+    on_wait: Callable[[], Awaitable[None]] | None = None,
+    stats: dict[str, Any] | None = None,
+) -> AsyncIterator[dict[str, Any] | bytes]:
+    """Forward one OpenAI-compatible request. Yields the status, then the body."""
+    route = task["payload"]["route"]
+    body = dict(task["payload"]["body"])
+    model = body.pop("model")
+    # SGLang reads "<base>:<adapter>" model names as adapter requests.
+    body["model"] = "default"
+    stream = bool(body.get("stream"))
+    stream_options = body.get("stream_options") or {}
+    include_usage = bool(stream_options.get("include_usage"))
+    if stream:
+        body["stream_options"] = {**stream_options, "include_usage": True}
+    gateway = gateway.rstrip("/")
+    headers = dict(headers or {})
+    budget = (
+        context_length - context_reserve_tokens
+        if route == "completions"
+        and body.get("max_tokens") is None
+        and context_length is not None
+        else None
+    )
+    model_id = task.get("model_id")
+    if model_id is not None:
+        version = int(task["publish_version"])
+        latest = bool(task.get("latest"))
+        body["weight_run_id"] = model_id
+        constrain_request(
+            body,
+            headers,
+            latest=version if latest else None,
+            exact=None if latest else version,
+        )
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + retry_timeout
+    delay = RETRY_INITIAL_DELAY_SECONDS
+    started = False
+    while True:
+        try:
+            if budget is not None:
+                prompt = body["prompt"]
+                used = len(prompt)
+                if isinstance(prompt, str):
+                    response = await client.post(
+                        f"{gateway}/tokenize", json={"prompt": prompt}, headers=headers
+                    )
+                    if response.status_code in OPENAI_RETRY_STATUSES:
+                        raise _Retry(f"tokenize HTTP {response.status_code}")
+                    if response.is_error:
+                        raise ValueError(f"tokenize failed: {response.text[:500]}")
+                    used = int(response.json()["count"])
+                if budget - used <= 0:
+                    raise ValueError("prompt leaves no room in the context window")
+                body["max_tokens"] = budget - used
+                budget = None
+            async with client.stream(
+                "POST",
+                f"{gateway}/v1/{route}",
+                json=body,
+                headers=headers,
+                timeout=timeout,
+            ) as response:
+                head = {
+                    "status": response.status_code,
+                    "content_type": response.headers.get(
+                        "content-type", "application/json"
+                    ),
+                }
+                if response.status_code in OPENAI_RETRY_STATUSES:
+                    content = await response.aread()
+                    raise _Retry(f"HTTP {response.status_code}: {content[:500]!r}")
+                if response.is_error or not stream:
+                    content = await response.aread()
+                    if not response.is_error:
+                        content = _openai_result(content, model, stats)
+                    yield head
+                    yield content
+                    return
+                started = True
+                yield head
+                async for line in response.aiter_lines():
+                    event = _openai_event(line, model, include_usage, stats)
+                    if event is not None:
+                        yield event
+                return
+        except _Retry as exc:
+            reason = str(exc)
+        except httpx.TransportError as exc:
+            if started:
+                error = {"message": f"{type(exc).__name__}: {exc}", "type": "upstream"}
+                yield f"data: {json.dumps({'error': error})}\n\n".encode()
+                return
+            reason = f"{type(exc).__name__}: {exc}"
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            raise RuntimeError(
+                f"rollout unavailable after {retry_timeout:g}s: {reason}"
+            )
+        if on_wait is not None:
+            await on_wait()
+        await _backoff(stats, min(remaining, delay * random.uniform(0.8, 1.2)))
+        delay = min(RETRY_MAX_DELAY_SECONDS, delay * 2)
+
+
+class _Retry(Exception):
+    pass
+
+
+def _openai_result(content: bytes, model: str, stats: dict[str, Any] | None) -> bytes:
+    try:
+        result = json.loads(content)
+    except ValueError:
+        return content
+    if not isinstance(result, dict):
+        return content
+    _record_usage(stats, result.get("usage"))
+    result["model"] = model
+    return json.dumps(result).encode()
+
+
+def _openai_event(
+    line: str, model: str, include_usage: bool, stats: dict[str, Any] | None
+) -> bytes | None:
+    if not line.startswith("data:"):
+        return None
+    data = line[5:].strip()
+    try:
+        event = json.loads(data)
+    except ValueError:
+        event = None
+    if isinstance(event, dict):
+        usage = event.get("usage")
+        _record_usage(stats, usage)
+        if usage and not event.get("choices") and not include_usage:
+            return None
+        if "model" in event:
+            event["model"] = model
+        data = json.dumps(event)
+    return f"data: {data}\n\n".encode()
+
+
+def _record_usage(stats: dict[str, Any] | None, usage: Any) -> None:
+    if stats is None or not isinstance(usage, dict):
+        return
+    prompt = int(usage.get("prompt_tokens") or 0)
+    details = usage.get("prompt_tokens_details") or {}
+    stats.update(
+        prompt_tokens=prompt,
+        prefill_tokens=prompt,
+        cached_prompt_tokens=int(details.get("cached_tokens") or 0),
+        generated_tokens=int(usage.get("completion_tokens") or 0),
+    )
+
+
 async def _backoff(stats: dict[str, Any] | None, seconds: float) -> None:
     if stats is not None:
         stats["wait_s"] = stats.get("wait_s", 0.0) + seconds
@@ -499,10 +728,43 @@ def _conversation_affinity_id(task: dict[str, Any], prompt: list[int]) -> str | 
     return f"conversation-{digest.hexdigest()[:32]}"
 
 
+def _capture_plan(task: dict[str, Any]) -> CapturePlan | None:
+    raw = task.get("capture_plan")
+    if raw is None:
+        return None
+    return CapturePlan.model_validate(raw)
+
+
 def validate_sample_request(request: dict[str, Any]) -> None:
-    for key in REPLAY_FLAGS:
-        if type(request.get(key, False)) is not bool:
-            raise ValueError(f"{key} must be a boolean")
+    for key in REMOVED_REPLAY_FLAGS:
+        if request.get(key):
+            raise ValueError(
+                f"{key} has been removed; pass record_stability_info via "
+                "Tinker SDK or spindle.tinker instead"
+            )
+    parsed_stability = (
+        parse_stability_request(request.get("record_stability_info"))
+        if "record_stability_info" in request
+        else None
+    )
+    prompt_length: int | None = None
+
+    def _get_prompt_length() -> int:
+        nonlocal prompt_length
+        if prompt_length is None:
+            prompt_length = sum(map(len, _chunk_tokens(request.get("prompt") or {})))
+        return prompt_length
+
+    if (
+        isinstance(parsed_stability, StabilityInfo)
+        and parsed_stability.routed_experts_start_len is not None
+    ):
+        plen = _get_prompt_length()
+        if parsed_stability.routed_experts_start_len > plen:
+            raise ValueError(
+                f"routed_experts_start_len ({parsed_stability.routed_experts_start_len}) "
+                f"exceeds prompt length ({plen})"
+            )
     if int(request.get("num_samples", 1)) < 1:
         raise ValueError("num_samples must be positive")
     if int(request.get("topk_prompt_logprobs") or 0) < 0:
@@ -522,11 +784,11 @@ def validate_sample_request(request: dict[str, Any]) -> None:
     if not request.get("prompt_logprobs"):
         raise ValueError("prompt_logprobs_last_n requires prompt_logprobs")
     # Token values are checked by the worker, as for every other request.
-    prompt_length = sum(map(len, _chunk_tokens(request.get("prompt") or {})))
-    if type(last_n) is not int or not 1 <= last_n < prompt_length:
+    plen = _get_prompt_length()
+    if type(last_n) is not int or not 1 <= last_n < plen:
         raise ValueError(
             "prompt_logprobs_last_n must be between 1 and the prompt length minus 1, "
-            f"got {last_n} for a {prompt_length}-token prompt"
+            f"got {last_n} for a {plen}-token prompt"
         )
 
 
@@ -592,6 +854,25 @@ def _sampling_params(
             raise ValueError("prompt leaves no room in the context window")
         output["max_new_tokens"] = remaining_context
     return output
+
+
+def _apply_weight_version_headers(
+    result: dict[str, Any], headers: httpx.Headers
+) -> None:
+    start = headers.get(WEIGHT_VERSION_START_HEADER)
+    end = headers.get(WEIGHT_VERSION_END_HEADER)
+    if start is None or end is None:
+        return
+    try:
+        start_version, end_version = int(start), int(end)
+    except ValueError:
+        return
+    meta = result.get("meta_info")
+    if not isinstance(meta, dict):
+        meta = {}
+        result["meta_info"] = meta
+    meta["weight_version_start"] = start_version
+    meta["weight_version_end"] = end_version
 
 
 def _response_version_error(

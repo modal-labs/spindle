@@ -7,7 +7,7 @@ import time
 import uuid
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import PurePosixPath
@@ -29,6 +29,7 @@ from spindle.providers.contracts import (
     SamplingTaskStatus,
     SessionKeyValueStores,
 )
+from spindle.stability import CaptureCleanup
 from spindle.telemetry.metadata import experiment_tags
 
 from .keys import (
@@ -183,11 +184,30 @@ class FutureResolution:
     queue_state: str = "starting"
 
 
+def _model_spec_with_session(model: ModelRecord) -> object:
+    if isinstance(model.spec, Mapping):
+        return {**model.spec, "session_id": model.session_id}
+    return model.spec
+
+
 @dataclass(frozen=True)
 class ModelCreation:
     model: ModelRecord
     request_id: str
     created: bool
+
+
+@dataclass(frozen=True)
+class SamplerTarget:
+    base_model: str
+    engine_definition_id: str | None = None
+    model_path: str | None = None
+    model_id: str | None = None
+    publish_version: int | None = None
+    latest: bool = False
+    export_seq_id: int | None = None
+    expires_at: float | None = None
+    telemetry_tags: dict[str, str] = field(default_factory=dict)
 
 
 class ControlPlane:
@@ -205,6 +225,10 @@ class ControlPlane:
         sampling_task_stores: SessionKeyValueStores | None = None,
         read_checkpoint_metadata: Callable[[str], Awaitable[Mapping[str, object]]]
         | None = None,
+        read_sampler_artifact: Callable[[str], Awaitable[SamplerArtifactRecord]]
+        | None = None,
+        write_sampler_artifact: Callable[[SamplerArtifactRecord], Awaitable[None]]
+        | None = None,
         reconcile_trainers: Callable[[str], Awaitable[bool | None]] | None = None,
         prepare_model: Callable[[ModelRecord], Awaitable[None]] | None = None,
         downloading_weights: Callable[[str], Awaitable[float | None]] | None = None,
@@ -216,6 +240,7 @@ class ControlPlane:
         trainer_gpu_wait: Callable[[str], Awaitable[str | None]] | None = None,
         trainer_slots: Callable[[str], int | None] = lambda _: None,
         usage: SessionUsageWriter | None = None,
+        capture_store: CaptureCleanup | None = None,
     ) -> None:
         self.kv = kv
         self.engines = engines
@@ -226,6 +251,8 @@ class ControlPlane:
         self.ensure_sampling_pool = ensure_sampling_pool
         self.sampling_task_stores = sampling_task_stores
         self.read_checkpoint_metadata = read_checkpoint_metadata
+        self.read_sampler_artifact = read_sampler_artifact
+        self.write_sampler_artifact = write_sampler_artifact
         self.reconcile_trainers = reconcile_trainers
         self.prepare_model = prepare_model
         self.downloading_weights = downloading_weights
@@ -237,6 +264,7 @@ class ControlPlane:
         self.trainer_gpu_wait = trainer_gpu_wait
         self.trainer_slots = trainer_slots
         self.usage = usage
+        self.capture_store = capture_store
         self._queue = SharedSnapshot(
             lambda _: read_queues(self.kv, self.engines),
             lambda: self.clock(),
@@ -622,6 +650,7 @@ class ControlPlane:
         base_model: str | None = None,
         model_path: str | None = None,
         engine_definition_id: str | None = None,
+        definition_ids: Collection[str] | None = None,
     ) -> SamplingSessionRecord:
         await self._touch_session(session_id)
         mark = fingerprint(
@@ -655,54 +684,33 @@ class ControlPlane:
                 )
                 await self._ensure_sampling_pool(session)
                 return session
-        model_id = None
-        publish_version = None
-        export_seq_id = None
-        expires_at = None
-        latest = False
-        telemetry_tags = {}
-        if model_path is not None:
-            artifact = await self.get_sampler_artifact(model_path)
-            telemetry_tags = artifact.telemetry_tags
-            if base_model is not None and base_model != artifact.base_model:
-                raise ValueError("base_model does not match model_path")
-            if (
-                engine_definition_id is not None
-                and artifact.engine_definition_id is not None
-                and engine_definition_id != artifact.engine_definition_id
-            ):
-                raise ValueError("engine_definition_id does not match model_path")
-            base_model = artifact.base_model
-            engine_definition_id = artifact.engine_definition_id or engine_definition_id
-            model_id = artifact.model_id
-            publish_version = artifact.publish_version
-            export_seq_id = artifact.export_seq_id
-            expires_at = artifact.expires_at
-            latest = self._is_latest_sampler_path(model_path)
-            if model_path.endswith("/sampler_weights/latest"):
-                model_path = self._latest_sampler_model_path(
-                    artifact.model_id,
-                    artifact.publish_version,
-                )
-        if not base_model:
-            raise ValueError("base_model or model_path is required")
+        target = await self.resolve_sampler(
+            base_model=base_model,
+            model_path=model_path,
+            engine_definition_id=engine_definition_id,
+            definition_ids=definition_ids,
+        )
+        base_model = target.base_model
+        model_path = target.model_path
+        model_id = target.model_id
+        publish_version = target.publish_version
         sampling_session_id = self._sampling_session_id(
             session_id,
             sampling_session_seq_id,
         )
         session = SamplingSessionRecord(
-            telemetry_tags=telemetry_tags,
+            telemetry_tags=target.telemetry_tags,
             sampling_session_id=sampling_session_id,
             session_id=session_id,
             sampling_session_seq_id=sampling_session_seq_id,
             base_model=base_model,
-            engine_definition_id=engine_definition_id,
+            engine_definition_id=target.engine_definition_id,
             model_path=model_path,
             model_id=model_id,
             publish_version=publish_version,
-            latest=latest,
-            export_seq_id=export_seq_id,
-            expires_at=expires_at,
+            latest=target.latest,
+            export_seq_id=target.export_seq_id,
+            expires_at=target.expires_at,
             created_at=self.clock(),
         )
         anchor = SamplingSessionCreationRecord(
@@ -742,17 +750,83 @@ class ControlPlane:
         await self._ensure_sampling_pool(persisted)
         return persisted
 
+    async def resolve_sampler(
+        self,
+        *,
+        base_model: str | None = None,
+        model_path: str | None = None,
+        engine_definition_id: str | None = None,
+        definition_ids: Collection[str] | None = None,
+    ) -> SamplerTarget:
+        if model_path is None:
+            if not base_model:
+                raise ValueError("base_model or model_path is required")
+            return SamplerTarget(base_model, engine_definition_id)
+        artifact = await self.get_sampler_artifact(model_path)
+        if base_model is not None and base_model != artifact.base_model:
+            raise ValueError("base_model does not match model_path")
+        if (
+            engine_definition_id is not None
+            and artifact.engine_definition_id is not None
+            and engine_definition_id != artifact.engine_definition_id
+        ):
+            raise ValueError("engine_definition_id does not match model_path")
+        engine_definition_id = artifact.engine_definition_id or engine_definition_id
+        if (
+            definition_ids is not None
+            and engine_definition_id is not None
+            and engine_definition_id not in definition_ids
+        ):
+            raise ValueError(
+                f"checkpoint definition {engine_definition_id} is not deployed"
+            )
+        latest = self._is_latest_sampler_path(model_path)
+        if model_path.endswith("/sampler_weights/latest"):
+            model_path = self._latest_sampler_model_path(
+                artifact.model_id,
+                artifact.publish_version,
+            )
+        return SamplerTarget(
+            base_model=artifact.base_model,
+            engine_definition_id=engine_definition_id,
+            model_path=model_path,
+            model_id=artifact.model_id,
+            publish_version=artifact.publish_version,
+            latest=latest,
+            export_seq_id=artifact.export_seq_id,
+            expires_at=artifact.expires_at,
+            telemetry_tags=artifact.telemetry_tags,
+        )
+
     async def get_sampler_artifact(
         self,
         model_path: str,
     ) -> SamplerArtifactRecord:
-        value = await self.kv.get(sampler_artifact_key(model_path))
-        if value is None:
+        artifact = await self._find_sampler_artifact(model_path)
+        if artifact is None:
             raise RecordNotFound("sampler artifact", model_path)
+        self._check_expiry("sampler artifact", model_path, artifact.expires_at)
+        return artifact
+
+    async def _find_sampler_artifact(
+        self, model_path: str
+    ) -> SamplerArtifactRecord | None:
+        value = None
+        if self.read_sampler_artifact is not None:
+            try:
+                artifact = await self.read_sampler_artifact(model_path)
+            except FileNotFoundError:
+                pass
+            else:
+                value = artifact.model_dump(mode="json")
+        if value is None:
+            # Older exports and ephemeral latest paths may exist only in the Dict.
+            value = await self.kv.get(sampler_artifact_key(model_path))
+        if value is None:
+            return None
         artifact = SamplerArtifactRecord.model_validate(value)
         if artifact.model_path != model_path:
             raise RecordNotFound("sampler artifact", model_path)
-        self._check_expiry("sampler artifact", model_path, artifact.expires_at)
         return artifact
 
     def _check_expiry(self, kind: str, key: str, expires_at: float | None) -> None:
@@ -781,7 +855,9 @@ class ControlPlane:
         if self.ensure_sampling_pool is not None:
             await self.ensure_sampling_pool(session)
 
-    async def submit_sample(self, request: dict) -> str:
+    async def submit_sample(
+        self, request: dict, *, capture_plan: dict | None = None
+    ) -> str:
         if self.sampling_tasks is None:
             raise RecordUnavailable("sampling", "tasks", "unconfigured")
         sampling_session_id = str(request["sampling_session_id"])
@@ -823,6 +899,7 @@ class ControlPlane:
                 latest=session.latest,
                 accepted_at=stored.created_at,
                 telemetry_tags=session.telemetry_tags,
+                capture_plan=capture_plan,
             )
         )
         await task_store.put(
@@ -1000,15 +1077,16 @@ class ControlPlane:
     ) -> dict[str, str] | None:
         if export.name is not None:
             path = self._sampler_model_path(export.model_id, export.name)
-            value = await self.kv.get(sampler_artifact_key(path))
-            if value is not None:
-                artifact = SamplerArtifactRecord.model_validate(value)
+            artifact = await self._find_sampler_artifact(path)
+            if artifact is not None:
                 if (
                     artifact.model_path == path
                     and artifact.model_id == export.model_id
                     and artifact.export_seq_id == export.seq_id
                 ):
                     self._check_expiry("sampler artifact", path, artifact.expires_at)
+                    if self.write_sampler_artifact is not None:
+                        await self.write_sampler_artifact(artifact)
                     return {"type": "save_weights_for_sampler", "path": path}
         else:
             assert export.sampling_session_seq_id is not None
@@ -1157,14 +1235,23 @@ class ControlPlane:
                 created_at=completed_at,
                 expires_at=expires_at,
             )
-            inserted = await self.kv.put_if_absent(
-                sampler_artifact_key(model_path),
-                artifact.model_dump(mode="json"),
-            )
-            if SamplerArtifactRecord.model_validate(inserted.value).model_dump(
+            key = sampler_artifact_key(model_path)
+            if self.write_sampler_artifact is None:
+                inserted = await self.kv.put_if_absent(
+                    key, artifact.model_dump(mode="json")
+                )
+                value = inserted.value
+            else:
+                # Legacy Dict entries still reserve their immutable names.
+                value = await self.kv.get(key)
+            if value is not None and SamplerArtifactRecord.model_validate(
+                value
+            ).model_dump(exclude={"telemetry_tags"}) != artifact.model_dump(
                 exclude={"telemetry_tags"}
-            ) != artifact.model_dump(exclude={"telemetry_tags"}):
+            ):
                 raise SequenceConflict(model.model_id, export.seq_id)
+            if self.write_sampler_artifact is not None:
+                await self.write_sampler_artifact(artifact)
             return {
                 "type": "save_weights_for_sampler",
                 "path": model_path,
@@ -1514,7 +1601,7 @@ class ControlPlane:
         for instance in [] if held_back else instances:
             try:
                 accepted = await self.engines.client(instance.instance_id).accept_model(
-                    model.model_id, model.spec
+                    model.model_id, _model_spec_with_session(model)
                 )
             except ValueError:
                 raise
@@ -1549,7 +1636,7 @@ class ControlPlane:
                 try:
                     accepted = await self.engines.client(
                         instance.instance_id
-                    ).accept_model(model.model_id, model.spec)
+                    ).accept_model(model.model_id, _model_spec_with_session(model))
                 except ValueError:
                     raise
                 except Exception:
@@ -1740,6 +1827,8 @@ class ControlPlane:
                 continue
             if self.sampling_task_stores is not None:
                 await self.sampling_task_stores.delete_session(session_id)
+            if self.capture_store is not None:
+                await self.capture_store.delete_session(session_id)
             for model in models:
                 await self.kv.delete(model_key(model.model_id))
                 await self._forget_demand(model.model_id)

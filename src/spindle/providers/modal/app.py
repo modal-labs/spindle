@@ -7,8 +7,11 @@ import os
 import subprocess
 import sys
 import time
-from dataclasses import asdict
+from collections.abc import Awaitable, Callable
+from dataclasses import asdict, dataclass
+from typing import Any
 
+import httpx
 import modal
 from huggingface_hub import snapshot_download
 from stitch.pools.modal_flash import ModalFlashPool
@@ -19,7 +22,7 @@ from spindle.control_plane.deployments import DeploymentRoutes, RegistryUnavaila
 from spindle.control_plane.keys import model_key, placement_key, trainer_demand_key
 from spindle.control_plane.queues import RECENT_WINDOW_S, prune_queue_events
 from spindle.control_plane.records import ModelRecord
-from spindle.inference.sampling import sample_task
+from spindle.inference.sampling import keepalive_transport, openai_task, sample_task
 from spindle.providers.contracts import (
     Parameterization,
     SamplingTask,
@@ -30,6 +33,7 @@ from spindle.usage import label_keys_from_env, meter_sample, usage_window
 from spindle.version import COMMIT_ENV, deployment_tag, source_commit
 
 from .app_tags import app_tags
+from .capture_store import ModalDictCaptureStore
 from .checkpoint_storage import (
     CHECKPOINT_ROOT,
     ModalCheckpointStorage,
@@ -76,6 +80,7 @@ from .lora_pool import (
     stop_pool as stop_lora_pool,
 )
 from .sampling import ModalSamplingTaskPlatform
+from .sampler_storage import BULLETIN_ROOT, ModalSamplerStorage
 from .usage import USAGE_ROOT, sample_meter, usage_sink, usage_volume
 from .router_image import with_router
 from .trainer_reconciler import (
@@ -112,6 +117,10 @@ CHECKPOINT_VOLUME_NAME = PLATFORM["storage"]["checkpoints"]
 checkpoint_volume = modal.Volume.from_name(
     CHECKPOINT_VOLUME_NAME, create_if_missing=True, version=2
 )
+sampler_volume = modal.Volume.from_name(
+    PLATFORM["storage"]["bulletin"], create_if_missing=True, version=2
+)
+sampler_storage = ModalSamplerStorage(sampler_volume)
 TRAINER_DEPLOYMENT_ENV = {
     **trainer_deployment_env(),
     FRONTEND_SETTINGS_ENV: json.dumps(asdict(SETTINGS)),
@@ -195,7 +204,7 @@ proxy_secret = modal.Secret.from_name(
     retries=2,
 )
 async def prepare_model_assets(definition_id: str) -> None:
-    definition = await module_for(definition_id)
+    definition = await module_for(definition_id, check=True)
     started = time.time()
     assets = [
         (
@@ -229,14 +238,31 @@ async def prepare_model_assets(definition_id: str) -> None:
     StartupTimeline(
         "model-assets", origin=started, labels={"path": definition.asset_path}
     ).mark("assets_ready")
-    await shared_kv().put(await _weights_ready_key(definition_id), time.time())
+    weights = _weights_of(definition)
+    await shared_kv().put(f"model_assets_ready:{weights}", time.time())
+    for target in await DEPLOYMENTS.definitions():
+        if _weights_of(target) != weights:
+            continue
+        try:
+            await kick_trainer_reconciler(target.definition_id)
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "kick trainer reconciler after assets ready %s", target.definition_id
+            )
 
 
 @app.function(image=image)
 async def start_weights_download(definition_id: str) -> bool:
     """Start the base-weight download for `spindle deploy`; True while it runs."""
-    await module_for(definition_id)
-    return await _start_weights_download(definition_id) is not None
+    await module_for(definition_id, check=True)
+    downloading = await _start_weights_download(definition_id) is not None
+    try:
+        await kick_trainer_reconciler(definition_id)
+    except Exception:
+        logging.getLogger(__name__).exception(
+            "kick trainer reconciler after deploy %s", definition_id
+        )
+    return downloading
 
 
 async def _touch_fft_pool(spec: FFTPoolSpec) -> None:
@@ -274,8 +300,13 @@ async def ensure_fft_pool(spec: dict) -> str:
 
 @app.function(image=image, max_containers=1, timeout=20 * 60, retries=2)
 async def ensure_lora_pool(spec: dict) -> str:
+    try:
+        frontend_app_id = current_app_id()
+    except RuntimeError:
+        frontend_app_id = None
     pool = LoraPoolSpec.from_dict(spec)
-    gateway = await asyncio.to_thread(deploy_lora_pool, pool)
+    deploy_kwargs = {"frontend_app_id": frontend_app_id} if frontend_app_id else {}
+    gateway = await asyncio.to_thread(deploy_lora_pool, pool, **deploy_kwargs)
     await shared_kv().put(
         f"lora_pool:{pool.app_name}",
         {**pool.as_dict(), "touched_at": time.time()},
@@ -461,6 +492,7 @@ async def _ready_lora_pool(spec: LoraPoolSpec) -> str:
 @app.function(
     image=sample_image,
     min_containers=0,
+    buffer_containers=2,
     timeout=60 * 60,
     retries=2,
     nonpreemptible=True,
@@ -471,23 +503,99 @@ async def _ready_lora_pool(spec: LoraPoolSpec) -> str:
 async def execute_sample(task: dict) -> dict:
     stats: dict = {}
     with sample_trace(task, stats):
-        result = await _execute_sample(task, stats)
-    meter = sample_meter(APP_NAME)
-    if meter is not None:
-        try:
-            meter_sample(
-                meter,
-                app_name=stats["pool_app_name"],
-                base_model=str(task["base_model"]),
-                session_id=str(task["session_id"]),
-                stats=stats,
-            )
-        except Exception:  # noqa: BLE001 - usage must not fail a sample
-            logging.getLogger(__name__).warning("usage metering failed")
+        pool = await _sampler_pool(task, stats)
+        result = await sample_task(
+            task,
+            pool.gateway,
+            data_parallel_size=pool.data_parallel_size,
+            headers=proxy_auth_headers(),
+            client=_pool_http_client(),
+            context_length=pool.definition.max_context_length,
+            stop_token_ids_only=pool.stop_token_ids_only,
+            router=pool.router,
+            on_wait=pool.on_wait,
+            stats=stats,
+        )
+    _meter_sample(task, stats)
     return result
 
 
-async def _execute_sample(task: dict, stats: dict) -> dict:
+@app.function(
+    image=sample_image,
+    min_containers=0,
+    timeout=60 * 60,
+    nonpreemptible=True,
+    secrets=[proxy_secret, modal.Secret.from_name(API_SECRET_NAME)],
+    volumes={USAGE_ROOT: usage_volume(APP_NAME)},
+)
+@modal.concurrent(max_inputs=128, target_inputs=16)
+async def execute_openai(task: dict):
+    stats: dict = {}
+    with sample_trace(task, stats):
+        pool = await _sampler_pool(task, stats)
+        if pool.stop_token_ids_only:
+            raise ValueError("this model's sampler runs without a tokenizer")
+        async for chunk in openai_task(
+            task,
+            pool.gateway,
+            client=_pool_http_client(),
+            headers=proxy_auth_headers(),
+            context_length=pool.definition.max_context_length,
+            on_wait=pool.on_wait,
+            stats=stats,
+        ):
+            yield chunk
+    _meter_sample(task, stats)
+
+
+def _meter_sample(task: dict, stats: dict) -> None:
+    meter = sample_meter(APP_NAME)
+    if meter is None:
+        return
+    try:
+        meter_sample(
+            meter,
+            app_name=stats["pool_app_name"],
+            base_model=str(task["base_model"]),
+            session_id=task["session_id"],
+            stats=stats,
+        )
+    except Exception:  # noqa: BLE001 - usage must not fail a sample
+        logging.getLogger(__name__).warning("usage metering failed")
+
+
+_pool_client: tuple[asyncio.AbstractEventLoop, httpx.AsyncClient] | None = None
+
+
+def _pool_http_client() -> httpx.AsyncClient:
+    global _pool_client
+    loop = asyncio.get_running_loop()
+    if _pool_client is None or _pool_client[0] is not loop:
+        _pool_client = (
+            loop,
+            httpx.AsyncClient(
+                trust_env=False,
+                transport=keepalive_transport(
+                    limits=httpx.Limits(
+                        max_connections=None, max_keepalive_connections=256
+                    )
+                ),
+            ),
+        )
+    return _pool_client[1]
+
+
+@dataclass(frozen=True)
+class SamplerPool:
+    definition: Any
+    gateway: str
+    data_parallel_size: int
+    stop_token_ids_only: bool
+    on_wait: Callable[[], Awaitable[None]]
+    router: Any = None
+
+
+async def _sampler_pool(task: dict, stats: dict) -> SamplerPool:
     definition_id = str(task["engine_definition_id"])
     parameterization = await parameterization_for(definition_id)
     if parameterization not in {"full", "lora"}:
@@ -497,7 +605,7 @@ async def _execute_sample(task: dict, stats: dict) -> dict:
     rollout_tensor_parallel_size = definition.rollout_tensor_parallel_size
     if rollout_world_size % rollout_tensor_parallel_size:
         raise ValueError("rollout GPU count must be divisible by tensor parallel size")
-    rollout_data_parallel_size = rollout_world_size // rollout_tensor_parallel_size
+    data_parallel_size = rollout_world_size // rollout_tensor_parallel_size
     stop_token_ids_only = bool(definition.inference_settings.get("skip_tokenizer_init"))
     if task["model_id"] is None:
         await _ensure_weights_ready(definition_id)
@@ -516,8 +624,7 @@ async def _execute_sample(task: dict, stats: dict) -> dict:
                 _routers[spec.app_name] = create_router(
                     spec.app_name,
                     gateway,
-                    capacity=settings["max_running_requests"]
-                    + settings["max_queued_requests"],
+                    capacity=settings["max_running_requests"],
                     prefill_tokens_per_second=definition.recipe.inference_routing_prefill_tokens_per_second,
                     balance_absolute=definition.recipe.inference_routing_balance_absolute,
                     balance_relative=definition.recipe.inference_routing_balance_relative,
@@ -530,16 +637,13 @@ async def _execute_sample(task: dict, stats: dict) -> dict:
             # is stable across redeployment of the same definition/revision.
             await _ready_lora_pool(spec)  # ty: ignore[invalid-argument-type]
 
-        return await sample_task(
-            task,
+        return SamplerPool(
+            definition,
             gateway,
-            data_parallel_size=rollout_data_parallel_size,
-            headers=proxy_auth_headers(),
-            context_length=definition.max_context_length,
-            stop_token_ids_only=stop_token_ids_only,
-            router=router,
-            on_wait=keep_pool_ready,
-            stats=stats,
+            data_parallel_size,
+            stop_token_ids_only,
+            keep_pool_ready,
+            router,
         )
     spec = (
         FFTPoolSpec.base(definition_id, APP_NAME)
@@ -560,15 +664,12 @@ async def _execute_sample(task: dict, stats: dict) -> dict:
         await ensure_fft_pool.remote.aio(spec.as_dict())
     await _touch_fft_pool(spec)
     stats["pool_app_name"] = spec.app_name
-    return await sample_task(
-        task,
+    return SamplerPool(
+        definition,
         await pool_gateway(spec),
-        data_parallel_size=rollout_data_parallel_size,
-        headers=proxy_auth_headers(),
-        on_wait=lambda: _touch_fft_pool(spec),
-        context_length=definition.max_context_length,
-        stop_token_ids_only=stop_token_ids_only,
-        stats=stats,
+        data_parallel_size,
+        stop_token_ids_only,
+        lambda: _touch_fft_pool(spec),
     )
 
 
@@ -587,8 +688,12 @@ async def _model_record(kv, model_id: str):
     return ModelRecord.model_validate(await kv.get(model_key(model_id)))
 
 
-async def module_for(definition_id: str):
-    definition = await DEPLOYMENTS.get(definition_id)
+async def module_for(definition_id: str, *, check: bool = False):
+    definition = (
+        await DEPLOYMENTS.get(definition_id, check=True)
+        if check
+        else await DEPLOYMENTS.get(definition_id)
+    )
     if definition is None:
         raise KeyError(definition_id)
     return definition
@@ -604,6 +709,13 @@ def trainer_slots(definition_id: str) -> int | None:
     return None if recipe is None else recipe.trainer_max_clients_per_instance
 
 
+async def _trainer_revision(definition_id: str) -> str | None:
+    try:
+        return (await module_for(definition_id)).trainer_revision()
+    except KeyError:
+        return None
+
+
 @app.function(
     image=image,
     max_containers=1,
@@ -616,25 +728,31 @@ async def trainer_reconciler(delay_seconds: float = 0.0) -> None:
     call_id = modal.current_function_call_id()
 
     async def run(definition_id: str, token: str) -> None:
-        parameterization = await parameterization_for(definition_id)
-        if (
-            parameterization is None
-            or await deployment_error(definition_id)
-            or not await _weights_are_ready(definition_id)
-        ):
+        module = await DEPLOYMENTS.get(definition_id, check=True)
+        if module is None or await deployment_error(definition_id):
             await complete_reconcile(definition_id, token)
             return
-        module = await module_for(definition_id)
+        expected_revision = module.trainer_revision()
+        weights_ready = await _weights_are_ready(definition_id)
         maximum_instances = module.recipe.trainer_max_instances
+
+        async def spawn_pinned(target_id: str, instance_id: str) -> tuple[str, str]:
+            return await _spawn_engine_with_revision(
+                target_id, instance_id, deployment=module
+            )
+
+        async def pinned_revision(_target_id: str) -> str:
+            return expected_revision
+
         try:
             await reconcile_trainers(
                 shared_kv(),
-                ModalEnginePlatform(shared_kv(), _spawn_engine),
+                ModalEnginePlatform(shared_kv(), spawn_pinned, pinned_revision),
                 definition_id,
-                revision=None,
+                revision=expected_revision,
                 maximum_instances=maximum_instances,
                 models_per_instance=module.recipe.trainer_max_clients_per_instance,
-                scale_up=True,
+                scale_up=weights_ready,
             )
         except Exception:
             logging.getLogger(__name__).exception(
@@ -667,23 +785,36 @@ async def kick_trainer_reconciler(definition_id: str) -> None:
     await request_reconcile(spawn, definition_id)
 
 
-async def _spawn_engine(definition_id: str, instance_id: str) -> str:
+async def _spawn_engine_with_revision(
+    definition_id: str, instance_id: str, *, deployment=None
+) -> tuple[str, str]:
     if error := await deployment_error(definition_id):
         raise ValueError(error)
-    call = await (await _trainer_function(definition_id)).spawn.aio(
+    if deployment is None:
+        deployment = await module_for(definition_id)
+    call = await _trainer_function_for(deployment).spawn.aio(
         instance_id,
-        (await module_for(definition_id)).model_dump_json(),
+        deployment.model_dump_json(),
         current_app_id(),
     )
-    return call.object_id
+    return call.object_id, deployment.trainer_revision()
 
 
-async def _trainer_function(definition_id: str) -> modal.Function:
+async def _spawn_engine(definition_id: str, instance_id: str) -> str:
+    call_id, _ = await _spawn_engine_with_revision(definition_id, instance_id)
+    return call_id
+
+
+def _trainer_function_for(deployment) -> modal.Function:
     return modal.Function.from_name(
-        (await module_for(definition_id)).trainer_app_name,
+        deployment.trainer_app_name,
         "trainer",
         environment_name=PLATFORM["modal"]["environment"],
     )
+
+
+async def _trainer_function(definition_id: str) -> modal.Function:
+    return _trainer_function_for(await module_for(definition_id))
 
 
 async def _trainer_gpus(definition_id: str) -> str:
@@ -712,10 +843,22 @@ async def clear_deployment_failure(definition_id: str) -> None:
     await kick_trainer_reconciler(definition_id)
 
 
+def _capture_store() -> ModalDictCaptureStore | None:
+    try:
+        app_id = current_app_id()
+    except RuntimeError:
+        return None
+    return ModalDictCaptureStore(
+        app_id=app_id,
+        environment_name=PLATFORM["modal"]["environment"],
+    )
+
+
 def _plane():
     kv = shared_kv()
     task_stores = ModalSessionKeyValueStores()
-    engines = ModalEnginePlatform(kv, _spawn_engine)
+    capture_cleanup = _capture_store()
+    engines = ModalEnginePlatform(kv, _spawn_engine_with_revision, _trainer_revision)
 
     async def spawn_sampling(task: SamplingTask) -> str:
         call = await execute_sample.spawn.aio(asdict(task))
@@ -774,14 +917,18 @@ def _plane():
         await kick_trainer_reconciler(definition_id)
         if await parameterization_for(definition_id) is None:
             return False
-        maximum = (await module_for(definition_id)).recipe.trainer_max_instances
+        module = await module_for(definition_id)
+        maximum = module.recipe.trainer_max_instances
+        expected = module.trainer_revision()
         instances = [
             instance
             for instance in await engines.list_instances()
             if instance.definition_id == definition_id and not instance.terminal
         ]
         return any(
-            instance.state in {"starting", "draining"} for instance in instances
+            instance.state in {"starting", "draining"}
+            or (expected is not None and instance.revision != expected)
+            for instance in instances
         ) or len(instances) < int(maximum)
 
     return ControlPlane(
@@ -794,7 +941,10 @@ def _plane():
         downloading_weights=_weights_download,
         creation_error=deployment_error,
         sampling_task_stores=task_stores,
+        capture_store=capture_cleanup,
         read_checkpoint_metadata=_read_checkpoint_metadata,
+        read_sampler_artifact=sampler_storage.read,
+        write_sampler_artifact=sampler_storage.write,
         list_checkpoints=_list_checkpoints,
         delete_checkpoint=_delete_checkpoint,
         checkpoint_root=CHECKPOINT_ROOT,
@@ -812,8 +962,13 @@ def _plane():
     name="server",
     region=FRONTEND_REGION,
     routing_region=FRONTEND_REGION,
+    buffer_containers=2,
     timeout=20 * 60,
-    volumes={CHECKPOINT_ROOT: checkpoint_volume, USAGE_ROOT: usage_volume(APP_NAME)},
+    volumes={
+        CHECKPOINT_ROOT: checkpoint_volume,
+        BULLETIN_ROOT: sampler_volume,
+        USAGE_ROOT: usage_volume(APP_NAME),
+    },
     secrets=[modal.Secret.from_name(API_SECRET_NAME, required_keys=["TINKER_API_KEY"])],
 )
 @modal.concurrent(max_inputs=128, target_inputs=16)
@@ -831,6 +986,7 @@ def server():
         deploy_apps=_start_app_deploy,
         stop_apps=_stop_apps,
         usage_sink=usage_sink(APP_NAME),
+        openai_sample=execute_openai.remote_gen.aio,
     )
 
 
@@ -1110,6 +1266,13 @@ def cleaner():
         await _lose_undefined_models()
         await _cleanup_fft_pools()
         await _cleanup_lora_pools()
+        # Run capture TTL sweep after idle GPU sweeps with a bounded time budget.
+        if plane.capture_store is not None:
+            try:
+                async with asyncio.timeout(60.0):
+                    await plane.capture_store.expire_before(plane.clock())
+            except Exception:
+                logging.getLogger(__name__).exception("expire stability captures")
 
     try:
         asyncio.run(run())
