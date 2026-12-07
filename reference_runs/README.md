@@ -317,8 +317,8 @@ learning rate 4e-5. It evaluates 128 held-out problems × 2 samples every five
 updates with a 2,048-token response cap. Rewards match the last boxed answer to
 the label; advantages subtract the group's mean reward. Checkpoints are saved
 every ten updates. `--smoke` uses two updates, four groups, eight held-out
-problems and evaluation after every update. This workload tests checkpoint
-saving, not restoration.
+problems and evaluation after every update. The final checkpoint check restores
+weights and optimizer state, then replays an Adam momentum step.
 
 ## Qwen4 text LoRA
 

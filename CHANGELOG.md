@@ -4,9 +4,9 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ## Unreleased
 
-- Add Qwen4-35B-A3B text LoRA recipes for 16K and 32K contexts, with DAPO and checkpoint-restore reference definitions.
-
 ### Added
+
+- Add Qwen4-35B-A3B text LoRA recipes for 16K and 32K contexts, with DAPO and checkpoint-restore reference definitions.
 
 - Head+tail score centering (`arXiv:2609.20807` Eq. 14) supports unfiltered full-vocabulary sampling (`top_k == -1`, `top_p == 1.0`, `temperature >= 1e-6`) for `score_centered`, `score_centered_tis`, and `score_centered_mis` on Miles trainers without clamping `top_k`. `sampling_probabilities_mode` defaults to `"auto"` on recipes (selecting `"top_k"` for unfiltered sampling and `"support"` for bounded filtered sampling, while rejecting unbounded `top_p < 1.0` at `/api/v1/asample`). Training delegates head+tail estimation to Miles's `score_centering` module with `loss_fn_config["head_tail"] = 1.0`.
 - `spindle.ServiceClient` and `spindle.tinker.modal_proxy_headers` attach Modal proxy-auth headers automatically for trusted HTTPS `*.modal.run` and `*.modal.direct` origins when `MODAL_PROXY_*` environment variables are set, or for any `base_url` when `modal_key` and `modal_secret` are passed explicitly.
