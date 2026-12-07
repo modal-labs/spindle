@@ -144,11 +144,17 @@ def backend_config(spec, asset_path="/assets/pending"):
             raise ValueError(
                 "canonical_lora requires megatron_to_hf_mode raw in Spindle"
             )
-        inkling2 = spec.trainer_image == "miles-v0.2.0-e186d97-inkling2-attn"
+        inkling2 = (
+            spec.trainer_image == "miles-v0.2.0-e186d97-inkling2-attn"
+            or spec.trainer_image.endswith("-inkling2-mini-attn")
+        )
         if inkling2:
-            if config.model_type != "inkling2" or config.megatron_to_hf_mode != "raw":
+            if (
+                config.model_type not in {"inkling2", "inkling2-mini"}
+                or config.megatron_to_hf_mode != "raw"
+            ):
                 raise ValueError(
-                    "the Inkling2 trainer requires model_type inkling2 and raw mode"
+                    "the Inkling2 trainer requires an Inkling2 model type and raw mode"
                 )
             if any(
                 size != 1

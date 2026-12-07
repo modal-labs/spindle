@@ -170,6 +170,17 @@ class MilesBackendConfig(BaseModel):
     def peft_target_modules(self) -> tuple[str, ...]:
         targets: list[str] = []
         for target in self.target_modules:
+            if self.model_type == "inkling2-mini":
+                leaf = target.rsplit(".", 1)[-1]
+                names = (
+                    ("qkvr",)
+                    if leaf in {"wq_du", "wr_du", "gate_attn", "wk_dv", "wv_dv"}
+                    else ("wo_ud",)
+                    if leaf == "wo_ud"
+                    else _peft_names(target)
+                )
+                targets.extend(name for name in names if name not in targets)
+                continue
             # Inkling2's fused-attention resolver needs the parent before .attn.
             names = (
                 (target,)

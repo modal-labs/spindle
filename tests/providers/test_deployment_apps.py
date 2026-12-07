@@ -27,6 +27,7 @@ from spindle.providers.modal import (
     fft_pool,
     glm53_image,
     inkling2_image,
+    inkling2_mini_image,
     lora_pool,
     miles_v011_image,
     miles_v012_image,
@@ -808,6 +809,12 @@ def test_pinned_fork_commits_are_on_the_branch_their_module_names(
 )
 def test_image_names_match_the_fork_commit_they_install(name):
     image = {**deployment_apps.TRAINER_IMAGES, **deployment_apps.SAMPLER_IMAGES}[name]
+    if image is inkling2_mini_image.trainer_image:
+        assert inkling2_mini_image.MILES_COMMIT[:7] in name.split("-")
+        return
+    if image is inkling2_mini_image.sampler_image:
+        assert inkling2_mini_image.SGLANG_COMMIT[:7] in name.split("-")
+        return
     if image is inkling2_image.image:
         assert inkling2_image.MILES_COMMIT[:7] in name.split("-")
         return

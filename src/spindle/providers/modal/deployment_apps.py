@@ -60,6 +60,7 @@ from .image_dependencies import (
     TINKER_PACKAGE,
     ignore_config_source,
 )
+from . import inkling2_mini_image
 from .kernel_cache import (
     KERNEL_CACHE_ENV,
     KERNEL_CACHE_ROOT,
@@ -81,6 +82,7 @@ from .usage import USAGE_ROOT, sample_meter, start_usage_meter, usage_volume
 # Named images are frozen: add a new name instead of editing one. See docs/deployment-configs.md#images.
 # Each entry notes the fork PR that last changed its commit.
 TRAINER_IMAGES = {
+    "miles-v0.2.0-12229c6-inkling2-mini-attn": inkling2_mini_image.trainer_image,
     # https://github.com/modal-projects/miles/pull/45 Add Inkling2 attention and unembedding multi-LoRA
     "miles-v0.2.0-e186d97-inkling2-attn": inkling2_trainer_image,
     # https://github.com/modal-projects/miles/pull/16 Support Tinker SDK 0.29+ in Miles' Tinker layer
@@ -106,6 +108,7 @@ TRAINER_IMAGES = {
     "megatron-2d1fa8d-fla06": megatron_fla_image,
 }
 SAMPLER_IMAGES = {
+    "sglang-inkling2-mini-4625c44": inkling2_mini_image.sampler_image,
     "sglang-inkling2-a2e3c49-head": inkling2_head_lora_sampler_image,
     # https://github.com/modal-projects/sglang/pull/104 Exact speculative top-k replay in mixed scoring batches
     "sglang-v0.5.23-3db151a": rollout_image.image_04_3db151a,
