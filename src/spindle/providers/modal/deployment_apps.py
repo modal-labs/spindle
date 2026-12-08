@@ -84,7 +84,7 @@ from .usage import USAGE_ROOT, sample_meter, start_usage_meter, usage_volume
 # Each entry notes the fork PR that last changed its commit.
 TRAINER_IMAGES = {
     # https://github.com/modal-projects/miles/pull/63 Mini context parallelism
-    "miles-v0.2.0-3f3f3e6-inkling2-mini-cp": inkling2_mini_context_image.trainer_image,
+    "miles-v0.2.0-969e86d-inkling2-mini-cp": inkling2_mini_context_image.trainer_image,
     "miles-v0.2.0-c0bec74-inkling2-mini-attn": inkling2_mini_image.trainer_image,
     # https://github.com/modal-projects/miles/pull/45 Add Inkling2 attention and unembedding multi-LoRA
     "miles-v0.2.0-e186d97-inkling2-attn": inkling2_trainer_image,

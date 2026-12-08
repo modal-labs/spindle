@@ -5,7 +5,7 @@ from spindle.configs.inkling2_mini_lora_128k_b300 import Config as ContextConfig
 
 class Config(ContextConfig):
     name = "inkling2-mini-lora-256k-b300"
-    trainer_image = "miles-v0.2.0-3f3f3e6-inkling2-mini-cp"
+    trainer_image = "miles-v0.2.0-969e86d-inkling2-mini-cp"
     inference_image = "sglang-inkling2-mini-4625c44-admin"
     max_context_length = 262144
     trainer_gpus_per_node = 8

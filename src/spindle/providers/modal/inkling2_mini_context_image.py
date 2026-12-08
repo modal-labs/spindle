@@ -3,7 +3,7 @@
 from .image_dependencies import ignore_config_source
 from .inkling2_mini_image import trainer_runtime_image
 
-MILES_COMMIT = "3f3f3e64bbdc6fe74e329545e5edd2650d6d1f98"
+MILES_COMMIT = "969e86dfaf5d34ba01cb098d9472435fe4a6f129"
 
 trainer_image = trainer_runtime_image.run_commands(
     "git -C /root/miles fetch --depth=1 https://github.com/modal-projects/miles.git "
