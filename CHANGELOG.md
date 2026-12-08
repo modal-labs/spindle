@@ -14,7 +14,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ### Changed
 
-- Qwen LoRA recipes that trained on `miles-v0.2.0-e814245` (Qwen2.5, Qwen3, Qwen3.5 and Qwen3.8) now train on `miles-v0.2.0-9e5c16c`. Its native multi-LoRA layers skip adapter slots that have no tokens in a batch, so calls that use few of a recipe's slots take less trainer time. On Qwen3-4B with one of 8 slots in use, a `forward_backward` at 2,048 tokens per GPU took 0.53 s, against 0.85 s for the previous slot code on the same host. For the same weights, log-probabilities and losses were bit-identical on the recipes tested, and training stayed within run-to-run noise. After a deploy, running trainers finish their current runs and new runs start on the new image. Checkpoints saved on `miles-v0.2.0-e814245` restore on it and log a `spindle_checkpoint_revision_mismatch` event. `gpt-oss-20b-lora-32k`, `gpt-oss-20b-lora-64k`, `kimi-k3-lora-32k` and `nemotron3-nano-30b-a3b-lora-64k` stay on `miles-v0.2.0-e814245`.
+- Qwen LoRA recipes that trained on `miles-v0.2.0-e814245` now train on `miles-v0.2.0-9e5c16c`, which skips adapter slots that have no tokens in a batch. On Qwen3-4B with one of 8 slots in use, a `forward_backward` at 2,048 tokens per GPU takes 0.53 s instead of 0.85 s. Log-probabilities and losses are unchanged, and checkpoints saved on `miles-v0.2.0-e814245` restore on the new image. The GPT-OSS, Kimi K3 and Nemotron-3 Nano recipes stay on `miles-v0.2.0-e814245`.
 
 ### Removed
 
