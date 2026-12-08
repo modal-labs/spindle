@@ -82,7 +82,7 @@ from .usage import USAGE_ROOT, sample_meter, start_usage_meter, usage_volume
 # Named images are frozen: add a new name instead of editing one. See docs/deployment-configs.md#images.
 # Each entry notes the fork PR that last changed its commit.
 TRAINER_IMAGES = {
-    "miles-v0.2.0-1430559-inkling2-mini-attn": inkling2_mini_image.trainer_image,
+    "miles-v0.2.0-c0bec74-inkling2-mini-attn": inkling2_mini_image.trainer_image,
     # https://github.com/modal-projects/miles/pull/45 Add Inkling2 attention and unembedding multi-LoRA
     "miles-v0.2.0-e186d97-inkling2-attn": inkling2_trainer_image,
     # https://github.com/modal-projects/miles/pull/16 Support Tinker SDK 0.29+ in Miles' Tinker layer
