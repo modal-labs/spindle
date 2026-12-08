@@ -51,6 +51,7 @@ from . import (
     miles_v020_image,
     miles_qwen4_image,
     qwen4_image,
+    qwen4_blackwell_image,
     rollout_image,
 )
 from .deployment import trainer_deployment_env
@@ -104,6 +105,8 @@ TRAINER_IMAGES = {
     "megatron-2d1fa8d-fla06": megatron_fla_image,
 }
 SAMPLER_IMAGES = {
+    # https://github.com/modal-projects/sglang/pull/121 Qwen4 with fused Blackwell LoRA decode.
+    "sglang-v0.5.23-9a3e3f7-qwen4-blackwell": qwen4_blackwell_image.image_01_9a3e3f7,
     # https://github.com/modal-projects/sglang/pull/120 Qwen4 gated QKV LoRA buffer dimensions.
     "sglang-v0.5.23-461c0b0-qwen4": qwen4_image.image_02_461c0b0,
     # https://github.com/modal-projects/sglang/pull/104 Exact speculative top-k replay in mixed scoring batches

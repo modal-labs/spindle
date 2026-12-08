@@ -32,6 +32,7 @@ from spindle.providers.modal import (
     miles_v020_image,
     miles_qwen4_image,
     qwen4_image,
+    qwen4_blackwell_image,
     rollout_image,
 )
 from spindle.providers.modal.fft_pool import FFTPoolSpec
@@ -675,6 +676,8 @@ def test_bundled_configs_pin_their_own_images(path, monkeypatch):
 
 
 UNUSED_IMAGE_WHITELIST = {
+    # Qwen4 sampler image before the Blackwell decode backend.
+    "sglang-v0.5.23-461c0b0-qwen4",
     # Restore Miles LoRA checkpoints saved by Spindle 0.1.7 and earlier.
     "miles-v0.1.1-fdd808c",
     "miles-v0.1.2-f2f8447",
@@ -707,6 +710,7 @@ FORK_IMAGE_MODULES = (
     miles_v020_image,
     miles_qwen4_image,
     qwen4_image,
+    qwen4_blackwell_image,
     rollout_image,
     deepseek_v41_image,
     glm53_image,
