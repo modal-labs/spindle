@@ -8,9 +8,11 @@ import os
 import re
 import subprocess
 import sys
+import threading
 from copy import deepcopy
 from types import SimpleNamespace
 
+import httpx
 import modal
 import pytest
 from modal._serialization import serialize
@@ -1022,6 +1024,34 @@ def test_multinode_trainer_uses_cluster_launcher(builders, monkeypatch):
     deployment_apps.run_trainer(row, "worker")
     assert len(calls) == 1
     assert len(warmed) == 1
+
+
+def test_first_sampler_is_held_until_the_trainer_is_ready(monkeypatch):
+    statuses = iter([503, 200, 200])
+    probes = []
+    trainer_ready = threading.Event()
+
+    def health(request):
+        probes.append(request.url.path)
+        return httpx.Response(next(statuses))
+
+    client = httpx.Client
+    monkeypatch.setattr(
+        deployment_apps.httpx,
+        "Client",
+        lambda **kw: client(transport=httpx.MockTransport(health), **kw),
+    )
+    monkeypatch.setattr(deployment_apps, "proxy_auth_headers", dict)
+
+    def sleep(_):
+        if len(probes) == 3:
+            trainer_ready.set()
+
+    monkeypatch.setattr(deployment_apps.time, "sleep", sleep)
+    deployment_apps._start_first_sampler(
+        SimpleNamespace(get=lambda: "https://pool"), 60, trainer_ready
+    )
+    assert probes == ["/health"] * 3
 
 
 def test_samplers_keep_sglang_caches_local_unless_the_recipe_moves_them(builders):
