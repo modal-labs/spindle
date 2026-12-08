@@ -21,6 +21,7 @@ from typing import Any, TypedDict, cast
 import modal
 import modal.experimental
 
+from spindle.providers.modal import qwen4_upstream_image
 from spindle.deployments import DeploymentConfig
 from spindle.inference.serving import (
     SGLANG_ENV,
@@ -105,6 +106,7 @@ TRAINER_IMAGES = {
     "megatron-2d1fa8d-fla06": megatron_fla_image,
 }
 SAMPLER_IMAGES = {
+    "sglang-main-6c7f35e-qwen4": qwen4_upstream_image.image_01_6c7f35e,
     # https://github.com/modal-projects/sglang/pull/121 Qwen4 with fused Blackwell LoRA decode.
     "sglang-v0.5.23-9a3e3f7-qwen4-blackwell": qwen4_blackwell_image.image_01_9a3e3f7,
     # https://github.com/modal-projects/sglang/pull/120 Qwen4 gated QKV LoRA buffer dimensions.

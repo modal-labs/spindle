@@ -6,6 +6,8 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ### Added
 
+- Add sampler LoRA and MoE backend overrides to the reference launcher for matched Qwen4 comparisons.
+
 - Qwen4-35B-A3B LoRA recipes use fused Blackwell decode kernels on B300 samplers.
 
 - Add Qwen4-35B-A3B text LoRA recipes for 16K and 32K contexts, with DAPO and checkpoint-restore reference definitions.

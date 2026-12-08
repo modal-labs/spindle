@@ -349,3 +349,10 @@ every iteration. The `iteration_seconds` field includes publication, sampling,
 forward/backward, optimizer work, and RPC waits. The first iteration includes
 training warmup; compare later iterations separately. Each client also publishes
 and samples its final weights. This workload does not test checkpoint restore.
+
+For a matched current-upstream comparison, use the same eight-client definition
+with `--inference-image sglang-main-6c7f35e-qwen4` for both arms. Select
+`--lora-backend triton_v2 --moe-runner-backend lora_cutedsl` or
+`--lora-backend blackwell --moe-runner-backend triton` when preparing the
+deployment with `--write-config`. Keep the other workload and resource settings
+identical. These explicit overrides leave the bundled model presets unchanged.
