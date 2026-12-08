@@ -4,7 +4,7 @@ from spindle.configs.qwen36_35b_a3b_lora_32k import Config as Parent
 class Config(Parent):
     name = "qwen4-35b-a3b-lora-32k"
     trainer_image = "miles-v0.2.0-f700fd1-qwen4"
-    inference_image = "sglang-v0.5.23-461c0b0-qwen4"
+    inference_image = "sglang-v0.5.23-9a3e3f7-qwen4-blackwell"
     model = "Qwen/Qwen4-35B-A3B"
     weights_revision = "e45bb9529f2e6c3f4c2c91984926a3e1619f296d"
     trainer_gpu = "B300"
@@ -46,8 +46,9 @@ class Config(Parent):
             "get_qwen3_8_next_model_provider"
         ),
         "sglang_cfg.max_loaded_loras": 16,
-        "sglang_cfg.max_running_requests": 32,
-        "sglang_cfg.max_queued_requests": 64,
+        "sglang_cfg.lora_backend": "blackwell",
+        "sglang_cfg.max_running_requests": 64,
+        "sglang_cfg.max_queued_requests": 128,
         "sglang_cfg.dtype": "bfloat16",
         "sglang_cfg.trust_remote_code": True,
         "sglang_cfg.disable_prefill_cuda_graph": True,

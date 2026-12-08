@@ -340,3 +340,12 @@ reference definitions keep their existing tokenizer loader. The Qwen4 guessing
 reference also selects `--reasoning-effort off` to match its disabled-thinking
 prompts. Install `tiktoken` and `xgrammar`
 in the reference client's environment before running them.
+
+`dapo_qwen4_35b_a3b_8clients.toml` runs eight independently seeded training
+clients through the stock Tinker SDK. Each client performs six DAPO updates
+with two groups of four responses, capped at 2,048 generated tokens. Clients
+run independently after initialization and publish sampler weights before
+every iteration. The `iteration_seconds` field includes publication, sampling,
+forward/backward, optimizer work, and RPC waits. The first iteration includes
+training warmup; compare later iterations separately. Each client also publishes
+and samples its final weights. This workload does not test checkpoint restore.
