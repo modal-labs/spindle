@@ -13,8 +13,8 @@ SGLANG_IMAGE = (
 )
 
 
-def upstream_image_for(revision: str) -> modal.Image:
-    return (
+def upstream_image_for(revision: str, *, admin_auth: bool = False) -> modal.Image:
+    image = (
         modal.Image.from_registry(SGLANG_IMAGE)
         .entrypoint([])
         .env(
@@ -36,8 +36,19 @@ def upstream_image_for(revision: str) -> modal.Image:
             "assert bindings.RustUnifiedTreeCoreBinding'",
         )
         .pip_install(*CORE_SAMPLER_PACKAGES, STITCH_PACKAGE, TINKER_PACKAGE)
-        .add_local_python_source("spindle", ignore=ignore_config_source)
     )
+    if admin_auth:
+        image = image.pip_install(
+            "opentelemetry-exporter-otlp==1.46.1",
+            "opentelemetry-sdk==1.46.1",
+            "pyyaml==6.0.3",
+        ).env({"SPINDLE_SGLANG_ADMIN_AUTH": "1"})
+    return image.add_local_python_source("spindle", ignore=ignore_config_source)
 
 
 image_01_6c7f35e = upstream_image_for("6c7f35e5b7c475fe8e2e12931d96e8409f7e4bbd")
+
+
+image_02_1ec0709 = upstream_image_for(
+    "1ec070943946b2d0201e4284cc31d28a499e45f4", admin_auth=True
+)

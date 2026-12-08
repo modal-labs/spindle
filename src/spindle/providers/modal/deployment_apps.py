@@ -10,6 +10,7 @@ import importlib
 import json
 import logging
 import os
+import secrets
 import subprocess
 import sys
 import threading
@@ -106,6 +107,7 @@ TRAINER_IMAGES = {
     "megatron-2d1fa8d-fla06": megatron_fla_image,
 }
 SAMPLER_IMAGES = {
+    "sglang-main-1ec0709-qwen4": qwen4_upstream_image.image_02_1ec0709,
     "sglang-main-6c7f35e-qwen4": qwen4_upstream_image.image_01_6c7f35e,
     # https://github.com/modal-projects/sglang/pull/121 Qwen4 with fused Blackwell LoRA decode.
     "sglang-v0.5.23-9a3e3f7-qwen4-blackwell": qwen4_blackwell_image.image_01_9a3e3f7,
@@ -564,6 +566,16 @@ def build_rollout_app(
             startup = timeline(SAMPLER_COMPONENT, pool=pool.app_name)
             startup.mark("server_enter")
 
+            admin_api_key = (
+                options.get("admin_api_key") or secrets.token_urlsafe(32)
+                if lora and os.environ.get("SPINDLE_SGLANG_ADMIN_AUTH") == "1"
+                else None
+            )
+            engine_env = (
+                {**os.environ, "SGLANG_ADMIN_API_KEY": admin_api_key}
+                if admin_api_key
+                else None
+            )
             self.sglang = subprocess.Popen(
                 [
                     sys.executable,
@@ -573,6 +585,7 @@ def build_rollout_app(
                     json.dumps(options),
                 ],
                 start_new_session=True,
+                env=engine_env,
             )
             try:
                 wait_http(
@@ -601,7 +614,11 @@ def build_rollout_app(
                             "capture_experts_per_token": experts_per_token,
                         }
                 self.sidecar = (
-                    start_lora_sidecar(**kwargs, **lora_capture_kwargs)  # ty: ignore[invalid-argument-type]
+                    start_lora_sidecar(
+                        **kwargs,  # ty: ignore[invalid-argument-type]
+                        admin_api_key=admin_api_key,
+                        **lora_capture_kwargs,
+                    )
                     if lora
                     else start_fft_sidecar(
                         **kwargs,  # ty: ignore[invalid-argument-type]

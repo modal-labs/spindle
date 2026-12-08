@@ -1012,3 +1012,47 @@ def test_sidecar_skips_capture_on_aborted_generation(tmp_path, finish_reason) ->
     for key in SGLANG_CAPTURE_META_KEYS:
         assert key not in meta
     assert asyncio.run(store.read_sequence("sess-1", "req-abort:0")) is None
+
+
+@pytest.mark.parametrize("admin_api_key", [None, "private-engine-key"])
+def test_adapter_loading_authenticates_to_private_engine(tmp_path, admin_api_key):
+    bulletin = _publish(tmp_path, 6)
+    paths = []
+
+    def upstream(request):
+        paths.append(request.url.path)
+        if request.url.path == "/load_lora_adapter":
+            if request.headers.get("authorization") != "Bearer private-engine-key":
+                return httpx.Response(403, json={"error": "admin key required"})
+            return httpx.Response(200, json={"success": True})
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": []})
+        assert request.url.path == "/generate"
+        assert request.headers["authorization"] == "Bearer private-engine-key"
+        return httpx.Response(200, json={"output_ids": [42], "meta_info": {}})
+
+    app = create_app(
+        bulletin,
+        "http://sglang",
+        admin_api_key=admin_api_key,
+        transport=httpx.MockTransport(upstream),
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            "/generate",
+            headers={"Authorization": "Bearer external-client-key"},
+            json={
+                "input_ids": [1],
+                "weight_run_id": "model-a",
+                "weight_version": {"exact_version": 6},
+            },
+        )
+    if admin_api_key:
+        assert response.status_code == 200
+        assert response.json()["output_ids"] == [42]
+        assert paths == ["/load_lora_adapter", "/generate"]
+    else:
+        assert response.status_code == 403
+        assert "/generate" not in paths
+    assert "private-engine-key" not in response.text
+    assert "private-engine-key" not in str(response.headers)

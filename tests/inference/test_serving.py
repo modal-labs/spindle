@@ -1,5 +1,6 @@
 import contextlib
 import io
+import os
 import threading
 import urllib.error
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ import pytest
 from spindle.inference.serving import (
     sglang_busy,
     start_fft_sidecar,
+    start_lora_sidecar,
     start_sglang,
     supervise_children,
     terminate,
@@ -233,3 +235,21 @@ def test_terminate_ignores_already_exited_process_group() -> None:
     process.poll.return_value = None
     with patch("os.killpg", side_effect=ProcessLookupError):
         terminate(process)
+
+
+def test_lora_sidecar_keeps_engine_admin_key_out_of_arguments(monkeypatch) -> None:
+    monkeypatch.delenv("SPINDLE_SGLANG_ADMIN_API_KEY", raising=False)
+    with patch("subprocess.Popen") as popen:
+        start_lora_sidecar(
+            port=8000,
+            sglang_port=8001,
+            bulletin_root="/bulletin",
+            bulletin_volume="test-bulletin",
+            admin_api_key="private-engine-key",
+        )
+    assert "private-engine-key" not in " ".join(popen.call_args.args[0])
+    assert (
+        popen.call_args.kwargs["env"]["SPINDLE_SGLANG_ADMIN_API_KEY"]
+        == "private-engine-key"
+    )
+    assert "SPINDLE_SGLANG_ADMIN_API_KEY" not in os.environ

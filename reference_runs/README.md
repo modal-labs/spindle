@@ -351,7 +351,7 @@ training warmup; compare later iterations separately. Each client also publishes
 and samples its final weights. This workload does not test checkpoint restore.
 
 For a matched current-upstream comparison, use the same eight-client definition
-with `--inference-image sglang-main-6c7f35e-qwen4` for both arms. Select
+with `--inference-image sglang-main-1ec0709-qwen4` for both arms. Select
 `--lora-backend triton_v2 --moe-runner-backend lora_cutedsl` or
 `--lora-backend blackwell --moe-runner-backend triton` when preparing the
 deployment with `--write-config`. Keep the other workload and resource settings
