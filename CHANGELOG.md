@@ -6,6 +6,8 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ### Added
 
+- Inkling-2-Mini 128K and 256K attention/unembedding LoRA recipes use context-parallel B300 trainers and a separate B200 sampler.
+
 - Experimental Inkling-2-Mini attention and unembedding LoRA on separate single-B200 trainer and sampler nodes. Create clients with `train_mlp=False`; experts stay frozen.
 
 - `inference_rdma=True` allocates a full GPU node for a sampler and honors `platform.modal.exclude_reserved_capacity`.
