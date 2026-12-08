@@ -8,7 +8,7 @@ class Config(SmallConfig):
     model = "thinkingmachines/Inkling-2-Mini"
     weights_revision = "fcd43a4241eb71e9f56f5f4d4bb125438cc613d9"
     trainer_image = "miles-v0.2.0-c0bec74-inkling2-mini-attn"
-    inference_image = "sglang-inkling2-mini-4625c44"
+    inference_image = "sglang-inkling2-mini-4625c44-admin"
     trainer_gpu = "B200"
     trainer_gpus_per_node = 1
     trainer_cpu = 32

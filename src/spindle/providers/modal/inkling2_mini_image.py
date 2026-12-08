@@ -27,8 +27,14 @@ runtime = (
         "pip install --no-deps -e /sgl-workspace/sglang/python",
     )
 )
-sampler_image = runtime.pip_install(
+sampler_runtime_image = runtime.pip_install(
     *CORE_SAMPLER_PACKAGES, STITCH_PACKAGE, TINKER_PACKAGE
+)
+sampler_image = sampler_runtime_image.add_local_python_source(
+    "spindle", ignore=ignore_config_source
+)
+authenticated_sampler_image = sampler_runtime_image.env(
+    {"SPINDLE_SGLANG_ADMIN_AUTH": "1"}
 ).add_local_python_source("spindle", ignore=ignore_config_source)
 trainer_runtime_image = (
     runtime.env(

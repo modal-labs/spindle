@@ -10,6 +10,7 @@ import importlib
 import json
 import logging
 import os
+import secrets
 import subprocess
 import sys
 import threading
@@ -109,6 +110,7 @@ TRAINER_IMAGES = {
 }
 SAMPLER_IMAGES = {
     "sglang-inkling2-mini-4625c44": inkling2_mini_image.sampler_image,
+    "sglang-inkling2-mini-4625c44-admin": inkling2_mini_image.authenticated_sampler_image,
     "sglang-inkling2-a2e3c49-head": inkling2_head_lora_sampler_image,
     # https://github.com/modal-projects/sglang/pull/104 Exact speculative top-k replay in mixed scoring batches
     "sglang-v0.5.23-3db151a": rollout_image.image_04_3db151a,
@@ -567,6 +569,8 @@ def build_rollout_app(
             startup = timeline(SAMPLER_COMPONENT, pool=pool.app_name)
             startup.mark("server_enter")
 
+            if os.environ.get("SPINDLE_SGLANG_ADMIN_AUTH") == "1":
+                os.environ["SPINDLE_SGLANG_ADMIN_KEY"] = secrets.token_urlsafe(32)
             self.sglang = subprocess.Popen(
                 [
                     sys.executable,

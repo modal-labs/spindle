@@ -122,11 +122,17 @@ def _publish(tmp_path, version):
     return bulletin
 
 
-def test_sidecar_resolves_exact_adapter_and_stamps_response(tmp_path) -> None:
+@pytest.mark.parametrize("admin_key", [None, "internal-test-key"])
+def test_sidecar_resolves_exact_adapter_and_stamps_response(
+    tmp_path, admin_key
+) -> None:
     bulletin = _publish(tmp_path, 3)
     adapter = VersionRef("model-a", 3)
 
     def upstream(request):
+        assert request.headers.get("authorization") == (
+            f"Bearer {admin_key}" if admin_key else None
+        )
         payload = json.loads(request.content)
         if request.url.path == "/load_lora_adapter":
             assert payload == {
@@ -146,6 +152,7 @@ def test_sidecar_resolves_exact_adapter_and_stamps_response(tmp_path) -> None:
         bulletin,
         "http://sglang",
         transport=httpx.MockTransport(upstream),
+        upstream_admin_key=admin_key,
     )
     with TestClient(app) as client:
         response = client.post(
