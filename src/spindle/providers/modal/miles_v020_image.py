@@ -46,3 +46,6 @@ image_02_8c5de26 = image_at("8c5de2650a6876c2ca17ff221c7e0ba8a2d7b84a")
 
 # Native canonical and routed-expert adapters, including Nemotron Nano (#47, #49).
 image_03_e814245 = image_at("e8142459617f8220825ddbacf054b8b17cabdd82")
+
+# Skips multi-LoRA slots without tokens (#59), after GLM/Nemotron Omni adapters (#50) and shared prefixes (#53).
+image_04_9e5c16c = image_at("9e5c16cc0a978982a0ff369b3ffcce51cdaa8f63")

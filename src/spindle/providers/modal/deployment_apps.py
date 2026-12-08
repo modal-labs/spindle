@@ -106,6 +106,8 @@ TRAINER_IMAGES = {
     "miles-v0.2.0-8c5de26": miles_v020_image.image_02_8c5de26,
     # https://github.com/modal-projects/miles/pull/49 Native canonical and routed-expert adapters, including Nemotron Nano
     "miles-v0.2.0-e814245": miles_v020_image.image_03_e814245,
+    # https://github.com/modal-projects/miles/pull/59 Skip multi-LoRA slots without tokens (on top of #50 and #53)
+    "miles-v0.2.0-9e5c16c": miles_v020_image.image_04_9e5c16c,
     # Upstream NVIDIA/Megatron-LM commit; no Spindle fork
     "megatron-2d1fa8d": megatron_image,
     "megatron-2d1fa8d-fla06": megatron_fla_image,
