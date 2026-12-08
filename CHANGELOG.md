@@ -6,6 +6,8 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ### Added
 
+- Add sampler LoRA and MoE backend overrides to the reference launcher for matched Qwen4 comparisons.
+
 - Qwen4-35B-A3B LoRA recipes use fused Blackwell decode kernels on B300 samplers.
 
 - Add Qwen4-35B-A3B text LoRA recipes for 16K and 32K contexts, with DAPO and checkpoint-restore reference definitions.
@@ -21,6 +23,8 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 - Removed `spindle.sample_with_replay`, `spindle.replay`, and the client pass-through `return_routed_experts` / `return_sampling_mask` / `return_sampling_probabilities` sampling flags in favor of server-side `record_stability_info` and `Datum.with_provenance`.
 
 ### Fixed
+
+- Authenticate local LoRA adapter loads when the sampler image requires an SGLang admin key.
 
 - Rolling deploys now track trainer revisions by recipe settings rather than Modal image ID, so updating a recipe drains stale running trainers, cancels queued stale trainers immediately, and routes new training runs onto fresh trainers. Scaling `trainer_max_instances` keeps healthy running trainers in place.
 - Miles `score_centered` and `mis` losses reconstruct zigzag-sharded rollout log probabilities under all-gather context parallelism, and Miles clears loss masks on data-parallel and sequence-alignment padding tokens so DRO does not train on synthetic tokens.

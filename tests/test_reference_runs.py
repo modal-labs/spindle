@@ -187,6 +187,10 @@ def test_prepare_and_launch_share_overrides_from_another_directory(
         "sglang-v0.5.23-c4182b2",
         "--initial-evaluations",
         "3",
+        "--lora-backend",
+        "triton_v2",
+        "--moe-runner-backend",
+        "lora_cutedsl",
     ]
     deployment = tmp_path / "deployment.py"
     monkeypatch.chdir(tmp_path)
@@ -199,6 +203,8 @@ def test_prepare_and_launch_share_overrides_from_another_directory(
     prepared = load(deployment)
     assert prepared.trainer_image == "miles-v0.1.1-52a7a99"
     assert prepared.inference_image == "sglang-v0.5.23-c4182b2"
+    assert prepared.sglang_cfg["lora_backend"] == "triton_v2"
+    assert prepared.sglang_cfg["moe_runner_backend"] == "lora_cutedsl"
     assert prepared.name == "reference-test"
     assert prepared.trainer_gpu == "H100!"
     assert prepared.miles_cfg["max_lora_slots"] == 2

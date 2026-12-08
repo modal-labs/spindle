@@ -200,6 +200,7 @@ def start_lora_sidecar(
     sglang_port: int,
     bulletin_root: str,
     bulletin_volume: str,
+    admin_api_key: str | None = None,
     capture_store: str | None = None,
     capture_app_id: str | None = None,
     capture_num_layers: int | None = None,
@@ -226,7 +227,12 @@ def start_lora_sidecar(
         command.extend(["--capture-num-layers", str(capture_num_layers)])
     if capture_experts_per_token is not None:
         command.extend(["--capture-experts-per-token", str(capture_experts_per_token)])
-    return subprocess.Popen(command, start_new_session=True)
+    env = (
+        {**os.environ, "SPINDLE_SGLANG_ADMIN_API_KEY": admin_api_key}
+        if admin_api_key
+        else None
+    )
+    return subprocess.Popen(command, start_new_session=True, env=env)
 
 
 def request_activity(metrics: str) -> tuple[float, float]:

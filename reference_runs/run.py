@@ -94,6 +94,10 @@ def main() -> None:
     )
     parser.add_argument("--trainer-image", help="override the recipe trainer image")
     parser.add_argument("--inference-image", help="override the recipe sampler image")
+    parser.add_argument("--lora-backend", help="override the sampler LoRA backend")
+    parser.add_argument(
+        "--moe-runner-backend", help="override the sampler MoE runner backend"
+    )
     args = parser.parse_args()
     definition = ValidationRunConfig.model_validate(
         tomllib.loads(args.validation.read_text())
@@ -110,6 +114,9 @@ def main() -> None:
     for field in ("trainer_image", "inference_image"):
         if value := getattr(args, field):
             overrides[field] = value
+    for field in ("lora_backend", "moe_runner_backend"):
+        if value := getattr(args, field):
+            overrides[f"sglang_cfg.{field}"] = value
     recipe = BaseConfig(
         **vars(load(config_path(definition.config))), overrides=overrides
     )

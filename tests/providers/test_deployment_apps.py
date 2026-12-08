@@ -33,6 +33,7 @@ from spindle.providers.modal import (
     miles_qwen4_image,
     qwen4_image,
     qwen4_blackwell_image,
+    qwen4_upstream_image,
     rollout_image,
 )
 from spindle.providers.modal.fft_pool import FFTPoolSpec
@@ -212,8 +213,12 @@ def test_multinode_trainer_checks_live_registry_only_on_rank_zero(
         assert len(runs) == 1
 
 
+@pytest.mark.parametrize("admin_auth", [False, True])
 @pytest.mark.parametrize("kind", ["lora", "base", "latest", "pinned"])
-def test_pool_starts_native_server_and_correct_sidecar(builders, monkeypatch, kind):
+def test_pool_starts_native_server_and_correct_sidecar(
+    builders, monkeypatch, kind, admin_auth
+):
+    monkeypatch.setenv("SPINDLE_SGLANG_ADMIN_AUTH", "1" if admin_auth else "0")
     row = deployment("qwen35-9b-lora-16k" if kind == "lora" else "qwen35-4b-fft-64k")
     pool = (
         LoraPoolSpec(row.definition_id)
@@ -241,11 +246,15 @@ def test_pool_starts_native_server_and_correct_sidecar(builders, monkeypatch, ki
     assert "compute_region" not in settings
     assert "routing_region" not in settings
 
-    calls, commands, stops, watches, supervisors = [], [], [], [], []
+    calls, commands, stops, watches, supervisors, environments = [], [], [], [], [], []
     process = object()
-    monkeypatch.setattr(
-        subprocess, "Popen", lambda argv, **kw: commands.append(argv) or process
-    )
+
+    def popen(argv, **kwargs):
+        commands.append(argv)
+        environments.append(kwargs.get("env"))
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
     monkeypatch.setattr(deployment_apps, "log_scheduled_gpus", lambda role: None)
     monkeypatch.setattr(deployment_apps, "wait_http", lambda *args: None)
     monkeypatch.setattr(
@@ -297,6 +306,17 @@ def test_pool_starts_native_server_and_correct_sidecar(builders, monkeypatch, ki
     assert commands[0][2] == "spindle.inference.sglang"
     assert commands[0][3] == row.asset_path
     native = json.loads(commands[0][4])
+    if kind == "lora" and admin_auth:
+        key = environments[0]["SGLANG_ADMIN_API_KEY"]
+        assert key and calls[0][1]["admin_api_key"] == key
+        assert key not in json.dumps(commands)
+        assert key not in row.model_dump_json()
+        assert key not in json.dumps(settings["env"])
+        assert "admin_api_key" not in native
+    else:
+        assert environments == [None]
+        if kind == "lora":
+            assert calls[0][1]["admin_api_key"] is None
     assert native["context_length"] == row.max_context_length
     if kind == "lora":
         assert native["enable_lora"] is True
@@ -676,6 +696,9 @@ def test_bundled_configs_pin_their_own_images(path, monkeypatch):
 
 
 UNUSED_IMAGE_WHITELIST = {
+    # Current-upstream image used by the matched RL references.
+    "sglang-main-6c7f35e-qwen4",
+    "sglang-main-1ec0709-qwen4",
     # Qwen4 sampler image before the Blackwell decode backend.
     "sglang-v0.5.23-461c0b0-qwen4",
     # Restore Miles LoRA checkpoints saved by Spindle 0.1.7 and earlier.
@@ -711,6 +734,7 @@ FORK_IMAGE_MODULES = (
     miles_qwen4_image,
     qwen4_image,
     qwen4_blackwell_image,
+    qwen4_upstream_image,
     rollout_image,
     deepseek_v41_image,
     glm53_image,
