@@ -6,6 +6,8 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ### Added
 
+- Experimental Inkling-2-Mini attention and unembedding LoRA on separate single-B200 trainer and sampler nodes. Create clients with `train_mlp=False`; experts stay frozen.
+
 - `inference_rdma=True` allocates a full GPU node for a sampler and honors `platform.modal.exclude_reserved_capacity`.
 
 - Experimental Inkling-2-Small attention and unembedding multi-LoRA on an eight-B300 trainer, with a separate sampler. Routed experts stay frozen; create clients with `train_mlp=False`.

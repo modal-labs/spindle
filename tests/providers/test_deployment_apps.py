@@ -27,6 +27,7 @@ from spindle.providers.modal import (
     fft_pool,
     glm53_image,
     inkling2_image,
+    inkling2_mini_image,
     lora_pool,
     miles_v011_image,
     miles_v012_image,
@@ -678,6 +679,8 @@ UNUSED_IMAGE_WHITELIST = {
     "miles-v0.1.1-fdd808c",
     "miles-v0.1.2-f2f8447",
     "miles-v0.1.2-464efc9-glm53",
+    # Mini sampler before authenticated adapter loading.
+    "sglang-inkling2-mini-4625c44",
     # DeepSeek-V4.1-Flash sampler image in Spindle 0.1.8 and earlier.
     "sglang-v0.5.21-a3e0e17",
     # DeepSeek-V4.1-Flash DSPARK sampler image before the draft metadata fix.
@@ -808,6 +811,15 @@ def test_pinned_fork_commits_are_on_the_branch_their_module_names(
 )
 def test_image_names_match_the_fork_commit_they_install(name):
     image = {**deployment_apps.TRAINER_IMAGES, **deployment_apps.SAMPLER_IMAGES}[name]
+    if image is inkling2_mini_image.trainer_image:
+        assert inkling2_mini_image.MILES_COMMIT[:7] in name.split("-")
+        return
+    if (
+        image is inkling2_mini_image.sampler_image
+        or image is inkling2_mini_image.authenticated_sampler_image
+    ):
+        assert inkling2_mini_image.SGLANG_COMMIT[:7] in name.split("-")
+        return
     if image is inkling2_image.image:
         assert inkling2_image.MILES_COMMIT[:7] in name.split("-")
         return

@@ -39,6 +39,8 @@ def test_all_packaged_recipes_validate_offline(path):
         if expected & set(GDN_INPUT_PROJECTIONS):
             expected = expected - set(GDN_INPUT_PROJECTIONS)
             expected |= {"in_proj_qkvz", "in_proj_ba"}
+        if spec.miles_cfg.get("model_type") == "inkling2-mini":
+            expected = {"qkvr", "wo_ud", "lm_head"}
         if "model.llm.unembed" in expected:
             expected.remove("model.llm.unembed")
             expected.add("lm_head")

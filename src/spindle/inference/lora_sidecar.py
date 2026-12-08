@@ -56,6 +56,7 @@ def create_app(
     upstream_url: str,
     *,
     transport: httpx.AsyncBaseTransport | None = None,
+    upstream_admin_key: str | None = None,
     capture_store: CaptureStore | None = None,
     capture_num_layers: int | None = None,
     capture_experts_per_token: int | None = None,
@@ -67,6 +68,11 @@ def create_app(
             timeout=3000,
             trust_env=False,
             transport=transport,
+            headers=(
+                {"Authorization": f"Bearer {upstream_admin_key}"}
+                if upstream_admin_key
+                else None
+            ),
             # SGLang owns admission. Long generations must not exhaust the
             # HTTP pool before its configured concurrency or block control calls.
             limits=httpx.Limits(max_connections=None, max_keepalive_connections=20),
@@ -619,6 +625,7 @@ def main() -> None:
         create_app(
             bulletin,
             args.upstream_url,
+            upstream_admin_key=os.environ.get("SPINDLE_SGLANG_ADMIN_KEY"),
             capture_store=capture_store,
             capture_num_layers=args.capture_num_layers,
             capture_experts_per_token=args.capture_experts_per_token,
