@@ -70,6 +70,7 @@ from .kernel_cache import (
     kernel_cache_volume,
 )
 from .inkling2_image import image as inkling2_trainer_image
+from .inkling2_image import long_context_image as inkling2_long_context_image
 from .inkling2_image import (
     head_lora_inference_image as inkling2_head_lora_sampler_image,
 )
@@ -92,6 +93,7 @@ TRAINER_IMAGES = {
     "miles-v0.2.0-c0bec74-inkling2-mini-attn": inkling2_mini_image.trainer_image,
     # https://github.com/modal-projects/miles/pull/45 Add Inkling2 attention and unembedding multi-LoRA
     "miles-v0.2.0-e186d97-inkling2-attn": inkling2_trainer_image,
+    "miles-v0.2.0-153ef88-inkling2-long": inkling2_long_context_image,
     # https://github.com/modal-projects/miles/pull/16 Support Tinker SDK 0.29+ in Miles' Tinker layer
     "miles-v0.1.1-fdd808c": miles_v011_image.image_01_fdd808c,
     # https://github.com/modal-projects/miles/pull/42 Support per-adapter seeds in the v0.1.1 LoRA slot API
