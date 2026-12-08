@@ -1,10 +1,10 @@
 """Text-only Mini LoRA with eight context-parallel B300 trainers."""
 
-from spindle.configs.inkling2_mini_lora_128k_b300 import Config as ContextConfig
+from spindle.configs.inkling2_mini_lora_128k import Config as ContextConfig
 
 
 class Config(ContextConfig):
-    name = "inkling2-mini-lora-256k-b300"
+    name = "inkling2-mini-lora-256k"
     trainer_image = "miles-v0.2.0-969e86d-inkling2-mini-cp"
     inference_image = "sglang-inkling2-mini-4625c44-admin"
     max_context_length = 262144

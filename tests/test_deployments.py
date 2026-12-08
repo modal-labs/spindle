@@ -858,7 +858,7 @@ def test_canonical_slots_require_the_native_capable_image(image):
 )
 def test_mini_context_image_keeps_unsupported_topologies_out(changes, match):
     with pytest.raises(ValueError, match=match):
-        backend_config(recipe("inkling2-mini-lora-128k-b300", **changes))
+        backend_config(recipe("inkling2-mini-lora-128k", **changes))
 
 
 def test_backend_dispatch_rejects_unknown_backend():

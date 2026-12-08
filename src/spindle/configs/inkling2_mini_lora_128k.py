@@ -4,7 +4,7 @@ from spindle.configs.inkling2_mini_lora_8k import Config as MiniConfig
 
 
 class Config(MiniConfig):
-    name = "inkling2-mini-lora-128k-b300"
+    name = "inkling2-mini-lora-128k"
     trainer_image = "miles-v0.2.0-969e86d-inkling2-mini-cp"
     inference_image = "sglang-inkling2-mini-4625c44-admin"
     max_context_length = 131072
