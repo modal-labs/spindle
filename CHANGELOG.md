@@ -8,6 +8,8 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 - Add Qwen4-35B-A3B text LoRA recipes for 16K, 32K, and 64K contexts, with DAPO and checkpoint-restore reference definitions.
 
+- Inkling-2-Small has a 64K attention/unembedding LoRA recipe on the same eight-B300 trainer and separate eight-B300 sampler.
+
 - Inkling-2-Mini 128K and 256K attention/unembedding LoRA recipes use context-parallel B300 trainers and a separate B200 sampler.
 
 - Experimental Inkling-2-Mini attention and unembedding LoRA on separate single-B200 trainer and sampler nodes. Create clients with `train_mlp=False`; experts stay frozen.
