@@ -8,11 +8,22 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 - Add Qwen4-35B-A3B text LoRA recipes for 16K, 32K, and 64K contexts, with DAPO and checkpoint-restore reference definitions.
 
+- Inkling-2-Mini 128K and 256K attention/unembedding LoRA recipes use context-parallel B300 trainers and a separate B200 sampler.
+
+- Experimental Inkling-2-Mini attention and unembedding LoRA on separate single-B200 trainer and sampler nodes. Create clients with `train_mlp=False`; experts stay frozen.
+
+- `inference_rdma=True` allocates a full GPU node for a sampler and honors `platform.modal.exclude_reserved_capacity`.
+
+- Experimental Inkling-2-Small attention and unembedding multi-LoRA on an eight-B300 trainer, with a separate sampler. Routed experts stay frozen; create clients with `train_mlp=False`.
 - Head+tail score centering (`arXiv:2609.20807` Eq. 14) supports unfiltered full-vocabulary sampling (`top_k == -1`, `top_p == 1.0`, `temperature >= 1e-6`) for `score_centered`, `score_centered_tis`, and `score_centered_mis` on Miles trainers without clamping `top_k`. `sampling_probabilities_mode` defaults to `"auto"` on recipes (selecting `"top_k"` for unfiltered sampling and `"support"` for bounded filtered sampling, while rejecting unbounded `top_p < 1.0` at `/api/v1/asample`). Training delegates head+tail estimation to Miles's `score_centering` module with `loss_fn_config["head_tail"] = 1.0`.
 - `spindle.ServiceClient` and `spindle.tinker.modal_proxy_headers` attach Modal proxy-auth headers automatically for trusted HTTPS `*.modal.run` and `*.modal.direct` origins when `MODAL_PROXY_*` environment variables are set, or for any `base_url` when `modal_key` and `modal_secret` are passed explicitly.
 - Server-side stability info capture stores MoE routed experts, sampling masks, and sampling support logprobs off the client RPC hot path in per-session Modal Dicts, keyed by `sequence_id` and referenced from training via `Datum.with_provenance`. Set per-field policies (`off`, `allowed`, `default`) and `sampling_mask_top_k` in `BaseConfig.stability_info`; stock Tinker SDK clients pass `record_stability_info=True`, while `spindle.tinker` (`ServiceClient`, `TrainingClient`, `SamplingClient`, and builder helpers) accepts `StabilityInfo(...)` for Spindle-exclusive fields.
 - Incremental routed-expert capture accepts `routed_experts_start_len` on `StabilityInfo` and `StabilitySamplingClient.sample()` / `sample_async()` so multi-turn trajectories capture only new turn routes without re-reading earlier prefix tokens from SGLang.
 - Miles v0.2.0 LoRA trainers support asynchronous checkpoint persistence and remote rank-0 sampler publishing. Checkpoints capture detached host snapshots on the GPU lane and write DCP shards directly into the checkpoint directory on a background concurrency group, so other models keep training without waiting for storage writes. Set `checkpoint_persistence_concurrency` on a `BaseConfig` (default `1`) to control how many checkpoint saves persist at once.
+
+### Changed
+
+- Qwen LoRA recipes that trained on `miles-v0.2.0-e814245` now train on `miles-v0.2.0-9e5c16c`, which skips adapter slots that have no tokens in a batch. On Qwen3-4B with one of 8 slots in use, a `forward_backward` at 2,048 tokens per GPU takes 0.53 s instead of 0.85 s. Log-probabilities and losses are unchanged, and checkpoints saved on `miles-v0.2.0-e814245` restore on the new image. The GPT-OSS, Kimi K3 and Nemotron-3 Nano recipes stay on `miles-v0.2.0-e814245`.
 
 ### Removed
 

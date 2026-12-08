@@ -10,6 +10,7 @@ import importlib
 import json
 import logging
 import os
+import secrets
 import subprocess
 import sys
 import threading
@@ -62,10 +63,15 @@ from .image_dependencies import (
     TINKER_PACKAGE,
     ignore_config_source,
 )
+from . import inkling2_mini_context_image, inkling2_mini_image
 from .kernel_cache import (
     KERNEL_CACHE_ENV,
     KERNEL_CACHE_ROOT,
     kernel_cache_volume,
+)
+from .inkling2_image import image as inkling2_trainer_image
+from .inkling2_image import (
+    head_lora_inference_image as inkling2_head_lora_sampler_image,
 )
 from .kv import deployment_kv, shared_kv
 from .lora_pool import LoraPoolSpec
@@ -81,6 +87,11 @@ from .usage import USAGE_ROOT, sample_meter, start_usage_meter, usage_volume
 TRAINER_IMAGES = {
     # https://github.com/modal-projects/miles/pull/61 Qwen4 text LoRA and matched K/V quantization.
     "miles-v0.2.0-f700fd1-qwen4": miles_qwen4_image.image_01_f700fd1,
+    # https://github.com/modal-projects/miles/pull/63 Mini context parallelism
+    "miles-v0.2.0-969e86d-inkling2-mini-cp": inkling2_mini_context_image.trainer_image,
+    "miles-v0.2.0-c0bec74-inkling2-mini-attn": inkling2_mini_image.trainer_image,
+    # https://github.com/modal-projects/miles/pull/45 Add Inkling2 attention and unembedding multi-LoRA
+    "miles-v0.2.0-e186d97-inkling2-attn": inkling2_trainer_image,
     # https://github.com/modal-projects/miles/pull/16 Support Tinker SDK 0.29+ in Miles' Tinker layer
     "miles-v0.1.1-fdd808c": miles_v011_image.image_01_fdd808c,
     # https://github.com/modal-projects/miles/pull/42 Support per-adapter seeds in the v0.1.1 LoRA slot API
@@ -99,6 +110,8 @@ TRAINER_IMAGES = {
     "miles-v0.2.0-8c5de26": miles_v020_image.image_02_8c5de26,
     # https://github.com/modal-projects/miles/pull/49 Native canonical and routed-expert adapters, including Nemotron Nano
     "miles-v0.2.0-e814245": miles_v020_image.image_03_e814245,
+    # https://github.com/modal-projects/miles/pull/59 Skip multi-LoRA slots without tokens (on top of #50 and #53)
+    "miles-v0.2.0-9e5c16c": miles_v020_image.image_04_9e5c16c,
     # Upstream NVIDIA/Megatron-LM commit; no Spindle fork
     "megatron-2d1fa8d": megatron_image,
     "megatron-2d1fa8d-fla06": megatron_fla_image,
@@ -106,6 +119,9 @@ TRAINER_IMAGES = {
 SAMPLER_IMAGES = {
     # https://github.com/modal-projects/sglang/pull/120 Qwen4 gated QKV LoRA buffer dimensions.
     "sglang-v0.5.23-461c0b0-qwen4": qwen4_image.image_02_461c0b0,
+    "sglang-inkling2-mini-4625c44": inkling2_mini_image.sampler_image,
+    "sglang-inkling2-mini-4625c44-admin": inkling2_mini_image.authenticated_sampler_image,
+    "sglang-inkling2-a2e3c49-head": inkling2_head_lora_sampler_image,
     # https://github.com/modal-projects/sglang/pull/104 Exact speculative top-k replay in mixed scoring batches
     "sglang-v0.5.23-3db151a": rollout_image.image_04_3db151a,
     # https://github.com/modal-projects/sglang/pull/103 Build the DSPARK draft block metadata without host sequence lengths
@@ -501,7 +517,7 @@ def build_rollout_app(
         maximum = maximum if pool.max_containers is None else pool.max_containers
         window = window if pool.scaledown_window is None else pool.scaledown_window
 
-    @app.server(
+    server = app.server(
         name="Server",
         serialized=True,
         image=image
@@ -546,8 +562,12 @@ def build_rollout_app(
         startup_timeout=recipe.inference_startup_timeout_s,
         exit_grace_period=300,
         port=8000,
+        experimental_options=trainer_experimental_options(
+            recipe.inference_rdma, platform
+        ),
         **server_placement(platform["modal"]["region"]),
     )
+
     class Server:
         @modal.enter()
         def start(self) -> None:
@@ -559,6 +579,8 @@ def build_rollout_app(
             startup = timeline(SAMPLER_COMPONENT, pool=pool.app_name)
             startup.mark("server_enter")
 
+            if os.environ.get("SPINDLE_SGLANG_ADMIN_AUTH") == "1":
+                os.environ["SPINDLE_SGLANG_ADMIN_KEY"] = secrets.token_urlsafe(32)
             self.sglang = subprocess.Popen(
                 [
                     sys.executable,
@@ -657,7 +679,10 @@ def build_rollout_app(
             terminate(self.sidecar)
             terminate(self.sglang)
 
-    return app, Server
+    server_class = (
+        modal.clustered(size=1, rdma=True)(Server) if recipe.inference_rdma else Server
+    )
+    return app, server(server_class)
 
 
 def build_inference_app(

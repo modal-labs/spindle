@@ -144,6 +144,38 @@ def backend_config(spec, asset_path="/assets/pending"):
             raise ValueError(
                 "canonical_lora requires megatron_to_hf_mode raw in Spindle"
             )
+        mini_context = spec.trainer_image.endswith("-inkling2-mini-cp")
+        inkling2 = (
+            spec.trainer_image == "miles-v0.2.0-e186d97-inkling2-attn"
+            or spec.trainer_image.endswith("-inkling2-mini-attn")
+            or mini_context
+        )
+        if inkling2:
+            if (
+                config.model_type not in {"inkling2", "inkling2-mini"}
+                or config.megatron_to_hf_mode != "raw"
+            ):
+                raise ValueError(
+                    "the Inkling2 trainer requires an Inkling2 model type and raw mode"
+                )
+            if mini_context and config.model_type != "inkling2-mini":
+                raise ValueError(
+                    "the context-parallel image requires model_type inkling2-mini"
+                )
+            sizes = (
+                config.tensor_model_parallel_size,
+                config.expert_tensor_parallel_size,
+            )
+            if not mini_context:
+                sizes = (*sizes, config.context_parallel_size)
+            if any(size != 1 for size in sizes):
+                raise ValueError(
+                    "Inkling2 Mini context parallelism requires TP=expert-TP=1"
+                    if mini_context
+                    else "Inkling2 requires TP=CP=expert-TP=1"
+                )
+            if spec.trainer_nodes != 1:
+                raise ValueError("Inkling2 supports only single-node trainers")
     elif config.lora_type == "canonical_lora" and (
         not spec.trainer_image
         or spec.trainer_image.startswith(("miles-v0.1.1-", "miles-v0.1.2-"))

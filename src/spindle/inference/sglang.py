@@ -16,11 +16,14 @@ from spindle.startup_timing import timeline
 def main():
     timeline("sampler-sglang").mark("sglang_imports_done")
     load_plugins()
+    options = json.loads(sys.argv[2])
+    if key := os.environ.get("SPINDLE_SGLANG_ADMIN_KEY"):
+        options["admin_api_key"] = key
     args = ServerArgs(
         model_path=sys.argv[1],
         host="127.0.0.1",
         port=8001,
-        **json.loads(sys.argv[2]),
+        **options,
     )
     logging.basicConfig(level=args.log_level.upper())
     try:

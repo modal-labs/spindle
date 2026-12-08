@@ -815,13 +815,17 @@ def test_megatron_cli_options_preserve_integration_contract(section, options, ma
         ),
     ],
 )
-@pytest.mark.parametrize("image", ["miles-v0.2.0-8c5de26", "miles-v0.2.0-e814245"])
+@pytest.mark.parametrize(
+    "image", ["miles-v0.2.0-8c5de26", "miles-v0.2.0-e814245", "miles-v0.2.0-9e5c16c"]
+)
 def test_miles_v020_rejects_untested_trainer_layouts(changes, match, image):
     with pytest.raises(ValueError, match=match):
         backend_config(recipe(trainer_image=image, **changes))
 
 
-@pytest.mark.parametrize("image", ["miles-v0.2.0-8c5de26", "miles-v0.2.0-e814245"])
+@pytest.mark.parametrize(
+    "image", ["miles-v0.2.0-8c5de26", "miles-v0.2.0-e814245", "miles-v0.2.0-9e5c16c"]
+)
 @pytest.mark.parametrize("mode,layout", [("raw", "canonical_lora"), ("bridge", "lora")])
 def test_miles_v020_accepts_supported_adapter_layouts(image, mode, layout):
     backend_config(
@@ -839,6 +843,26 @@ def test_canonical_slots_require_the_native_capable_image(image):
         backend_config(
             recipe(trainer_image=image, miles_cfg__lora_type="canonical_lora")
         )
+
+
+@pytest.mark.parametrize(
+    "changes,match",
+    [
+        (
+            {"trainer_image": "miles-v0.2.0-c0bec74-inkling2-mini-attn"},
+            "TP=CP=expert-TP=1",
+        ),
+        ({"miles_cfg__model_type": "inkling2"}, "model_type inkling2-mini"),
+        (
+            {"miles_cfg__tensor_model_parallel_size": 2, "trainer_gpus_per_node": 8},
+            "TP=expert-TP=1",
+        ),
+        ({"trainer_nodes": 2}, "single-node"),
+    ],
+)
+def test_mini_context_image_keeps_unsupported_topologies_out(changes, match):
+    with pytest.raises(ValueError, match=match):
+        backend_config(recipe("inkling2-mini-lora-128k", **changes))
 
 
 def test_backend_dispatch_rejects_unknown_backend():

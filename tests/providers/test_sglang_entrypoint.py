@@ -5,10 +5,17 @@ import runpy
 import sys
 from types import ModuleType
 
+import pytest
+
 from spindle.deployments import DeploymentConfig, config_path, load
 
 
-def test_sglang_constructor_receives_recorded_settings(monkeypatch):
+@pytest.mark.parametrize("admin_key", [None, "internal-test-key"])
+def test_sglang_constructor_receives_recorded_settings(monkeypatch, admin_key):
+    if admin_key:
+        monkeypatch.setenv("SPINDLE_SGLANG_ADMIN_KEY", admin_key)
+    else:
+        monkeypatch.delenv("SPINDLE_SGLANG_ADMIN_KEY", raising=False)
     row = DeploymentConfig.create(load(config_path("qwen35-9b-lora-16k")))
     calls = []
 
@@ -40,6 +47,7 @@ def test_sglang_constructor_receives_recorded_settings(monkeypatch):
             "host": "127.0.0.1",
             "port": 8001,
             **row.inference_settings,
+            **({"admin_api_key": admin_key} if admin_key else {}),
         },
         "run",
         "stop",
