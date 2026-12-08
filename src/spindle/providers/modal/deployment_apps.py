@@ -52,7 +52,7 @@ from . import (
     miles_v020_image,
     rollout_image,
 )
-from .deployment import trainer_deployment_env
+from .deployment import image_builder_env, trainer_deployment_env
 from .fft_pool import FFTPoolSpec
 from .fft_pool import deploy_pool as deploy_fft
 from .image_dependencies import (
@@ -704,7 +704,13 @@ def build_inference_app(
     )
     inference_name = deployment.name
 
-    @app.function(name="provision", image=image, serialized=True, timeout=1800)
+    @app.function(
+        name="provision",
+        image=image,
+        serialized=True,
+        timeout=1800,
+        env={**image_builder_env()},
+    )
     def provision(
         config_json: str,
         pool_data: dict[str, Any],

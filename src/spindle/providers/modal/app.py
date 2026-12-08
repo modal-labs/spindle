@@ -38,7 +38,7 @@ from .checkpoint_storage import (
     CHECKPOINT_ROOT,
     ModalCheckpointStorage,
 )
-from .deployment import trainer_deployment_env
+from .deployment import image_builder_env, trainer_deployment_env
 from .deployment_configs import (
     FRONTEND_SETTINGS_ENV,
     WORKER_CONFIG_ENV,
@@ -123,6 +123,7 @@ sampler_volume = modal.Volume.from_name(
 sampler_storage = ModalSamplerStorage(sampler_volume)
 TRAINER_DEPLOYMENT_ENV = {
     **trainer_deployment_env(),
+    **image_builder_env(),
     FRONTEND_SETTINGS_ENV: json.dumps(asdict(SETTINGS)),
     "SPINDLE_APP_NAME": APP_NAME,
     COMMIT_ENV: source_commit() or "",
