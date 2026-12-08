@@ -9,8 +9,6 @@ class Config(Parent):
     overrides = {
         **Parent.overrides,
         "miles_cfg.max_tokens_per_gpu": 65536,
-        "sglang_cfg.lora_backend": "triton_v2",
-        "sglang_cfg.moe_runner_backend": "lora_cutedsl",
     }
 
 

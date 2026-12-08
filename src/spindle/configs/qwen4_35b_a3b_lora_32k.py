@@ -46,6 +46,8 @@ class Config(Parent):
             "get_qwen3_8_next_model_provider"
         ),
         "sglang_cfg.max_loaded_loras": 16,
+        "sglang_cfg.lora_backend": "triton_v2",
+        "sglang_cfg.moe_runner_backend": "lora_cutedsl",
         "sglang_cfg.max_running_requests": 32,
         "sglang_cfg.max_queued_requests": 64,
         "sglang_cfg.dtype": "bfloat16",
