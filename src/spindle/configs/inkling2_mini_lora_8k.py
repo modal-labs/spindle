@@ -4,7 +4,7 @@ from spindle.configs.inkling2_small_lora_8k_b300 import Config as SmallConfig
 
 
 class Config(SmallConfig):
-    name = "inkling2-mini-lora-8k-b200"
+    name = "inkling2-mini-lora-8k"
     model = "thinkingmachines/Inkling-2-Mini"
     weights_revision = "fcd43a4241eb71e9f56f5f4d4bb125438cc613d9"
     trainer_image = "miles-v0.2.0-c0bec74-inkling2-mini-attn"
