@@ -841,6 +841,26 @@ def test_canonical_slots_require_the_native_capable_image(image):
         )
 
 
+@pytest.mark.parametrize(
+    "changes,match",
+    [
+        (
+            {"trainer_image": "miles-v0.2.0-c0bec74-inkling2-mini-attn"},
+            "TP=CP=expert-TP=1",
+        ),
+        ({"miles_cfg__model_type": "inkling2"}, "model_type inkling2-mini"),
+        (
+            {"miles_cfg__tensor_model_parallel_size": 2, "trainer_gpus_per_node": 8},
+            "TP=expert-TP=1",
+        ),
+        ({"trainer_nodes": 2}, "single-node"),
+    ],
+)
+def test_mini_context_image_keeps_unsupported_topologies_out(changes, match):
+    with pytest.raises(ValueError, match=match):
+        backend_config(recipe("inkling2-mini-lora-128k", **changes))
+
+
 def test_backend_dispatch_rejects_unknown_backend():
     with pytest.raises(ValueError, match="backend"):
         backend_config(recipe(backend="missing"))

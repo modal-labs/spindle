@@ -15,6 +15,8 @@ deployment_files=(
   src/spindle/configs/qwen36_35b_a3b_lora_32k.py
   src/spindle/configs/inkling2_small_lora_8k_b300.py
   src/spindle/configs/inkling2_mini_lora_8k.py
+  src/spindle/configs/inkling2_mini_lora_128k.py
+  src/spindle/configs/inkling2_mini_lora_256k.py
 )
 
 spindle deploy "${deployment_files[@]}" "$@"
