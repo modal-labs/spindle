@@ -23,6 +23,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ### Changed
 
+- `qwen36-35b-a3b-lora-32k` now serves LoRA adapters with `triton_v2` and `lora_cutedsl` (32×512 batch wall time on 2×B300 drops from 12.91 s to 3.42 s), and non-speculative `qwen38-27b-lora-*` and `qwen35-9b-*lora*` recipes now serve with `triton_v2` (32×256 batch wall time on 1×B300 drops from 4.80 s to 3.72 s on Qwen3.8-27B and from 2.10 s to 1.43 s on Qwen3.5-9B). Existing image pins and speculative-decoding configs are unchanged.
 - Qwen LoRA recipes that trained on `miles-v0.2.0-e814245` now train on `miles-v0.2.0-9e5c16c`, which skips adapter slots that have no tokens in a batch. On Qwen3-4B with one of 8 slots in use, a `forward_backward` at 2,048 tokens per GPU takes 0.53 s instead of 0.85 s. Log-probabilities and losses are unchanged, and checkpoints saved on `miles-v0.2.0-e814245` restore on the new image. The GPT-OSS, Kimi K3 and Nemotron-3 Nano recipes stay on `miles-v0.2.0-e814245`.
 
 ### Removed

@@ -33,7 +33,7 @@ class Config(Parent):
         "miles_cfg.cli_options.cp_comm_type": ["p2p"],
         "trainer_env.TORCHINDUCTOR_CACHE_DIR": "/tmp/swe-inductor",
         "sglang_cfg.mem_fraction_static": 0.85,
-        "sglang_cfg.lora_backend": "csgmv",
+        "sglang_cfg.lora_backend": "triton_v2",
         "sglang_cfg.max_running_requests": 64,
         "sglang_cfg.max_queued_requests": 128,
         "sglang_cfg.max_loaded_loras": 32,

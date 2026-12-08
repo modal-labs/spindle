@@ -45,7 +45,8 @@ class Config(BaseConfig):
     sglang_cfg = {
         "tp_size": 2,
         "ep_size": 1,
-        "moe_runner_backend": "triton",
+        "lora_backend": "triton_v2",
+        "moe_runner_backend": "lora_cutedsl",
         "mem_fraction_static": 0.85,
         "max_running_requests": 128,
         "max_queued_requests": 32,

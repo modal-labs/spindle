@@ -16,6 +16,7 @@ class Config(Parent):
         "miles_cfg.tensor_model_parallel_size": 1,
         "miles_cfg.cli_options": {},
         "sglang_cfg.max_running_requests": 64,
+        "sglang_cfg.lora_backend": "triton",
         "sglang_cfg.max_mamba_cache_size": 384,
         "sglang_cfg.cuda_graph_max_bs_decode": 64,
         "sglang_cfg.attention_backend": "trtllm_mha",
