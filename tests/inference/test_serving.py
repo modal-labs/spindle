@@ -237,7 +237,9 @@ def test_terminate_ignores_already_exited_process_group() -> None:
         terminate(process)
 
 
-def test_lora_sidecar_keeps_engine_admin_key_out_of_arguments(monkeypatch) -> None:
+def test_lora_sidecar_keeps_engine_admin_key_out_of_arguments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.delenv("SPINDLE_SGLANG_ADMIN_API_KEY", raising=False)
     with patch("subprocess.Popen") as popen:
         start_lora_sidecar(
