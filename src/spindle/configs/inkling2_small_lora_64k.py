@@ -7,7 +7,7 @@ from spindle.configs.inkling2_small_lora_8k_b300 import Config as SmallConfig
 
 class Config(SmallConfig):
     name = "inkling2-small-lora-64k"
-    trainer_image = "miles-v0.2.0-0ee3005-inkling2-long"
+    trainer_image = "miles-v0.2.0-7caa396-inkling2-long"
     inference_image = "sglang-inkling2-a2e3c49-head"
     max_context_length = 65536
     trainer_max_clients_per_batch = 1
