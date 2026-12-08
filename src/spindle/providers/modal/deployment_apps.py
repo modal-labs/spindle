@@ -50,6 +50,8 @@ from . import (
     miles_v011_image,
     miles_v012_image,
     miles_v020_image,
+    miles_qwen4_image,
+    qwen4_image,
     rollout_image,
 )
 from .deployment import trainer_deployment_env
@@ -83,6 +85,8 @@ from .usage import USAGE_ROOT, sample_meter, start_usage_meter, usage_volume
 # Named images are frozen: add a new name instead of editing one. See docs/deployment-configs.md#images.
 # Each entry notes the fork PR that last changed its commit.
 TRAINER_IMAGES = {
+    # https://github.com/modal-projects/miles/pull/61 Qwen4 text LoRA and matched K/V quantization.
+    "miles-v0.2.0-f700fd1-qwen4": miles_qwen4_image.image_01_f700fd1,
     # https://github.com/modal-projects/miles/pull/63 Mini context parallelism
     "miles-v0.2.0-969e86d-inkling2-mini-cp": inkling2_mini_context_image.trainer_image,
     "miles-v0.2.0-c0bec74-inkling2-mini-attn": inkling2_mini_image.trainer_image,
@@ -113,6 +117,8 @@ TRAINER_IMAGES = {
     "megatron-2d1fa8d-fla06": megatron_fla_image,
 }
 SAMPLER_IMAGES = {
+    # https://github.com/modal-projects/sglang/pull/120 Qwen4 gated QKV LoRA buffer dimensions.
+    "sglang-v0.5.23-461c0b0-qwen4": qwen4_image.image_02_461c0b0,
     "sglang-inkling2-mini-4625c44": inkling2_mini_image.sampler_image,
     "sglang-inkling2-mini-4625c44-admin": inkling2_mini_image.authenticated_sampler_image,
     "sglang-inkling2-a2e3c49-head": inkling2_head_lora_sampler_image,

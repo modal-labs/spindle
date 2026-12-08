@@ -317,5 +317,26 @@ learning rate 4e-5. It evaluates 128 held-out problems × 2 samples every five
 updates with a 2,048-token response cap. Rewards match the last boxed answer to
 the label; advantages subtract the group's mean reward. Checkpoints are saved
 every ten updates. `--smoke` uses two updates, four groups, eight held-out
-problems and evaluation after every update. This workload tests checkpoint
-saving, not restoration.
+problems and evaluation after every update. The final checkpoint check restores
+weights and optimizer state, then replays an Adam momentum step.
+
+## Qwen4 text LoRA
+
+`configs/dapo_qwen4_35b_a3b.toml` runs the DAPO workload on Qwen4-35B-A3B.
+`configs/guess_number_qwen4_35b_a3b_restore.toml` runs six retained guessing-game
+updates with a checkpoint save and optimizer restore. Both pin the tokenizer
+and weights revision and use four B300 trainer GPUs and two B300 sampler GPUs.
+
+The 16K and 32K recipes train rank-32 adapters on QSA attention, routed and
+shared MLPs, and the language output head. Replicated GDN projections, the PLE
+n-gram table and the vision stack remain frozen. These are text recipes and do
+not train the vision merger. Trainer and sampler images retain Qwen4's FP4 K/V
+round trip. The trainer uses deterministic MoE token reduction so repeated
+forwards and checkpoint-restored scores agree.
+
+Qwen4 uses tokenizer code from its model repository rather than a serialized
+fast tokenizer. These definitions opt in with `--trust-tokenizer-code`; other
+reference definitions keep their existing tokenizer loader. The Qwen4 guessing
+reference also selects `--reasoning-effort off` to match its disabled-thinking
+prompts. Install `tiktoken` and `xgrammar`
+in the reference client's environment before running them.

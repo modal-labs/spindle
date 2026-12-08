@@ -39,3 +39,5 @@ MEGATRON_RUNTIME_CHECK = (
     "assert m.version('opentelemetry-sdk') == '1.43.0'; "
     "assert m.version('opentelemetry-exporter-prometheus') == '0.64b0'\""
 )
+
+QWEN4_TOKENIZER_PACKAGES = ("transformers==5.19.0", "tiktoken==0.12.0")
