@@ -4,7 +4,7 @@ from spindle.configs.deepseek_v31_lora_32k import Config as Parent
 class Config(Parent):
     name = "kimi-k26-lora-32k"
     trainer_image = "miles-v0.1.1-52a7a99"
-    inference_image = "sglang-v0.5.23-c4182b2"
+    inference_image = "sglang-v0.5.23-bd07e3b"
     model = "moonshotai/Kimi-K2.6"
     trainer_gpu = "H200"
     trainer_nodes = 3
