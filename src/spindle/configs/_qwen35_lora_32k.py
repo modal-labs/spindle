@@ -19,4 +19,5 @@ class Qwen35Lora32k(Parent):
         "sglang_cfg.max_running_requests": 128,
         "sglang_cfg.max_queued_requests": 128,
         "sglang_cfg.mem_fraction_static": 0.85,
+        "sglang_cfg.lora_backend": "triton",
     }

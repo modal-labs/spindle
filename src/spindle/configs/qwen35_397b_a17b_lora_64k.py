@@ -41,6 +41,7 @@ class Config(Parent):
         "sglang_cfg.tp_size": 4,
         # Shard expert adapter buffers instead of replicating their outer factors.
         "sglang_cfg.ep_size": 4,
+        "sglang_cfg.lora_backend": "triton",
         "sglang_cfg.moe_runner_backend": "triton",
         "sglang_cfg.mem_fraction_static": 0.9,
         "sglang_cfg.max_running_requests": 96,
