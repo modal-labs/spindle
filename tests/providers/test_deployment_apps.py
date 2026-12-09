@@ -678,6 +678,8 @@ def test_bundled_configs_pin_their_own_images(path, monkeypatch):
 
 
 UNUSED_IMAGE_WHITELIST = {
+    # Restore checkpoints from the original Small 64K offload recipe.
+    "miles-v0.2.0-ab5232d-inkling2-pinned",
     # Restore Miles LoRA checkpoints saved by Spindle 0.1.7 and earlier.
     "miles-v0.1.1-fdd808c",
     "miles-v0.1.2-f2f8447",
@@ -830,6 +832,9 @@ def test_image_names_match_the_fork_commit_they_install(name):
         return
     if image is inkling2_image.image:
         assert inkling2_image.MILES_COMMIT[:7] in name.split("-")
+        return
+    if image is inkling2_image.context_parallel_image:
+        assert inkling2_image.CONTEXT_PARALLEL_MILES_COMMIT[:7] in name.split("-")
         return
     if image is inkling2_image.pinned_offload_image:
         assert inkling2_image.PINNED_OFFLOAD_MILES_COMMIT[:7] in name.split("-")
