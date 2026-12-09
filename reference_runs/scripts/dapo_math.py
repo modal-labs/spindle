@@ -10,12 +10,13 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from statistics import mean
+from typing import cast
 
 import numpy as np
 import tinker
 from huggingface_hub import hf_hub_download
 from tinker import types
-from transformers import PreTrainedTokenizerFast
+from transformers import AutoTokenizer, PreTrainedTokenizerBase, PreTrainedTokenizerFast
 
 
 @dataclasses.dataclass(frozen=True)
@@ -49,7 +50,7 @@ def sample(
     problems: list[Problem],
     count: int,
     config: Config,
-    tokenizer: PreTrainedTokenizerFast,
+    tokenizer: PreTrainedTokenizerBase,
 ) -> list[Group]:
     """Graded responses to each problem. Requests run concurrently."""
     params = types.SamplingParams(
@@ -229,6 +230,7 @@ def main() -> None:
         metavar=("MODEL", "REVISION"),
         help="pinned tokenizer",
     )
+    parser.add_argument("--trust-tokenizer-code", action="store_true")
     args = parser.parse_args()
     config = Config(model=args.tokenizer[0], tokenizer_revision=args.tokenizer[1])
     if args.smoke:
@@ -243,8 +245,17 @@ def main() -> None:
             line = {"time": time.time(), "event": event, **fields}
             stream.write(json.dumps(line, allow_nan=False) + "\n")
 
-    tokenizer = PreTrainedTokenizerFast.from_pretrained(
-        config.model, revision=config.tokenizer_revision
+    tokenizer = cast(
+        PreTrainedTokenizerBase,
+        (
+            AutoTokenizer.from_pretrained(
+                config.model, revision=config.tokenizer_revision, trust_remote_code=True
+            )
+            if args.trust_tokenizer_code
+            else PreTrainedTokenizerFast.from_pretrained(
+                config.model, revision=config.tokenizer_revision
+            )
+        ),
     )
     dataset = hf_hub_download(
         config.dataset,
@@ -258,6 +269,7 @@ def main() -> None:
         (
             tokenizer.apply_chat_template(
                 row["prompt"],
+                tokenize=True,
                 add_generation_prompt=True,
                 enable_thinking=config.enable_thinking,
                 return_dict=False,

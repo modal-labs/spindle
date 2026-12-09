@@ -653,7 +653,9 @@ def test_reference_smoke_records_selected_tokenizer_and_updates(
     ]
     tokenizer = SimpleNamespace(
         eos_token_id=0,
-        apply_chat_template=lambda *a, **kw: [1, 2],
+        apply_chat_template=lambda *a, **kw: (
+            [1, 2] if kw.get("tokenize") else "unencoded prompt"
+        ),
         decode=lambda tokens: (
             r"\boxed{1}"
             if tokens[-1] == 4 and restore_case != "zero_rewards"
@@ -671,14 +673,18 @@ def test_reference_smoke_records_selected_tokenizer_and_updates(
     )
     expected_model = recipe.model
 
-    def load_tokenizer(model: str, *, revision: str) -> SimpleNamespace:
+    def load_tokenizer(
+        model: str, *, revision: str, trust_remote_code: bool = False
+    ) -> SimpleNamespace:
         assert model == expected_model == definition.workload.tokenizer_model
         assert revision == definition.workload.tokenizer_revision
+        assert trust_remote_code == ("--trust-tokenizer-code" in definition.script_args)
         return tokenizer
 
     monkeypatch.setattr(
         workload.PreTrainedTokenizerFast, "from_pretrained", load_tokenizer
     )
+    monkeypatch.setattr(workload.AutoTokenizer, "from_pretrained", load_tokenizer)
     dataset = tmp_path / "dataset.jsonl"
     dataset.write_text((json.dumps({"prompt": [], "label": "1"}) + "\n") * 32)
     monkeypatch.setattr(
