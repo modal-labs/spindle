@@ -60,6 +60,9 @@ long_context_runtime_image = trainer_runtime_image.run_commands(
     f" && git -C /root/miles checkout --detach {LONG_CONTEXT_MILES_COMMIT}",
     "pip install --no-deps --no-build-isolation -e /root/miles",
 )
-long_context_image = long_context_runtime_image.add_local_python_source(
-    "spindle", ignore=ignore_config_source
-)
+PINNED_OFFLOAD_MILES_COMMIT = "ab5232db9cb9ced6e253a357a11512dbe21b8069"
+pinned_offload_image = long_context_runtime_image.run_commands(
+    f"git -C /root/miles fetch --depth=1 {MILES_REPOSITORY} {PINNED_OFFLOAD_MILES_COMMIT}"
+    f" && git -C /root/miles checkout --detach {PINNED_OFFLOAD_MILES_COMMIT}",
+    "pip install --no-deps --no-build-isolation -e /root/miles",
+).add_local_python_source("spindle", ignore=ignore_config_source)

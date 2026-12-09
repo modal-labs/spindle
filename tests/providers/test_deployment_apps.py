@@ -831,8 +831,8 @@ def test_image_names_match_the_fork_commit_they_install(name):
     if image is inkling2_image.image:
         assert inkling2_image.MILES_COMMIT[:7] in name.split("-")
         return
-    if image is inkling2_image.long_context_image:
-        assert inkling2_image.LONG_CONTEXT_MILES_COMMIT[:7] in name.split("-")
+    if image is inkling2_image.pinned_offload_image:
+        assert inkling2_image.PINNED_OFFLOAD_MILES_COMMIT[:7] in name.split("-")
         return
     if image is inkling2_image.head_lora_inference_image:
         digest = inkling2_image.BASE_IMAGE.rsplit("sha256:", 1)[1]
