@@ -19,6 +19,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any, TypedDict, cast
 
+import httpx
 import modal
 import modal.experimental
 
@@ -55,7 +56,7 @@ from . import (
     rollout_image,
 )
 from .deployment import trainer_deployment_env
-from .fft_pool import FFTPoolSpec
+from .fft_pool import FFTPoolSpec, proxy_auth_headers
 from .fft_pool import deploy_pool as deploy_fft
 from .image_dependencies import (
     CORE_PACKAGES,
@@ -388,8 +389,9 @@ def run_trainer(
         assets.reload()
         ray_address = None
         startup.mark("assets_reloaded")
+    trainer_ready = threading.Event()
     if recipe.parameterization == "lora":
-        _warm_lora_pool(platform["frontend"], deployment.definition_id)
+        _warm_lora_pool(platform["frontend"], deployment, trainer_ready)
         startup.mark("lora_pool_warm_requested")
     env = {
         **KERNEL_CACHE_ENV,
@@ -445,6 +447,7 @@ def run_trainer(
         sampler_persistence_concurrency=recipe.sampler_persistence_concurrency,
         max_forward_backward_models=recipe.trainer_max_clients_per_batch,
         on_startup_error=failed,
+        on_ready=trainer_ready.set,
         capture_store=capture_store,
         supported_captures=supported_captures,
         auto_apply_mask=recipe.backend == "miles",
@@ -457,14 +460,54 @@ def run_trainer(
     )
 
 
-def _warm_lora_pool(frontend: str, definition_id: str) -> None:
+def _warm_lora_pool(
+    frontend: str, deployment: DeploymentConfig, trainer_ready: threading.Event
+) -> None:
     """Deploy the sampler pool now that a trainer has GPUs, not while it queues."""
+    definition_id = deployment.definition_id
     try:
-        modal.Function.from_name(frontend, "ensure_lora_pool").spawn(
+        pool_deploy = modal.Function.from_name(frontend, "ensure_lora_pool").spawn(
             LoraPoolSpec(definition_id, frontend).as_dict()
         )
     except Exception:
         logging.getLogger(__name__).exception("warm LoRA pool %s", definition_id)
+        return
+    if deployment.recipe.inference_min_replicas == 0:
+        threading.Thread(
+            target=_start_first_sampler,
+            args=(
+                pool_deploy,
+                deployment.recipe.inference_startup_timeout_s,
+                trainer_ready,
+            ),
+            daemon=True,
+        ).start()
+
+
+def _start_first_sampler(
+    pool_deploy: modal.FunctionCall,
+    sampler_timeout_s: float,
+    trainer_ready: threading.Event,
+) -> None:
+    """Hold demand on the pool until a sampler answers and the trainer is ready."""
+    try:
+        gateway = pool_deploy.get()
+        deadline = time.monotonic() + sampler_timeout_s
+        sampler_ready = False
+        with httpx.Client(headers=proxy_auth_headers(), timeout=30) as client:
+            while not (sampler_ready and trainer_ready.is_set()):
+                try:
+                    sampler_ready = client.get(f"{gateway}/health").is_success
+                except httpx.HTTPError:
+                    sampler_ready = False
+                if not sampler_ready and time.monotonic() > deadline:
+                    logging.getLogger(__name__).warning(
+                        "no sampler within %ss", sampler_timeout_s
+                    )
+                    return
+                time.sleep(10)
+    except Exception:
+        logging.getLogger(__name__).exception("start first sampler")
 
 
 def _model_route_dimensions(asset_path: str) -> tuple[int | None, int | None]:

@@ -154,6 +154,7 @@ def run_engine_with_backend(
     operation_timeout: float = BACKEND_OPERATION_TIMEOUT,
     notify_reconciler: bool = True,
     on_startup_error: Callable[[Exception], Awaitable[None]] | None = None,
+    on_ready: Callable[[], None] | None = None,
     usage: Callable[[], ContainerUsage] | None = None,
     capture_store: CaptureStore | None = None,
     supported_captures: frozenset[str] = ALL_CAPTURES,
@@ -230,6 +231,8 @@ def run_engine_with_backend(
                         health = await executor.http.get("/healthz")
                         if health.is_success:
                             ready = True
+                            if on_ready is not None:
+                                on_ready()
                             try:
                                 backend_startup = health.json().get("startup")
                             except ValueError:
