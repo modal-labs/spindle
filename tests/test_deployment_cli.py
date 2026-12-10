@@ -423,7 +423,6 @@ def test_refresh_redeploys_only_that_trainer(deployed):
     cli.deploy([miles, fft], refresh_trainers=[miles.name])
     assert deployed.calls == ["trainer", "frontend"]
     refreshed = revisions()
-    # A new revision drains the trainers still running the old app.
     assert refreshed[miles.name] != before[miles.name]
     assert refreshed[fft.name] == before[fft.name]
     deployed.calls.clear()

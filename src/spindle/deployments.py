@@ -82,7 +82,7 @@ class DeploymentConfig(BaseModel):
     inference_settings: dict
     # Configs saved before versioning have no version and report 0.1.0.
     spindle_version: str = "0.1.0"
-    # Set by `--refresh-trainer` so running trainers drain onto the new trainer app.
+    # Renewed on every forced trainer redeploy so trainers on the old app drain.
     trainer_refresh: str | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @field_validator("recipe", mode="before")

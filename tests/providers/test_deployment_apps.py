@@ -490,7 +490,9 @@ def test_pool_launch_uses_only_generic_deployment_app(monkeypatch, kind):
 
 @pytest.mark.parametrize("kind", ["lora", "full"])
 def test_missing_pool_uses_saved_provisioner(monkeypatch, kind):
-    row = deployment("qwen35-9b-lora-16k" if kind == "lora" else "qwen35-4b-fft-64k")
+    row = deployment(
+        "qwen35-9b-lora-16k" if kind == "lora" else "qwen35-4b-fft-64k"
+    ).model_copy(update={"trainer_refresh": "abc"})
     monkeypatch.setattr(
         deployment_configs,
         "deployment_kv",
@@ -502,6 +504,7 @@ def test_missing_pool_uses_saved_provisioner(monkeypatch, kind):
         if kind == "lora"
         else FFTPoolSpec.base(row.definition_id)
     )
+    sent = []
 
     class MissingPool:
         def __init__(self, *args):
@@ -517,7 +520,11 @@ def test_missing_pool_uses_saved_provisioner(monkeypatch, kind):
         "from_name",
         lambda name, function, **kw: (
             calls.append((name, function))
-            or SimpleNamespace(remote=lambda record, pool: "https://saved-runtime")
+            or SimpleNamespace(
+                remote=lambda record, pool: (
+                    sent.append(json.loads(record)) or "https://saved-runtime"
+                )
+            )
         ),
     )
     monkeypatch.setattr(
@@ -525,6 +532,7 @@ def test_missing_pool_uses_saved_provisioner(monkeypatch, kind):
     )
     assert module.deploy_pool(spec) == "https://saved-runtime"
     assert calls == [(row.inference_app_name, "provision")]
+    assert len(sent) == 1 and "trainer_refresh" not in sent[0]
 
 
 def test_provisioner_rejects_wrong_settings_and_uses_saved_config(
