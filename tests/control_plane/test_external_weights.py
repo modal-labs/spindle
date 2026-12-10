@@ -148,7 +148,7 @@ def test_external_weights_download_through_signed_urls(
         ),
     ],
 )
-def test_save_weights_external_rejects_unsupported_requests(
+def test_rejected_save_weights_external_does_not_stall_model(
     tmp_path: Path, spec: dict, body: dict, message: str
 ) -> None:
     async def run() -> None:
@@ -159,5 +159,14 @@ def test_save_weights_external_rejects_unsupported_requests(
         )
         assert response.status_code == 400
         assert message in response.json()["message"]
+        submitted = await client.post(
+            "/api/v1/optim_step",
+            json={"model_id": model_id, "seq_id": 2, "adam_params": {}},
+        )
+        resolved = await client.post(
+            "/api/v1/retrieve_future",
+            json={"request_id": submitted.json()["request_id"]},
+        )
+        assert "metrics" in resolved.json()
 
     asyncio.run(run())

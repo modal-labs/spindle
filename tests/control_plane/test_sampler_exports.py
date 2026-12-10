@@ -9,6 +9,7 @@ from spindle.control_plane import ControlPlane, FutureResolutionStatus
 from spindle.control_plane.keys import (
     sampler_artifact_key,
     sampler_export_result_key,
+    sampler_export_submission_key,
     sampling_session_key,
 )
 from spindle.control_plane.records import SamplerExportResultRecord
@@ -72,6 +73,9 @@ def test_named_export_is_idempotent_and_resolves_exact_artifact() -> None:
         request = export_request(model_id, ttl_seconds=60)
         request_id = await plane.submit_sampler_export(request)
         assert await plane.submit_sampler_export(request) == request_id
+        # Servers that predate external exports reject unknown record fields.
+        stored = await plane.kv.get(sampler_export_submission_key(model_id, 1))
+        assert "external" not in stored
 
         resolution = await plane.retrieve(request_id, timeout=1.0)
         assert resolution.status == FutureResolutionStatus.COMPLETE

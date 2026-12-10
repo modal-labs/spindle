@@ -267,7 +267,7 @@ def sign_download(key: bytes, claims: dict[str, object]) -> str:
 def verify_download(key: bytes, token: str, now: float) -> dict[str, Any]:
     payload, _, mac = token.partition(".")
     expected = _b64(hmac.digest(key, payload.encode(), hashlib.sha256))
-    if not hmac.compare_digest(mac, expected):
+    if not hmac.compare_digest(mac.encode(), expected.encode()):
         raise HTTPException(status_code=403, detail="invalid download URL")
     claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
     if claims["expires"] <= now:
@@ -374,7 +374,10 @@ def create_control_plane_app(
                 request.headers.get("content-type", "application/json"),
                 request.headers.get("content-encoding", "identity"),
             )
-        elif path in {f"/api/v1/{kind.value}" for kind in JSON_OPERATIONS}:
+        elif path in {
+            "/api/v1/save_weights_external",
+            *(f"/api/v1/{kind.value}" for kind in JSON_OPERATIONS),
+        }:
             body = (
                 exc.body
                 if isinstance(exc, RequestValidationError)

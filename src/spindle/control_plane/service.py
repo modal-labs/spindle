@@ -210,8 +210,8 @@ class SamplerTarget:
     telemetry_tags: dict[str, str] = field(default_factory=dict)
 
 
-def _export_type(export: SamplerExportSubmissionRecord) -> str:
-    return "save_weights_external" if export.external else "save_weights_for_sampler"
+def _export_type(external: bool) -> str:
+    return "save_weights_external" if external else "save_weights_for_sampler"
 
 
 class ControlPlane:
@@ -608,10 +608,7 @@ class ControlPlane:
             "sampling_session_seq_id": sampling_session_seq_id,
             "ttl_seconds": ttl_seconds,
         }
-        mark = fingerprint(
-            "save_weights_external" if external else "save_weights_for_sampler",
-            payload,
-        )
+        mark = fingerprint(_export_type(external), payload)
         anchor = SamplerExportSubmissionRecord(
             model_id=model_id,
             seq_id=seq_id,
@@ -624,7 +621,8 @@ class ControlPlane:
         )
         inserted = await self.kv.put_if_absent(
             sampler_export_submission_key(model_id, seq_id),
-            anchor.model_dump(mode="json"),
+            # Omit the default so servers without the field can still read the record.
+            anchor.model_dump(mode="json", exclude=None if external else {"external"}),
         )
         stored = SamplerExportSubmissionRecord.model_validate(inserted.value)
         if stored.fingerprint != mark:
@@ -1098,7 +1096,7 @@ class ControlPlane:
                     self._check_expiry("sampler artifact", path, artifact.expires_at)
                     if self.write_sampler_artifact is not None:
                         await self.write_sampler_artifact(artifact)
-                    return {"type": _export_type(export), "path": path}
+                    return {"type": _export_type(export.external), "path": path}
         else:
             assert export.sampling_session_seq_id is not None
             model = await self.get_model(export.model_id)
@@ -1261,7 +1259,7 @@ class ControlPlane:
                 raise SequenceConflict(model.model_id, export.seq_id)
             if self.write_sampler_artifact is not None:
                 await self.write_sampler_artifact(artifact)
-            return {"type": _export_type(export), "path": model_path}
+            return {"type": _export_type(export.external), "path": model_path}
         assert export.sampling_session_seq_id is not None
         sampling_session_id = self._sampling_session_id(
             model.session_id,
