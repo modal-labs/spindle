@@ -11,7 +11,7 @@ import sys
 from importlib.resources import files
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, field_serializer, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator
 
 from spindle import __version__
 from spindle.backends.deployment import (
@@ -82,6 +82,8 @@ class DeploymentConfig(BaseModel):
     inference_settings: dict
     # Configs saved before versioning have no version and report 0.1.0.
     spindle_version: str = "0.1.0"
+    # Renewed on every forced trainer redeploy so trainers on the old app drain.
+    trainer_refresh: str | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @field_validator("recipe", mode="before")
     @classmethod
@@ -199,7 +201,7 @@ class DeploymentConfig(BaseModel):
 
     def trainer_identity(self) -> tuple:
         recipe = self.recipe
-        return (
+        identity = (
             recipe.name,
             recipe.model,
             recipe.model_weights,
@@ -227,6 +229,9 @@ class DeploymentConfig(BaseModel):
             self.trainer_settings,
             self.spindle_version,
         )
+        if self.trainer_refresh is None:
+            return identity
+        return (*identity, self.trainer_refresh)
 
     def trainer_revision(self) -> str:
         payload = json.dumps(self.trainer_identity(), sort_keys=True, default=str)

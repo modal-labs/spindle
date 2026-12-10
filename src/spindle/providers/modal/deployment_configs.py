@@ -118,6 +118,8 @@ def pool_config(definition_id):
 
 
 def provision_pool(deployment, pool, platform, *, frontend_app_id=None):
+    # Inference apps left from before trainer_refresh existed reject unknown fields.
+    config_json = deployment.model_dump_json(exclude={"trainer_refresh"})
     provision = modal.Function.from_name(
         deployment.inference_app_name,
         "provision",
@@ -125,8 +127,8 @@ def provision_pool(deployment, pool, platform, *, frontend_app_id=None):
     )
     if frontend_app_id is not None:
         return provision.remote(
-            deployment.model_dump_json(),
+            config_json,
             pool.as_dict(),
             frontend_app_id=frontend_app_id,
         )
-    return provision.remote(deployment.model_dump_json(), pool.as_dict())
+    return provision.remote(config_json, pool.as_dict())

@@ -410,13 +410,25 @@ def test_retry_discovers_completed_apps_without_pending_configs(
 def test_refresh_redeploys_only_that_trainer(deployed):
     miles = deployment()
     fft = DeploymentConfig.create(load(config_path("qwen35-4b-fft-64k")))
+
+    def revisions():
+        return {
+            row.name: row.trainer_revision()
+            for row in map(DeploymentConfig.from_registry, deployed.configs)
+        }
+
     cli.deploy([miles, fft])
+    before = revisions()
     deployed.calls.clear()
     cli.deploy([miles, fft], refresh_trainers=[miles.name])
     assert deployed.calls == ["trainer", "frontend"]
+    refreshed = revisions()
+    assert refreshed[miles.name] != before[miles.name]
+    assert refreshed[fft.name] == before[fft.name]
     deployed.calls.clear()
     cli.deploy([miles, fft])
     assert deployed.calls == ["frontend"]
+    assert revisions() == refreshed
 
 
 def test_region_change_updates_worker_placement(deployed):

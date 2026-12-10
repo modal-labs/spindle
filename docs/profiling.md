@@ -66,10 +66,9 @@ SPINDLE_TORCH_PROFILE_STEP=2 uv run spindle deploy deployment.py --refresh-train
 | `SPINDLE_TORCH_PROFILE_SHAPES` | unset | `1` records tensor shapes. Makes the trace larger. |
 | `SPINDLE_TORCH_PROFILE_MEMORY` | unset | `1` records memory allocations. Makes the trace larger. |
 
-- A running trainer keeps its old settings until it idles out. To be sure the
-  trace is taken, profile a [variant](deployment-configs.md#variants) with its
-  own name. To turn profiling off, deploy without the variable and with
-  `--refresh-trainer`.
+- A trainer that is already running a training run keeps its old settings
+  until that run ends. New runs start on a new trainer. To turn profiling off,
+  deploy without the variable and with `--refresh-trainer`.
 - Recording starts at the step's first `forward_backward` and stops when its
   sampler weights are published or the next step starts. On a shared trainer,
   the step belongs to the first client to reach it.

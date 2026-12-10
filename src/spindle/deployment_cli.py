@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from collections import defaultdict
 from collections.abc import Iterable
 from concurrent.futures import Future
@@ -154,6 +155,19 @@ def deploy(configs, *, refresh_trainers=(), refresh_inference=(), run_steps=None
             )
         trainers.update(names)
         inference.update(names)
+    current_refresh = {
+        current.name: current.trainer_refresh for current in current_configs
+    }
+    configs = [
+        deployment.model_copy(
+            update={
+                "trainer_refresh": uuid.uuid4().hex[:12]
+                if deployment.name in trainers
+                else current_refresh.get(deployment.name)
+            }
+        )
+        for deployment in configs
+    ]
     # The frontend's idle timeouts and sweep interval come from the listed recipes,
     # so they must match the recipes this deploy leaves serving.
     changed = {
