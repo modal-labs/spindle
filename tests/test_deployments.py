@@ -1485,3 +1485,12 @@ def test_trainer_revision_tracks_model_and_trainer_env():
     assert base.trainer_revision() == changed_inf.trainer_revision()
     assert base.trainer_revision() == changed_max.trainer_revision()
     assert base.trainer_identity() == changed_max.trainer_identity()
+
+
+def test_trainer_refresh_changes_revision_and_is_omitted_when_unset():
+    base = resolved(recipe(model="org/model-a"))
+    refreshed = base.model_copy(update={"trainer_refresh": "abc"})
+    assert "trainer_refresh" not in base.model_dump()
+    assert base.trainer_revision() != refreshed.trainer_revision()
+    restored = DeploymentConfig.from_registry(refreshed.model_dump(mode="json"))
+    assert restored.trainer_revision() == refreshed.trainer_revision()
