@@ -1,5 +1,7 @@
 import os
 
+import modal
+
 APP_NAME_ENV = "SPINDLE_APP_NAME"
 
 
@@ -21,3 +23,9 @@ def trainer_deployment_env() -> dict[str, str]:
         for name in FORWARDED_DEPLOYMENT_ENVS
         if (value := os.environ.get(name)) is not None
     }
+
+
+def image_builder_env() -> dict[str, str]:
+    """Pin the deploying client's image builder; containers don't read ~/.modal.toml."""
+    version = modal.config.config.get("image_builder_version")
+    return {"MODAL_IMAGE_BUILDER_VERSION": version} if version else {}

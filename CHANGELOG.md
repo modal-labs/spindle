@@ -37,6 +37,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 - Rolling deploys now track trainer revisions by recipe settings rather than Modal image ID, so updating a recipe drains stale running trainers, cancels queued stale trainers immediately, and routes new training runs onto fresh trainers. Scaling `trainer_max_instances` keeps healthy running trainers in place.
 - Miles `score_centered` and `mis` losses reconstruct zigzag-sharded rollout log probabilities under all-gather context parallelism, and Miles clears loss masks on data-parallel and sequence-alignment padding tokens so DRO does not train on synthetic tokens.
 - LoRA sampler containers now run a background health watchdog against SGLang's `/health` endpoint and retire replicas after four consecutive failed probes, and sampler child supervisors retire the container when either process exits unexpectedly.
+- Sampler pools reuse the image `spindle deploy` prebuilds when your local Modal config pins an `image_builder_version` that differs from the environment's, instead of rebuilding it on the first sampling request.
 
 ## 0.1.10 - 2026-12-03
 
