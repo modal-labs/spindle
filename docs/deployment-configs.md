@@ -215,8 +215,8 @@ tinker checkpoint download tinker://<run>/external_weights/final
 tinker checkpoint push-hf tinker://<run>/external_weights/final --repo <org>/<name>
 ```
 
-The download holds `adapter_model.safetensors` and `adapter_config.json` in
-Hugging Face PEFT format. In code, `rest_client.get_external_weights_urls(path)`
+The download holds the PEFT adapter files `adapter_model.safetensors` and
+`adapter_config.json`. In code, `rest_client.get_external_weights_urls(path)`
 returns one download URL per file. The URLs work without an API key and expire
 after an hour, so treat them like the key itself.
 

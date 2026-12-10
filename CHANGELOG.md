@@ -6,7 +6,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ### Added
 
-- `save_weights_external` saves a LoRA adapter in Hugging Face PEFT format, and `get_external_weights_urls` returns signed download URLs for it. The stock `tinker checkpoint download` and `tinker checkpoint push-hf` commands work against Spindle for `external_weights` paths. See [Downloading LoRA weights](docs/deployment-configs.md#downloading-lora-weights).
+- `save_weights_external` saves a LoRA adapter as PEFT adapter files, and `get_external_weights_urls` returns signed download URLs for it. The stock `tinker checkpoint download` and `tinker checkpoint push-hf` commands work against Spindle for `external_weights` paths. See [Downloading LoRA weights](docs/deployment-configs.md#downloading-lora-weights).
 
 - Add Qwen4-35B-A3B text LoRA recipes for 16K, 32K, and 64K contexts, with DAPO and checkpoint-restore reference definitions.
 

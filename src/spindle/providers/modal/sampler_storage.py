@@ -22,7 +22,7 @@ from stitch.types import VersionRef
 
 from spindle.control_plane.records import SamplerArtifactRecord
 from spindle.control_plane.service import path_component
-from spindle.errors import SequenceConflict
+from spindle.errors import RecordNotFound, SequenceConflict
 from spindle.inference.bulletin import PEFT_FILES, SnapshotBulletin
 
 BULLETIN_ROOT = "/bulletin"
@@ -105,12 +105,16 @@ class ModalSamplerStorage:
         self, artifact: SamplerArtifactRecord
     ) -> dict[str, int]:
         ref = VersionRef(artifact.model_id, artifact.publish_version)
+        manifest = SnapshotBulletin(self.root).snapshot_dir(ref) / "snapshot.json"
         async with self.lock:
             await asyncio.to_thread(self.volume.reload)
-            directory = await asyncio.to_thread(
-                SnapshotBulletin(self.root).resolve, ref
-            )
-            return {name: (directory / name).stat().st_size for name in PEFT_FILES}
+            try:
+                listed = json.loads(await asyncio.to_thread(manifest.read_text))
+            except FileNotFoundError:
+                listed = {}
+        if listed.get("ref") != ref.identity:
+            raise RecordNotFound("external weights snapshot", ref.identity)
+        return {name: listed["files"][name]["size"] for name in PEFT_FILES}
 
     async def read_external_weights(
         self, artifact: SamplerArtifactRecord, name: str
