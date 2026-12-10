@@ -147,6 +147,7 @@ def backend_config(spec, asset_path="/assets/pending"):
         mini_context = spec.trainer_image.endswith("-inkling2-mini-cp")
         inkling2 = (
             spec.trainer_image == "miles-v0.2.0-e186d97-inkling2-attn"
+            or spec.trainer_image.endswith("-inkling2-long")
             or spec.trainer_image.endswith("-inkling2-mini-attn")
             or mini_context
         )
