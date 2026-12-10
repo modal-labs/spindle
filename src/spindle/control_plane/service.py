@@ -210,6 +210,10 @@ class SamplerTarget:
     telemetry_tags: dict[str, str] = field(default_factory=dict)
 
 
+def _export_type(external: bool) -> str:
+    return "save_weights_external" if external else "save_weights_for_sampler"
+
+
 class ControlPlane:
     def __init__(
         self,
@@ -566,6 +570,7 @@ class ControlPlane:
         name = request.get("path")
         sampling_session_seq_id = request.get("sampling_session_seq_id")
         ttl_seconds = request.get("ttl_seconds")
+        external = request.get("external", False)
         if isinstance(seq_id, bool) or not isinstance(seq_id, int) or seq_id <= 0:
             raise ValueError("seq_id must be a positive integer")
         if name is not None and (
@@ -594,6 +599,8 @@ class ControlPlane:
             or ttl_seconds <= 0
         ):
             raise ValueError("ttl_seconds must be a positive integer")
+        if external is not False and (external is not True or name is None):
+            raise ValueError("external weights require a checkpoint name")
         model = await self.get_model(model_id)
         await self._open_session(model.session_id)
         payload = {
@@ -601,19 +608,21 @@ class ControlPlane:
             "sampling_session_seq_id": sampling_session_seq_id,
             "ttl_seconds": ttl_seconds,
         }
-        mark = fingerprint("save_weights_for_sampler", payload)
+        mark = fingerprint(_export_type(external), payload)
         anchor = SamplerExportSubmissionRecord(
             model_id=model_id,
             seq_id=seq_id,
             name=name,
             sampling_session_seq_id=sampling_session_seq_id,
             ttl_seconds=ttl_seconds,
+            external=external,
             fingerprint=mark,
             created_at=self.clock(),
         )
         inserted = await self.kv.put_if_absent(
             sampler_export_submission_key(model_id, seq_id),
-            anchor.model_dump(mode="json"),
+            # Omit the default so servers without the field can still read the record.
+            anchor.model_dump(mode="json", exclude=None if external else {"external"}),
         )
         stored = SamplerExportSubmissionRecord.model_validate(inserted.value)
         if stored.fingerprint != mark:
@@ -1076,7 +1085,7 @@ class ControlPlane:
         export: SamplerExportSubmissionRecord,
     ) -> dict[str, str] | None:
         if export.name is not None:
-            path = self._sampler_model_path(export.model_id, export.name)
+            path = self._named_export_path(export)
             artifact = await self._find_sampler_artifact(path)
             if artifact is not None:
                 if (
@@ -1087,7 +1096,7 @@ class ControlPlane:
                     self._check_expiry("sampler artifact", path, artifact.expires_at)
                     if self.write_sampler_artifact is not None:
                         await self.write_sampler_artifact(artifact)
-                    return {"type": "save_weights_for_sampler", "path": path}
+                    return {"type": _export_type(export.external), "path": path}
         else:
             assert export.sampling_session_seq_id is not None
             model = await self.get_model(export.model_id)
@@ -1175,9 +1184,7 @@ class ControlPlane:
         )
         if export.name is not None:
             self._check_expiry(
-                "sampler artifact",
-                self._sampler_model_path(model.model_id, export.name),
-                expires_at,
+                "sampler artifact", self._named_export_path(export), expires_at
             )
         else:
             assert export.sampling_session_seq_id is not None
@@ -1223,7 +1230,7 @@ class ControlPlane:
         ):
             raise SequenceConflict(model.model_id, export.seq_id)
         if export.name is not None:
-            model_path = self._sampler_model_path(model.model_id, export.name)
+            model_path = self._named_export_path(export)
             artifact = SamplerArtifactRecord(
                 telemetry_tags=telemetry_tags,
                 model_path=model_path,
@@ -1252,10 +1259,7 @@ class ControlPlane:
                 raise SequenceConflict(model.model_id, export.seq_id)
             if self.write_sampler_artifact is not None:
                 await self.write_sampler_artifact(artifact)
-            return {
-                "type": "save_weights_for_sampler",
-                "path": model_path,
-            }
+            return {"type": _export_type(export.external), "path": model_path}
         assert export.sampling_session_seq_id is not None
         sampling_session_id = self._sampling_session_id(
             model.session_id,
@@ -1986,6 +1990,13 @@ class ControlPlane:
     def _sampler_model_path(self, model_id: str, name: str) -> str:
         training_run_id = model_id if ":train:" in model_id else f"{model_id}:train:0"
         return f"tinker://{training_run_id}/sampler_weights/{name}"
+
+    def _named_export_path(self, export: SamplerExportSubmissionRecord) -> str:
+        assert export.name is not None
+        path = self._sampler_model_path(export.model_id, export.name)
+        if export.external:
+            return path.replace("/sampler_weights/", "/external_weights/", 1)
+        return path
 
     def _latest_sampler_model_path(self, model_id: str, version: int) -> str:
         return self._sampler_model_path(model_id, f"latest/{version:06d}")

@@ -1,13 +1,15 @@
 """Durable named sampler checkpoints on the configured bulletin volume.
 
 ``tinker://<run>/sampler_weights/<name>`` resolves to
-``/bulletin/sampler_weights/<run>/<name>/metadata.json``. The metadata pins
-the existing bulletin snapshot; adapter tensors are not copied.
+``/bulletin/sampler_weights/<run>/<name>/metadata.json``, and
+``external_weights`` paths likewise. The metadata pins the existing bulletin
+snapshot; adapter tensors are not copied.
 """
 
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 import errno
 import json
 import os
@@ -16,10 +18,12 @@ import shutil
 import tempfile
 
 import modal
+from stitch.types import VersionRef
 
 from spindle.control_plane.records import SamplerArtifactRecord
 from spindle.control_plane.service import path_component
-from spindle.errors import SequenceConflict
+from spindle.errors import RecordNotFound, SequenceConflict
+from spindle.inference.bulletin import PEFT_FILES, SnapshotBulletin
 
 BULLETIN_ROOT = "/bulletin"
 
@@ -29,12 +33,12 @@ def sampler_checkpoint_directory(root: str, model_path: str) -> Path:
     if (
         not model_path.startswith("tinker://")
         or len(parts) != 3
-        or parts[1] != "sampler_weights"
+        or parts[1] not in {"sampler_weights", "external_weights"}
     ):
         raise FileNotFoundError(model_path)
     run = path_component(parts[0], "training_run_id")
     name = path_component(parts[2], "sampler checkpoint name")
-    directory = Path(root) / "sampler_weights" / run / name
+    directory = Path(root) / parts[1] / run / name
     if not directory.resolve().is_relative_to(Path(root).resolve()):
         raise ValueError("sampler checkpoint is outside configured storage")
     return directory
@@ -96,3 +100,32 @@ class ModalSamplerStorage:
             await asyncio.to_thread(self.volume.reload)
             await asyncio.to_thread(_install, directory, artifact)
             await asyncio.to_thread(self.volume.commit)
+
+    async def external_weights_files(
+        self, artifact: SamplerArtifactRecord
+    ) -> dict[str, int]:
+        ref = VersionRef(artifact.model_id, artifact.publish_version)
+        manifest = SnapshotBulletin(self.root).snapshot_dir(ref) / "snapshot.json"
+        async with self.lock:
+            await asyncio.to_thread(self.volume.reload)
+            try:
+                listed = json.loads(await asyncio.to_thread(manifest.read_text))
+            except FileNotFoundError:
+                listed = {}
+        if listed.get("ref") != ref.identity:
+            raise RecordNotFound("external weights snapshot", ref.identity)
+        return {name: listed["files"][name]["size"] for name in PEFT_FILES}
+
+    async def read_external_weights(
+        self, artifact: SamplerArtifactRecord, name: str
+    ) -> AsyncIterator[bytes]:
+        if name not in PEFT_FILES:
+            raise FileNotFoundError(name)
+        ref = VersionRef(artifact.model_id, artifact.publish_version)
+        directory = SnapshotBulletin(self.root).snapshot_dir(ref)
+        # The Volume API keeps no file open on the mount; an open file would
+        # fail every concurrent volume.reload() in this container.
+        async for chunk in self.volume.read_file.aio(
+            str(directory.relative_to(self.root) / name)
+        ):
+            yield chunk

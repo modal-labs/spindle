@@ -988,6 +988,7 @@ def server():
         stop_apps=_stop_apps,
         usage_sink=usage_sink(APP_NAME),
         openai_sample=execute_openai.remote_gen.aio,
+        external_weights=sampler_storage,
     )
 
 

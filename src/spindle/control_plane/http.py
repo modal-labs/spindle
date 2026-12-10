@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import hmac
 import json
 import logging
 import time
@@ -15,15 +18,15 @@ from collections.abc import (
 )
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, Protocol
 
 import httpx
 import zstandard
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from spindle.backends.miles_config import check_lora_request
@@ -64,7 +67,7 @@ from .openai_compat import (
     parse_model,
 )
 from .queues import QueueLimits, SharedSnapshot, describe_queues
-from .records import ModelRecord
+from .records import ModelRecord, SamplerArtifactRecord
 from .service import ControlPlane, FutureResolutionStatus, SamplerTarget
 
 ERROR_STATUSES: tuple[tuple[type[Exception], int, str], ...] = (
@@ -82,6 +85,9 @@ ERROR_STATUSES: tuple[tuple[type[Exception], int, str], ...] = (
 )
 
 OPENAI_MODEL_CACHE_S = 10.0
+
+EXTERNAL_WEIGHTS_FILES_PREFIX = "/api/v1/external_weights_files/"
+EXTERNAL_WEIGHTS_URL_TTL_S = 3600.0
 
 # How long a finished billing read answers requests for the same window.
 BILLING_READ_KEPT_S = 600
@@ -229,6 +235,46 @@ class SampleEnvelope(BaseModel):
         return self
 
 
+class ExternalWeightsStore(Protocol):
+    async def external_weights_files(
+        self, artifact: SamplerArtifactRecord
+    ) -> dict[str, int]: ...
+
+    def read_external_weights(
+        self, artifact: SamplerArtifactRecord, name: str
+    ) -> AsyncIterator[bytes]: ...
+
+
+class SaveWeightsExternalBody(BaseModel):
+    model_config = ConfigDict(extra="allow", protected_namespaces=())
+
+    model_id: str
+    seq_id: int
+    path: str
+    ttl_seconds: int | None = None
+    age_encryption_recipients: list[str] | None = None
+
+
+def _b64(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def sign_download(key: bytes, claims: dict[str, object]) -> str:
+    payload = _b64(json.dumps(claims, sort_keys=True).encode())
+    return f"{payload}.{_b64(hmac.digest(key, payload.encode(), hashlib.sha256))}"
+
+
+def verify_download(key: bytes, token: str, now: float) -> dict[str, Any]:
+    payload, _, mac = token.partition(".")
+    expected = _b64(hmac.digest(key, payload.encode(), hashlib.sha256))
+    if not hmac.compare_digest(mac.encode(), expected.encode()):
+        raise HTTPException(status_code=403, detail="invalid download URL")
+    claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    if claims["expires"] <= now:
+        raise HTTPException(status_code=403, detail="download URL expired")
+    return claims
+
+
 class SaveWeightsForSamplerBody(BaseModel):
     model_config = ConfigDict(extra="allow", protected_namespaces=())
 
@@ -286,6 +332,7 @@ def create_control_plane_app(
     stop_apps: Callable[[Routable], Awaitable[None]] | None = None,
     usage_sink: DirectorySink | None = None,
     openai_sample: Callable[[dict], AsyncGenerator[Any]] | None = None,
+    external_weights: ExternalWeightsStore | None = None,
 ) -> FastAPI:
     routes = (
         definitions
@@ -296,9 +343,15 @@ def create_control_plane_app(
     async def supports_model(model_name: str) -> bool:
         return await routes.select(model_name) is not None
 
+    signing_key = hmac.digest(
+        (api_key or "").encode(), b"external weights download", hashlib.sha256
+    )
+
     async def authorize(request: Request) -> None:
         if api_key is None:
             return
+        if request.url.path.startswith(EXTERNAL_WEIGHTS_FILES_PREFIX):
+            return  # The signed URL is the credential.
         key = request.headers.get("x-api-key")
         if key is None and request.url.path.startswith(OPENAI_PREFIX):
             scheme, _, token = request.headers.get("authorization", "").partition(" ")
@@ -321,7 +374,10 @@ def create_control_plane_app(
                 request.headers.get("content-type", "application/json"),
                 request.headers.get("content-encoding", "identity"),
             )
-        elif path in {f"/api/v1/{kind.value}" for kind in JSON_OPERATIONS}:
+        elif path in {
+            "/api/v1/save_weights_external",
+            *(f"/api/v1/{kind.value}" for kind in JSON_OPERATIONS),
+        }:
             body = (
                 exc.body
                 if isinstance(exc, RequestValidationError)
@@ -929,6 +985,21 @@ def create_control_plane_app(
 
     @app.post("/api/v1/weights_info")
     async def weights_info(body: WeightsInfoBody) -> dict[str, object]:
+        if "/external_weights/" in body.tinker_path and external_weights is not None:
+            artifact = await control_plane.get_sampler_artifact(body.tinker_path)
+            config = b"".join(
+                [
+                    chunk
+                    async for chunk in external_weights.read_external_weights(
+                        artifact, "adapter_config.json"
+                    )
+                ]
+            )
+            return {
+                "base_model": artifact.base_model,
+                "is_lora": True,
+                "lora_rank": json.loads(config).get("r"),
+            }
         metadata = await control_plane.checkpoint_metadata(body.tinker_path)
         parameterization = metadata["parameterization"]
         lora_config = metadata["lora_config"]
@@ -963,6 +1034,74 @@ def create_control_plane_app(
             model_id=body.model_id,
         )
         return {"request_id": request_id, "model_id": body.model_id}
+
+    def external_weights_store() -> ExternalWeightsStore:
+        if external_weights is None:
+            raise HTTPException(
+                status_code=405, detail="external weights are not supported here"
+            )
+        return external_weights
+
+    @app.post("/api/v1/save_weights_external")
+    async def save_weights_external(body: SaveWeightsExternalBody) -> dict[str, str]:
+        external_weights_store()
+        if body.age_encryption_recipients:
+            raise ValueError("age_encryption_recipients is not supported")
+        model = await control_plane.get_model(body.model_id)
+        if parse_model_spec(model.spec).parameterization != "lora":
+            raise ValueError("save_weights_external supports LoRA models only")
+        request_id = await control_plane.submit_sampler_export(
+            {
+                "model_id": body.model_id,
+                "seq_id": body.seq_id,
+                "path": body.path,
+                "ttl_seconds": body.ttl_seconds,
+                "external": True,
+            }
+        )
+        return {"request_id": request_id, "model_id": body.model_id}
+
+    @app.get(
+        "/api/v1/training_runs/{training_run_id}/checkpoints/{checkpoint_id:path}/external_weights_urls"
+    )
+    async def external_weights_urls(
+        training_run_id: str, checkpoint_id: str, request: Request
+    ) -> dict[str, object]:
+        store = external_weights_store()
+        if not checkpoint_id.startswith("external_weights/"):
+            raise ValueError("only external_weights checkpoints have download URLs")
+        path = f"tinker://{training_run_id}/{checkpoint_id}"
+        artifact = await control_plane.get_sampler_artifact(path)
+        files = await store.external_weights_files(artifact)
+        expires = time.time() + EXTERNAL_WEIGHTS_URL_TTL_S
+        if artifact.expires_at is not None:
+            expires = min(expires, artifact.expires_at)
+        base = str(request.base_url).rstrip("/") + EXTERNAL_WEIGHTS_FILES_PREFIX
+        claims = {"path": path, "expires": expires}
+        return {
+            "urls": {
+                name: base
+                + sign_download(signing_key, {**claims, "file": name, "size": size})
+                for name, size in files.items()
+            },
+            "expires": datetime.fromtimestamp(expires, UTC).isoformat(),
+        }
+
+    @app.get(EXTERNAL_WEIGHTS_FILES_PREFIX + "{token}")
+    async def external_weights_file(token: str) -> StreamingResponse:
+        store = external_weights_store()
+        claims = verify_download(signing_key, token, time.time())
+        artifact = await control_plane.get_sampler_artifact(claims["path"])
+        return StreamingResponse(
+            store.read_external_weights(artifact, claims["file"]),
+            media_type="application/octet-stream",
+            # Without an explicit encoding Modal's proxy compresses the body
+            # and drops Content-Length.
+            headers={
+                "Content-Length": str(claims["size"]),
+                "Content-Encoding": "identity",
+            },
+        )
 
     @app.post("/api/v1/forward_backward")
     async def forward_backward(request: Request) -> dict[str, str]:
