@@ -198,6 +198,34 @@ created by `save_state`) still needs to be restored and exported for sampling.
 The Tinker SDK interface is unchanged. Servers predating this storage format
 cannot reopen new named exports after a server downgrade.
 
+## Downloading LoRA weights
+
+Save a LoRA adapter with `save_weights_external`. You can then download it, or
+push it to the Hugging Face Hub, with the stock Tinker CLI. You need only the
+server URL and API key, not access to the deployment's Modal environment.
+
+```python
+saved = trainer.save_weights_external("final").result()
+print(saved.path)  # tinker://<run>/external_weights/final
+```
+
+```bash
+export TINKER_BASE_URL=<spindle url> TINKER_API_KEY=<api key>
+tinker checkpoint download tinker://<run>/external_weights/final
+tinker checkpoint push-hf tinker://<run>/external_weights/final --repo <org>/<name>
+```
+
+The download holds `adapter_model.safetensors` and `adapter_config.json` in
+Hugging Face PEFT format. In code, `rest_client.get_external_weights_urls(path)`
+returns one download URL per file. The URLs work without an API key and expire
+after an hour, so treat them like the key itself.
+
+Only LoRA models support external weights, and `age_encryption_recipients` is
+not supported. Call `save_weights_external` while the training client is open.
+The CLI cannot download a `sampler_weights` or `weights` path directly. If the
+server requires Modal proxy auth, the download URLs require it too, so the stock
+CLI cannot fetch them.
+
 ## Recommended configuration for eval jobs
 
 The defaults suit training loops. An eval sends one short batch, and any replica it starts takes a few minutes to load, so it arrives after the work is done and then sits idle. For eval-only configs:

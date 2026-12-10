@@ -93,6 +93,7 @@ class SamplerExportSubmissionRecord(DurableRecord):
     name: NonEmptyString | None = None
     sampling_session_seq_id: int | None = Field(default=None, ge=0)
     ttl_seconds: PositiveInteger | None = None
+    external: bool = False
     fingerprint: NonEmptyString
     created_at: Timestamp
 
