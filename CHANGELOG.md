@@ -35,6 +35,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ### Fixed
 
+- Kimi K2.6 and DeepSeek-V3.1 samplers return correct log-probabilities for tokens prefilled after a cached prefix. MLA prefill merged the cached prefix and the new tokens with base-2 log-sum-exp values read as natural logs, so those tokens got slightly wrong attention and long sequences scored too low. This happened on Kimi K2.6 in prefill batches over 8,192 tokens, and on DeepSeek-V3.1 after every prefix-cache hit. `kimi-k26-lora-32k`, `kimi-k26-lora-128k`, `deepseek-v31-lora-32k` and `deepseek-v31-lora-32k-b300` now use `sglang-v0.5.23-bd07e3b`.
 - `spindle deploy --refresh-trainer` now drains trainers still running the old trainer app, so new training runs start on the refreshed app even when the recipe is unchanged.
 - Rolling deploys now track trainer revisions by recipe settings rather than Modal image ID, so updating a recipe drains stale running trainers, cancels queued stale trainers immediately, and routes new training runs onto fresh trainers. Scaling `trainer_max_instances` keeps healthy running trainers in place.
 - Miles `score_centered` and `mis` losses reconstruct zigzag-sharded rollout log probabilities under all-gather context parallelism, and Miles clears loss masks on data-parallel and sequence-alignment padding tokens so DRO does not train on synthetic tokens.

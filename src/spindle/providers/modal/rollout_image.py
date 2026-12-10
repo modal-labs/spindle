@@ -107,3 +107,11 @@ image_06_3bcc277 = runtime_image_for(
     revision="3bcc277ad3483d667c553c72c22a1c8727248641",
     core_packages=CORE_SAMPLER_PACKAGES,
 ).add_local_python_source("spindle", ignore=ignore_config_source)
+
+# trtllm_mla merges chunked-prefix prefill with natural-log LSEs.
+image_07_bd07e3b = runtime_image_for(
+    image=SGLANG_IMAGE,
+    branch=SGLANG_BRANCH,
+    revision="bd07e3bfc48fa3dc13d86cd8513c67681f6fa3d5",
+    core_packages=CORE_SAMPLER_PACKAGES,
+).add_local_python_source("spindle", ignore=ignore_config_source)

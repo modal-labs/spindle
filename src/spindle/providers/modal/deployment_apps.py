@@ -142,6 +142,8 @@ SAMPLER_IMAGES = {
     # https://github.com/modal-projects/sglang/pull/110 NemotronH hybrid prefill CUDA graphs on SM100, opt-in as upstream (on top of #105)
     # https://github.com/modal-projects/sglang/pull/106 B200 Triton configs for the virtual-expert MoE LoRA stages
     "sglang-v0.5.23-3bcc277": rollout_image.image_06_3bcc277,
+    # https://github.com/modal-projects/sglang/pull/125 Merge trtllm_mla chunked-prefix prefill with natural-log LSEs
+    "sglang-v0.5.23-bd07e3b": rollout_image.image_07_bd07e3b,
 }
 # Used only by configs that leave trainer_image or inference_image empty.
 DEFAULT_IMAGES = {
