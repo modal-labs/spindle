@@ -2,7 +2,9 @@
 
 Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [semantic versioning](https://semver.org/). Before 1.0, a minor release (0.x.0) can change config defaults or deployment behavior; a patch release (0.x.y) only fixes bugs. Each release is tagged `vX.Y.Z` and published as a GitHub Release.
 
-## Unreleased
+## 0.1.12 - 2026-12-11
+
+This patch release fixes a context-parallel backward collective deadlock on `allgather_cp` Miles trainers when any CP rank holds zero response tokens, and switches `deepseek-v41-flash-lora-128k` to packed `thd` micro-batches.
 
 ### Changed
 
