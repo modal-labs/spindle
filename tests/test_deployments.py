@@ -250,14 +250,27 @@ def test_deepseek_v41_long_context_recipes_train_one_row_per_micro_batch(name):
 
 
 def test_deepseek_v41_128k_packs_thd_with_allgather_cp():
-    miles = MilesBackendConfig(
-        **resolved(recipe("deepseek-v41-flash-lora-128k")).trainer_settings["miles"]
-    )
+    row = resolved(recipe("deepseek-v41-flash-lora-128k"))
+    miles = MilesBackendConfig(**row.trainer_settings["miles"])
     assert miles.context_parallel_size == 2
     assert miles.max_tokens_per_gpu == 65536
     assert miles.dynamic_batch_size is True
     assert miles.cli_options["allgather_cp"] is True
     assert miles.cli_options["qkv_format"] == "thd"
+    assert row.recipe.inference_lora_routing == "affinity"
+    assert row.recipe.inference_target_concurrency == 64
+    assert row.recipe.inference_env["SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE"] == "0"
+    assert row.recipe.inference_env["SGLANG_DSV4_FP4_DEQUANT"] == "0"
+    sglang = row.inference_settings
+    assert (
+        sglang["tp_size"]
+        == sglang["ep_size"]
+        == row.recipe.inference_gpus_per_node
+        == 4
+    )
+    assert sglang["mem_fraction_static"] == 0.85
+    assert sglang["speculative_algorithm"] is None
+    assert sglang["speculative_dspark_block_size"] is None
 
 
 @pytest.mark.parametrize("context, tp", [("8k", 1), ("32k", 4), ("64k", 8)])
