@@ -8,6 +8,8 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 - `save_weights_external` saves a LoRA adapter as PEFT adapter files, and `get_external_weights_urls` returns signed download URLs for it. The stock `tinker checkpoint download` and `tinker checkpoint push-hf` commands work against Spindle for `external_weights` paths. See [Downloading LoRA weights](docs/deployment-configs.md#downloading-lora-weights).
 
+- Add `deepseek-v41-flash-lora-8k-b300`, a Blackwell 8K LoRA recipe for DeepSeek-V4.1-Flash that uses `sglang-v0.5.23-0c95f1a` with `triton_v2` SM100 FP8 dense LoRA decode.
+
 - Add Qwen4-35B-A3B text LoRA recipes for 16K, 32K, and 64K contexts, with DAPO and checkpoint-restore reference definitions.
 
 - Inkling-2-Small has a 64K attention/unembedding LoRA recipe with context-parallel FlashAttention on an eight-B300 trainer and a separate eight-B300 sampler.
@@ -27,6 +29,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ### Changed
 
+- Add `sglang-v0.5.23-0c95f1a` (SGLang v0.5.23 with automatic SM100 multi-LoRA decode in `triton_v2` and `lora_cutedsl`) and rebase `qwen35-9b-instruct-lora-16k-dp2`, `qwen35-9b-lora-{16k,16k-single,2k}`, `qwen36-35b-a3b-lora-32k`, `qwen38-27b-lora-{16k,16k-b200,64k,128k,256k}`, `glm53-flash-lora-64k`, `glm53-flash-lora-48k-b300`, and `qwen4-35b-a3b-lora-{16k,32k,64k}` (via `sglang-v0.5.23-0c95f1a-qwen4` with checkpoint FP4 K/V round-trip intact) onto it with native `cache_wait` routing preserved. Speculative-decoding, routed-expert-capture, and H200-only configs keep their existing `sglang-v0.5.23` image pins.
 - Qwen LoRA recipes that trained on `miles-v0.2.0-e814245` now train on `miles-v0.2.0-9e5c16c`, which skips adapter slots that have no tokens in a batch. On Qwen3-4B with one of 8 slots in use, a `forward_backward` at 2,048 tokens per GPU takes 0.53 s instead of 0.85 s. Log-probabilities and losses are unchanged, and checkpoints saved on `miles-v0.2.0-e814245` restore on the new image. The GPT-OSS, Kimi K3 and Nemotron-3 Nano recipes stay on `miles-v0.2.0-e814245`.
 
 ### Removed

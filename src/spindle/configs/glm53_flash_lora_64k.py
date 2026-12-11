@@ -6,7 +6,7 @@ from spindle.configuration import BaseConfig
 class Config(BaseConfig):
     name = "glm53-flash-lora-64k"
     trainer_image = "miles-v0.1.2-99e1ebe-glm53"
-    inference_image = "sglang-v0.5.23-c4182b2-glm53"
+    inference_image = "sglang-v0.5.23-0c95f1a"
     model = "zai-org/GLM-5.3-Flash"
     model_weights = "zai-org/GLM-5.3-Flash-BF16"
     max_context_length = 65552
@@ -99,7 +99,6 @@ class Config(BaseConfig):
     inference_min_replicas = 1
     inference_max_replicas = 4
     inference_startup_timeout_s = 3600
-    inference_env = {"SGLANG_ENABLE_LORA_CSGMV_SPLIT_K": "1"}
     sglang_cfg = {
         "tp_size": 8,
         "ep_size": 8,
@@ -109,7 +108,7 @@ class Config(BaseConfig):
         "dsa_decode_backend": "tilelang",
         "kv_cache_dtype": "bfloat16",
         "linear_attn_backend": "triton",
-        "moe_runner_backend": "triton",
+        "moe_runner_backend": "lora_cutedsl",
         "disable_shared_experts_fusion": True,
         "mem_fraction_static": 0.85,
         "max_running_requests": 64,
@@ -121,8 +120,8 @@ class Config(BaseConfig):
         "enable_multimodal": False,
         "enable_return_routed_experts": False,
         "disable_radix_cache": False,
-        "lora_backend": "csgmv",
-        "enable_lora_overlap_loading": True,
+        "lora_backend": "triton_v2",
+        "enable_lora_overlap_loading": False,
         "cuda_graph_max_bs_decode": 64,
         "model_loader_extra_config": {
             "enable_multithread_load": True,

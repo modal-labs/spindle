@@ -115,3 +115,14 @@ image_07_bd07e3b = runtime_image_for(
     revision="bd07e3bfc48fa3dc13d86cd8513c67681f6fa3d5",
     core_packages=CORE_SAMPLER_PACKAGES,
 ).add_local_python_source("spindle", ignore=ignore_config_source)
+
+# Automatic SM100 multi-LoRA decode in triton_v2 and lora_cutedsl (sglang#127) plus Qwen4 serving (sglang#120).
+runtime_image_08_0c95f1a = runtime_image_for(
+    image=SGLANG_IMAGE,
+    branch=SGLANG_BRANCH,
+    revision="0c95f1adecf9f06d77589b59bee9f5cbdcf08c39",
+    core_packages=CORE_SAMPLER_PACKAGES,
+)
+image_08_0c95f1a = runtime_image_08_0c95f1a.add_local_python_source(
+    "spindle", ignore=ignore_config_source
+)
