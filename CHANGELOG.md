@@ -2,6 +2,12 @@
 
 Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [semantic versioning](https://semver.org/). Before 1.0, a minor release (0.x.0) can change config defaults or deployment behavior; a patch release (0.x.y) only fixes bugs. Each release is tagged `vX.Y.Z` and published as a GitHub Release.
 
+## Unreleased
+
+### Changed
+
+- `deepseek-v41-flash-lora-128k` now serves rollouts on 4xB300 (`sglang-v0.5.23-0c95f1a`) with native NVFP4 experts, peer-sharded GPU Engram, TRT-LLM attention, breakable prefill CUDA graphs, HiCache (`hicache_ratio=0.75`), and Blackwell `triton_v2` multi-LoRA decode.
+
 ## 0.1.12 - 2026-12-11
 
 This patch release fixes a context-parallel backward collective deadlock on `allgather_cp` Miles trainers when any CP rank holds zero response tokens, and switches `deepseek-v41-flash-lora-128k` to packed `thd` micro-batches.
