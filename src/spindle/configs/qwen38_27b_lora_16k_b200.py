@@ -4,7 +4,7 @@ from spindle.configs.qwen38_27b_lora_16k import Config as Parent
 class Config(Parent):
     name = "qwen38-27b-lora-16k-b200"
     trainer_image = "miles-v0.2.0-9e5c16c"
-    inference_image = "sglang-v0.5.23-e003cf9"
+    inference_image = "sglang-v0.5.23-0c95f1a"
     inference_gpu = "B200"
     overrides = {
         "miles_cfg.megatron_to_hf_mode": "raw",

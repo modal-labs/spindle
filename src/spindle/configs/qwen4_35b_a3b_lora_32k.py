@@ -4,7 +4,7 @@ from spindle.configs.qwen36_35b_a3b_lora_32k import Config as Parent
 class Config(Parent):
     name = "qwen4-35b-a3b-lora-32k"
     trainer_image = "miles-v0.2.0-f700fd1-qwen4"
-    inference_image = "sglang-v0.5.23-461c0b0-qwen4"
+    inference_image = "sglang-v0.5.23-0c95f1a-qwen4"
     model = "Qwen/Qwen4-35B-A3B"
     weights_revision = "e45bb9529f2e6c3f4c2c91984926a3e1619f296d"
     trainer_gpu = "B300"

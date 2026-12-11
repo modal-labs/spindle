@@ -4,7 +4,7 @@ from spindle.configuration import BaseConfig
 class Config(BaseConfig):
     name = "qwen35-9b-lora-16k"
     trainer_image = "miles-v0.2.0-9e5c16c"
-    inference_image = "sglang-v0.5.23-e003cf9"
+    inference_image = "sglang-v0.5.23-0c95f1a"
     model = "Qwen/Qwen3.5-9B-Base"
     max_context_length = 16384
     trainer_gpu = "H100"
@@ -48,6 +48,7 @@ class Config(BaseConfig):
     inference_gpu = ["B200", "H200"]
     sglang_cfg = {
         "tp_size": 1,
+        "lora_backend": "triton_v2",
         "mem_fraction_static": 0.8,
         "max_running_requests": 128,
         "max_queued_requests": 128,

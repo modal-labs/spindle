@@ -123,6 +123,9 @@ TRAINER_IMAGES = {
     "megatron-2d1fa8d-fla06": megatron_fla_image,
 }
 SAMPLER_IMAGES = {
+    # https://github.com/modal-projects/sglang/pull/127 + #120 SM100 multi-LoRA decode and Qwen4 serving.
+    "sglang-v0.5.23-0c95f1a": rollout_image.image_08_0c95f1a,
+    "sglang-v0.5.23-0c95f1a-qwen4": qwen4_image.image_03_0c95f1a,
     # https://github.com/modal-projects/sglang/pull/120 Qwen4 gated QKV LoRA buffer dimensions.
     "sglang-v0.5.23-461c0b0-qwen4": qwen4_image.image_02_461c0b0,
     "sglang-inkling2-mini-4625c44": inkling2_mini_image.sampler_image,

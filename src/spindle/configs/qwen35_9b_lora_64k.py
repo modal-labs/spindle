@@ -14,6 +14,7 @@ class Config(Parent):
         "trainer_gpus_per_node": 8,
         "miles_cfg.tensor_model_parallel_size": 4,
         "miles_cfg.max_tokens_per_gpu": 65536,
+        "sglang_cfg.lora_backend": "csgmv",
         "sglang_cfg.max_running_requests": 32,
         "sglang_cfg.max_queued_requests": 8,
     }
