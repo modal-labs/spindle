@@ -4,6 +4,10 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ## Unreleased
 
+### Changed
+
+- `deepseek-v41-flash-lora-128k` now trains with `qkv_format="thd"` and dynamic batch packing (`max_tokens_per_gpu=65536`, `131,072` tokens across `CP=2`) instead of one `bshd` row per micro-batch.
+
 ### Fixed
 
 - Context-parallel Miles trainers using `allgather_cp` (such as `deepseek-v41-flash-lora-128k`) no longer deadlock during backward when a CP rank holds zero response tokens in a micro-batch (for example on odd batches padded with a 2-token `pad_slot_rows` row or short-response datums).

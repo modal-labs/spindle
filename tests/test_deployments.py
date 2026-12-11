@@ -240,7 +240,6 @@ def test_deepseek_v41_lora_32k_recipes_keep_tensor_parallelism(name, tp):
     [
         "deepseek-v41-flash-lora-64k",
         "deepseek-v41-flash-1017-lora-64k",
-        "deepseek-v41-flash-lora-128k",
     ],
 )
 def test_deepseek_v41_long_context_recipes_train_one_row_per_micro_batch(name):
@@ -248,6 +247,17 @@ def test_deepseek_v41_long_context_recipes_train_one_row_per_micro_batch(name):
     arguments = miles.miles_arguments()
     assert arguments[arguments.index("--micro-batch-size") + 1] == "1"
     assert miles.cli_options["qkv_format"] == "bshd"
+
+
+def test_deepseek_v41_128k_packs_thd_with_allgather_cp():
+    miles = MilesBackendConfig(
+        **resolved(recipe("deepseek-v41-flash-lora-128k")).trainer_settings["miles"]
+    )
+    assert miles.context_parallel_size == 2
+    assert miles.max_tokens_per_gpu == 65536
+    assert miles.dynamic_batch_size is True
+    assert miles.cli_options["allgather_cp"] is True
+    assert miles.cli_options["qkv_format"] == "thd"
 
 
 @pytest.mark.parametrize("context, tp", [("8k", 1), ("32k", 4), ("64k", 8)])

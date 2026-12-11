@@ -11,9 +11,10 @@ class Config(Parent):
     trainer_gpu = "B300"
     overrides = {
         "miles_cfg.context_parallel_size": 2,
+        "miles_cfg.max_tokens_per_gpu": 65536,
         "miles_cfg.cli_options.allgather_cp": True,
-        "miles_cfg.dynamic_batch_size": False,
-        "miles_cfg.cli_options.qkv_format": "bshd",
+        "miles_cfg.dynamic_batch_size": True,
+        "miles_cfg.cli_options.qkv_format": "thd",
         "sglang_cfg.mem_fraction_static": 0.85,
     }
 

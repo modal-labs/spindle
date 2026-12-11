@@ -714,8 +714,8 @@ def _configure_actor_spec(train_specs) -> None:
 
 
 def _allow_allgather_cp_bshd_multi_lora(lora_arguments) -> None:
-    """Miles rejects multi-LoRA with all-gather CP. With bshd rows the actor's
-    allgather_cp_lora patch counts each adapter's tokens, so skip that check."""
+    """Miles rejects multi-LoRA with all-gather CP. The actor's allgather_cp_lora
+    patch counts each adapter's local tokens for both bshd and thd, so skip that check."""
     original = lora_arguments.validate_multi_lora_args
     if getattr(original, "__spindle_allows_allgather_bshd__", False):
         return
@@ -723,7 +723,7 @@ def _allow_allgather_cp_bshd_multi_lora(lora_arguments) -> None:
     @wraps(original)
     def validate(args) -> None:
         allgather_cp = getattr(args, "allgather_cp", False)
-        if not (allgather_cp and getattr(args, "qkv_format", "thd") == "bshd"):
+        if not (allgather_cp and getattr(args, "qkv_format", "thd") in {"bshd", "thd"}):
             return original(args)
         args.allgather_cp = False
         try:

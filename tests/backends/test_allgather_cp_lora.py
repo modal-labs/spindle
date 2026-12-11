@@ -35,6 +35,31 @@ def test_a_bshd_row_counts_its_local_chunk_for_its_adapter():
     assert "adapter_token_counts" not in batch
 
 
+def test_thd_packed_batch_counts_per_cp_rank_adapter_tokens(monkeypatch) -> None:
+    # Two packed sequences (slot 0: 10 tokens, slot 1: 5 tokens) + 1 trailing pad token = 16 global tokens across CP=2.
+    class PackedRow:
+        rollout_data = {"n_adapters": 3}
+
+        def get_next(self, keys):
+            return {
+                "tokens": torch.zeros(1, 8),
+                "cu_seqlens_host": (0, 10, 15, 16),
+                "adapter_slots": [0, 1],
+            }
+
+    model = SimpleNamespace(get_batch=get_batch)
+    allgather_cp_lora.install(model)
+
+    monkeypatch.setattr(allgather_cp_lora, "_cp_rank", lambda: 0)
+    rank0 = model.get_batch(PackedRow(), ["tokens"], None, "thd", allgather_cp=True)
+    assert rank0["adapter_token_counts"].tolist() == [8, 0, 0]
+
+    monkeypatch.setattr(allgather_cp_lora, "_cp_rank", lambda: 1)
+    rank1 = model.get_batch(PackedRow(), ["tokens"], None, "thd", allgather_cp=True)
+    # Rank 1 owns global [8, 16): 2 tokens of slot 0, 5 tokens of slot 1, + 1 trailing pad token attributed to last slot.
+    assert rank1["adapter_token_counts"].tolist() == [2, 6, 0]
+
+
 def _make_stub_tinker_losses():
     def _gather_per_datum_outputs(args, batch, log_probs, per_datum_losses):
         return []
