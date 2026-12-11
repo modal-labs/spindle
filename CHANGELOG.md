@@ -2,6 +2,16 @@
 
 Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [semantic versioning](https://semver.org/). Before 1.0, a minor release (0.x.0) can change config defaults or deployment behavior; a patch release (0.x.y) only fixes bugs. Each release is tagged `vX.Y.Z` and published as a GitHub Release.
 
+## Unreleased
+
+### Changed
+
+- `deepseek-v41-flash-lora-128k` now trains with `qkv_format="thd"` and dynamic batch packing (`max_tokens_per_gpu=65536`, `131,072` tokens across `CP=2`) instead of one `bshd` row per micro-batch.
+
+### Fixed
+
+- Context-parallel Miles trainers using `allgather_cp` (such as `deepseek-v41-flash-lora-128k`) no longer deadlock during backward when a CP rank holds zero response tokens in a micro-batch (for example on odd batches padded with a 2-token `pad_slot_rows` row or short-response datums).
+
 ## 0.1.11 - 2026-12-10
 
 This release adds LoRA recipes for Inkling-2-Small (8K and 64K), Inkling-2-Mini (8K, 128K, and 256K), Qwen4-35B-A3B (16K, 32K, and 64K), and DeepSeek-V4.1-Flash (8K Blackwell), and introduces the unified `sglang-v0.5.23-0c95f1a` (`-qwen4`) sampler images with Blackwell SM100 multi-LoRA decode kernels and native `cache_wait` routing preserved. It also adds `save_weights_external` PEFT exports, server-side stability info capture, asynchronous Miles v0.2.0 checkpoint persistence, faster empty-slot Qwen training, parallel LoRA sampler cold starts, and the Kimi K2.6 / DeepSeek-V3.1 prefix-cached MLA logprob fix.

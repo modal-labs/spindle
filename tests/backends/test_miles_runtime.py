@@ -408,9 +408,14 @@ def test_context_parallel_guard_rejects_full_length_advantage_estimators(
 
 @pytest.mark.parametrize(
     "allgather_cp, qkv_format, seen",
-    [(True, "bshd", [False]), (True, "thd", [True]), (False, "bshd", [False])],
+    [
+        (True, "bshd", [False]),
+        (True, "thd", [False]),
+        (True, "sbhd", [True]),
+        (False, "bshd", [False]),
+    ],
 )
-def test_allgather_cp_guard_is_skipped_only_for_bshd(allgather_cp, qkv_format, seen):
+def test_allgather_cp_guard_is_skipped_for_bshd_and_thd(allgather_cp, qkv_format, seen):
     checked = []
     lora_arguments = SimpleNamespace(
         validate_multi_lora_args=lambda args: checked.append(args.allgather_cp)
