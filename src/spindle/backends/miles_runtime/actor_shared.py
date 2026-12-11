@@ -21,7 +21,7 @@ from spindle.backends.fla_kernels import (
 from spindle.patching import same_signature
 from spindle.startup_timing import timeline
 
-from . import out_of_memory
+from . import allgather_cp_lora, out_of_memory
 from .profiling import RankProfiler, TorchProfileConfig
 from .replay import install_replay_hooks
 from .replay_data import install_distribution_sharding
@@ -50,6 +50,7 @@ def install_replay_patches(
         manager=routing_replay_manager,
     )
     install_losses(tinker_losses, logit_processors)
+    allgather_cp_lora.install_empty_rank_loss_fix(tinker_losses)
     install_distribution_sharding(train_data_conversion)
     out_of_memory.install(megatron_model=megatron_model, lora_model=lora_model)
 

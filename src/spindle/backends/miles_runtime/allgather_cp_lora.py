@@ -5,6 +5,8 @@ so the row's adapter gets that chunk's length in tokens.
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 
 
@@ -52,3 +54,32 @@ def install(megatron_model) -> None:
 
     get_batch.__spindle_allgather_cp_lora__ = True
     megatron_model.get_batch = get_batch
+
+
+def install_empty_rank_loss_fix(tinker_losses: Any) -> None:
+    """Keep empty CP ranks' log_probs attached to backward so allgather_cp all-reduce never deadlocks."""
+    original = getattr(tinker_losses, "_sum_loss_and_outputs", None)
+    if original is None or getattr(original, "__spindle_allgather_cp_loss__", False):
+        return
+    # Miles v0.1.1 uses a 4-arg _sum_loss_and_outputs without CP logprob gathering.
+    if not hasattr(tinker_losses, "_gather_per_datum_outputs"):
+        return
+
+    def _sum_loss_and_outputs(
+        args: Any,
+        batch: Any,
+        logits: torch.Tensor,
+        log_probs: list[torch.Tensor],
+        per_datum_losses: list[torch.Tensor],
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        loss, outputs = original(args, batch, logits, log_probs, per_datum_losses)
+        if log_probs and not any(log_prob.numel() for log_prob in log_probs):
+            # Keep both logits (from original) and log_probs (allgather_cp all-reduce) in backward.
+            loss = sum(
+                (log_prob.sum(dtype=torch.float32) * 0.0 for log_prob in log_probs),
+                loss,
+            )
+        return loss, outputs
+
+    _sum_loss_and_outputs.__spindle_allgather_cp_loss__ = True  # type: ignore[attr-defined]
+    tinker_losses._sum_loss_and_outputs = _sum_loss_and_outputs
