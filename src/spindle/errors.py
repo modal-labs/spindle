@@ -42,3 +42,7 @@ class BackendFailed(RuntimeError):
 
 class TrainerOutOfMemory(RuntimeError):
     """A training call ran out of GPU memory; the trainer skipped it and keeps serving."""
+
+
+class RequestRejected(ValueError):
+    """The backend refused a request before changing any state."""

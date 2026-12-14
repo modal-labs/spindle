@@ -16,12 +16,7 @@ _MEDIA_TOKEN_KEYS = ("image_token_id", "video_token_id", "audio_token_id")
 
 
 class TokenSpaceImages:
-    """Expands image placeholders with the processor the trainer ranks use.
-
-    The trainer cannot recover from an image it fails to process, so every
-    image is decoded and expanded here first and a bad one fails only its
-    own request.
-    """
+    """Expands image placeholders with the processor the trainer ranks use."""
 
     def __init__(
         self, args: Namespace, call: Callable[[Coroutine[Any, Any, Any]], Any]
@@ -76,8 +71,8 @@ class TokenSpaceImages:
                 image_device="cpu",
                 package_output=_expanded_prompt,
             )
-        except ValueError as error:
-            return error
+        except Exception as error:  # noqa: BLE001 - the trainer would fail on it too
+            return ValueError(str(error))
 
 
 def _expanded_prompt(output: Mapping[str, Any]) -> ExpandedPrompt:

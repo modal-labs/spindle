@@ -18,7 +18,7 @@ from stitch.types import VersionRef
 from tinker import AdamParams, ForwardBackwardOutput, OptimStepResponse
 
 from spindle.engine.spmd import DistributedExecutor
-from spindle.errors import BackendFailed
+from spindle.errors import BackendFailed, RequestRejected
 from spindle.inference.bulletin import SnapshotBulletin
 from spindle.providers.modal.checkpoint_storage import RETIRING_PREFIX, STAGING_PREFIX
 from spindle.startup_timing import BACKEND_COMPONENT, timeline
@@ -190,12 +190,15 @@ class MilesCommandBackend(Backend):
         ):
             self._stop_profiling()
         with self._timer.phase("prepare_batch", step, model_id=batch.items[0].model_id):
-            prepared = prepare_batch(
-                batch,
-                self.job_to_slot,
-                sequence_alignment=self.config.sequence_alignment,
-                images=self.runtime.images,
-            )
+            try:
+                prepared = prepare_batch(
+                    batch,
+                    self.job_to_slot,
+                    sequence_alignment=self.config.sequence_alignment,
+                    images=self.runtime.images,
+                )
+            except ValueError as exc:
+                raise RequestRejected(str(exc)) from exc
             rows = [row for _, row in prepared.slot_rows]
             if any("routed_experts" in row for row in rows):
                 if not all("routed_experts" in row for row in rows):

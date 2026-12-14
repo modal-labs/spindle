@@ -2,7 +2,7 @@ import asyncio
 import importlib.util
 import sys
 import types
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,7 +13,13 @@ from tinker import Datum, ModelInput, TensorData
 
 from spindle.backends import ForwardBatch, ForwardItem
 from spindle.backends.miles_runtime import runtime as miles_runtime
-from spindle.backends.miles_runtime.data import pad_slot_rows, prepare_batch
+from spindle.backends.miles_runtime.data import (
+    ExpandedPrompt,
+    ImagePrompt,
+    pad_slot_rows,
+    prepare_batch,
+)
+from spindle.backends.miles_runtime.token_space_images import TokenSpaceImages
 from spindle.backends.miles_runtime.runtime import (
     MilesRuntime,
     _allow_allgather_cp_bshd_multi_lora,
@@ -574,6 +580,45 @@ def test_image_rows_reach_miles_expanded_with_their_media(
         None,
     ]
     assert all(IMAGE_TOKEN not in tokens for tokens in sent["tokens"][2:])
+
+
+def test_an_image_the_processor_cannot_handle_fails_only_its_own_prompt() -> None:
+    class Processor:
+        async def process(
+            self,
+            *,
+            image_data: list[str],
+            input_ids: list[int],
+            image_device: str,
+            package_output: Callable[[dict], ExpandedPrompt],
+        ) -> ExpandedPrompt:
+            if image_data == ["corrupt"]:
+                raise ValueError("Could not decode image")
+            if image_data == ["oversized"]:
+                raise RuntimeError("Image size exceeds limit")
+            return package_output(
+                {
+                    "input_ids": torch.tensor([[7, IMAGE_TOKEN, IMAGE_TOKEN, 8]]),
+                    "mm_spans": [[(1, 3)]],
+                }
+            )
+
+    images = object.__new__(TokenSpaceImages)
+    images._processor = Processor()
+    images._call = asyncio.run
+
+    expanded, corrupt, oversized = images.expand(
+        [
+            ImagePrompt([7, IMAGE_TOKEN, 8], ["ok"]),
+            ImagePrompt([IMAGE_TOKEN], ["corrupt"]),
+            ImagePrompt([IMAGE_TOKEN], ["oversized"]),
+        ]
+    )
+
+    assert expanded.tokens.tolist() == [7, IMAGE_TOKEN, IMAGE_TOKEN, 8]
+    assert expanded.image_token_counts == (2,)
+    assert str(corrupt) == "Could not decode image"
+    assert isinstance(oversized, ValueError) and "exceeds limit" in str(oversized)
 
 
 @pytest.mark.parametrize(

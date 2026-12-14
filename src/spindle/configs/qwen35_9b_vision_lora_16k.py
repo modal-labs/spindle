@@ -7,8 +7,6 @@ class Config(Parent):
     inference_image = "sglang-v0.5.23-0c95f1a"
     model = "Qwen/Qwen3.5-9B"
     overrides = {
-        "miles_cfg.megatron_to_hf_mode": "raw",
-        "miles_cfg.lora_type": "canonical_lora",
         "miles_cfg.cli_options.custom_model_provider_path": (
             "miles_plugins.models.qwen3_5.qwen3_5_mm_model_provider"
         ),

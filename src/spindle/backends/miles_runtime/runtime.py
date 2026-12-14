@@ -21,7 +21,7 @@ import torch
 
 from spindle.backends.miles_arguments import defer_config_overrides
 from spindle.backends.miles_config import MilesBackendConfig
-from spindle.errors import BackendFailed, TrainerOutOfMemory
+from spindle.errors import BackendFailed, RequestRejected, TrainerOutOfMemory
 from spindle.startup_timing import BACKEND_COMPONENT, timeline
 
 from . import nemotron_h_omni
@@ -393,7 +393,7 @@ class MilesRuntime:
             self._failure = exc
             raise BackendFailed(f"Miles trainer failed: {exc}") from exc
         if refused is not None:
-            raise ValueError(refused)
+            raise RequestRejected(refused)
         if out_of_memory:
             raise TrainerOutOfMemory(
                 "The trainer ran out of GPU memory on this batch and skipped it. "
@@ -521,7 +521,9 @@ class MilesRuntime:
         if self._v020 is not None:
             self._bridge = self._v020.AdapterBridge(self._bridge, args)
         if getattr(args, "multimodal_token_space_processing", False):
-            self.images = await asyncio.to_thread(TokenSpaceImages, args, self._call)
+            self.images = await asyncio.to_thread(
+                TokenSpaceImages, args, self._run_best_effort
+            )
         startup.mark("miles_backend_ready")
 
     async def _close(self) -> None:

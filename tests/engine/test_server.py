@@ -7,6 +7,7 @@ from spindle.engine import Engine, FutureStatus, OperationKind
 from spindle.errors import (
     EngineSaturated,
     RecordNotFound,
+    RequestRejected,
     SequenceConflict,
     TrainerOutOfMemory,
 )
@@ -774,6 +775,7 @@ def test_failed_forward_batch_retries_each_forward_alone() -> None:
     [
         # Each request reruns alone, before the neighbour's next optim_step.
         (TrainerOutOfMemory, FutureStatus.COMPLETE, [("model-a",), ("model-b",)]),
+        (RequestRejected, FutureStatus.COMPLETE, [("model-a",), ("model-b",)]),
         # Other failures may have changed state, so nothing reruns.
         (RuntimeError, FutureStatus.FAILED, []),
     ],
