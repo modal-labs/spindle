@@ -4,10 +4,21 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ## Unreleased
 
+## 0.1.13 - 2026-12-14
+
+This release adds a 64K LoRA recipe for DeepSeek-V4.1-Flash-1214, moves the `deepseek-v41-flash-lora-128k` sampler to 4xB300, and fixes score-centering and router-replay `forward_backward` calls that timed out while waiting to fetch sampler captures.
+
+### Added
+
+- `deepseek-v41-flash-1214-lora-64k`: DeepSeek-V4.1-Flash-1214 LoRA with 64K context. Like `deepseek-v41-flash-1017-lora-64k`, it trains on B300 or B200. Its sampler also runs on B300 or B200 only, serving the routed experts in native MXFP4, which makes a 64K sample about 40% faster.
+
 ### Changed
 
 - `deepseek-v41-flash-lora-128k` now serves rollouts on 4xB300 (`sglang-v0.5.23-0c95f1a`) with native NVFP4 experts, peer-sharded GPU Engram, TRT-LLM attention, breakable prefill CUDA graphs, HiCache (`hicache_ratio=0.75`), and Blackwell `triton_v2` multi-LoRA decode.
 
+### Fixed
+
+- Score centering and router replay no longer fail `forward_backward` with `capture_fetch ... TimeoutError` under large long-context batches. The 60 s timeout now applies to each capture read once it starts, not to time spent waiting in the queue.
 
 ## 0.1.12 - 2026-12-11
 
