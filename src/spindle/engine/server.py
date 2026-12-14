@@ -166,7 +166,7 @@ class Engine:
         supported_captures: frozenset[str] = ALL_CAPTURES,
         auto_apply_mask: bool = True,
         max_capture_concurrency: int = 16,
-        capture_fetch_timeout_s: float = 60.0,
+        capture_fetch_timeout_s: float = 600.0,
     ) -> None:
         if checkpoint_persistence_concurrency < 1:
             raise ValueError("checkpoint_persistence_concurrency must be positive")
