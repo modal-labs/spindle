@@ -593,7 +593,10 @@ def test_an_image_the_processor_cannot_handle_fails_only_its_own_prompt() -> Non
             package_output: Callable[[dict], ExpandedPrompt],
         ) -> ExpandedPrompt:
             if image_data == ["corrupt"]:
-                raise ValueError("Could not decode image")
+                raise ValueError(
+                    "Error while loading data data:image/png;base64,bm90IGFu...: "
+                    "Could not decode image"
+                )
             if image_data == ["oversized"]:
                 raise RuntimeError("Image size exceeds limit")
             return package_output(
@@ -617,7 +620,7 @@ def test_an_image_the_processor_cannot_handle_fails_only_its_own_prompt() -> Non
 
     assert expanded.tokens.tolist() == [7, IMAGE_TOKEN, IMAGE_TOKEN, 8]
     assert expanded.image_token_counts == (2,)
-    assert str(corrupt) == "Could not decode image"
+    assert str(corrupt) == "Error while loading data <image>: Could not decode image"
     assert isinstance(oversized, ValueError) and "exceeds limit" in str(oversized)
 
 
