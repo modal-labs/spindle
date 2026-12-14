@@ -21,7 +21,7 @@ import torch
 
 from spindle.backends.miles_arguments import defer_config_overrides
 from spindle.backends.miles_config import MilesBackendConfig
-from spindle.errors import BackendFailed, TrainerOutOfMemory
+from spindle.errors import BackendFailed, RequestRejected, TrainerOutOfMemory
 from spindle.startup_timing import BACKEND_COMPONENT, timeline
 
 from . import nemotron_h_omni
@@ -195,24 +195,27 @@ class MilesRuntime:
     ) -> list[dict[str, Any]]:
         args = getattr(self, "_args", None)
         vocab_size = getattr(args, "vocab_size", None)
-        validate_row_limits(
-            slot_rows,
-            vocab_size=vocab_size,
-            max_tokens=getattr(args, "seq_length", None),
-        )
-        validate_score_centering_runtime(
-            loss_fn,
-            loss_fn_config,
-            vocab_size=vocab_size,
-        )
-        if any("routed_experts" in row for _, row in slot_rows):
-            validate_routed_experts(
+        try:
+            validate_row_limits(
                 slot_rows,
-                num_layers=self._args.num_layers,
-                num_experts=self._args.num_experts,
-                topk=self._args.moe_router_topk,
-                moe_layer_freq=getattr(self._args, "moe_layer_freq", 1),
+                vocab_size=vocab_size,
+                max_tokens=getattr(args, "seq_length", None),
             )
+            validate_score_centering_runtime(
+                loss_fn,
+                loss_fn_config,
+                vocab_size=vocab_size,
+            )
+            if any("routed_experts" in row for _, row in slot_rows):
+                validate_routed_experts(
+                    slot_rows,
+                    num_layers=self._args.num_layers,
+                    num_experts=self._args.num_experts,
+                    topk=self._args.moe_router_topk,
+                    moe_layer_freq=getattr(self._args, "moe_layer_freq", 1),
+                )
+        except ValueError as exc:
+            raise RequestRejected(str(exc)) from exc
         unit_id = next(self._unit_ids)
         method = (
             self._bridge.forward_only if forward_only else self._bridge.forward_backward

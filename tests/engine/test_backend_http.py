@@ -13,7 +13,7 @@ from spindle.engine import Engine, FutureStatus, backend_http
 from spindle.engine.api import Command, OperationKind
 from spindle.engine.backend_http import HttpBackendClient, create_backend_app
 from spindle.engine.operations import parse_operation_payload
-from spindle.errors import TrainerOutOfMemory
+from spindle.errors import RequestRejected, TrainerOutOfMemory
 from tests.support import EchoExecutor
 
 MODEL_SPEC = {"base_model": "test/model", "parameterization": "full"}
@@ -79,7 +79,7 @@ def test_engine_runs_operations_over_backend_http() -> None:
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("error", [RuntimeError, TrainerOutOfMemory])
+@pytest.mark.parametrize("error", [RuntimeError, TrainerOutOfMemory, RequestRejected])
 def test_backend_errors_cross_http(error) -> None:
     async def run() -> None:
         class FailingExecutor(EchoExecutor):

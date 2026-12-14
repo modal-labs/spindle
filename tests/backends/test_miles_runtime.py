@@ -25,7 +25,7 @@ from spindle.backends.miles_runtime.runtime import (
     _require_cluster_nodes,
     _worker_env,
 )
-from spindle.errors import BackendFailed
+from spindle.errors import BackendFailed, RequestRejected
 
 
 def test_worker_env_carries_volume_names_to_other_nodes(monkeypatch):
@@ -209,6 +209,29 @@ def test_refused_request_fails_only_itself(result):
     with pytest.raises(ValueError, match="expert targets differ"):
         runtime._run(refuse())
     assert runtime._failure is None
+
+
+@pytest.mark.parametrize(
+    ("row", "message"),
+    [
+        (
+            {"tokens": np.arange(11), "target_len": 10},
+            "trains at most 4 per datum",
+        ),
+        (
+            {"tokens": np.array([1, 2, 500]), "target_len": 2},
+            "below the model's vocabulary size",
+        ),
+    ],
+)
+def test_datum_over_a_trainer_limit_is_rejected_before_dispatch(row, message):
+    runtime = MilesRuntime.__new__(MilesRuntime)
+    runtime._args = SimpleNamespace(seq_length=4, vocab_size=100)
+
+    with pytest.raises(RequestRejected, match=message):
+        runtime.forward_backward(
+            ((0, row),), loss_fn="cross_entropy", loss_fn_config={}, forward_only=False
+        )
 
 
 def test_refusal_mixed_with_a_crash_invalidates_runtime():
