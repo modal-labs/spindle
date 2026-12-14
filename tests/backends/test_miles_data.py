@@ -106,7 +106,9 @@ def cross_entropy(*data: Datum) -> ForwardBatch:
         (
             image_datum(
                 text(1),
-                ImageAssetPointerChunk(format="png", location="tinker://image"),
+                ImageAssetPointerChunk.model_construct(
+                    format="png", location="tinker://image"
+                ),
                 targets=[0, 2],
             ),
             FakeImages(),
