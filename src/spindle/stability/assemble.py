@@ -16,6 +16,7 @@ from tinker.types.provenance_spans import PromptProvenanceSpan, SampledProvenanc
 from spindle.tensor_data import ArrayTensorData
 
 from .codec import RECORDED_FIELDS, CapturedSequence
+from .store import gather_or_cancel
 from .store import CaptureStore
 
 ProvenanceSpan = PromptProvenanceSpan | SampledProvenanceSpan
@@ -108,7 +109,7 @@ async def fetch_and_assemble_payload(
             "cannot resolve stability info without a session_id on the training model"
         )
     wanted = fields_to_fetch(str(payload.loss_fn), supported_captures)
-    fetched = await asyncio.gather(
+    fetched = await gather_or_cancel(
         *(
             store.read_sequence(session_id, seq_id, fields=wanted)
             for seq_id in sequence_ids
