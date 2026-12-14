@@ -46,6 +46,7 @@ from .operations import (
 )
 from .training_transport import encode_payload
 
+SLOW_CAPTURE_FETCH_S = 60.0
 PERSISTED_OPERATIONS = {
     OperationKind.SAVE_WEIGHTS,
     OperationKind.SAVE_WEIGHTS_FOR_SAMPLER,
@@ -517,12 +518,21 @@ class Engine:
                 self._capture_sem,
                 asyncio.timeout(self.capture_fetch_timeout_s),
             ):
+                started = time.monotonic()
                 enriched = await fetch_and_assemble_payload(
                     operation.payload,
                     store=self.capture_store,
                     session_id=session_id,
                     supported_captures=self.supported_captures,
                     auto_apply_mask=self.auto_apply_mask,
+                )
+            elapsed = time.monotonic() - started
+            if elapsed > SLOW_CAPTURE_FETCH_S:
+                logging.getLogger(__name__).warning(
+                    "capture fetch for %s took %.0fs (%d sequences)",
+                    operation.request_id,
+                    elapsed,
+                    len(payload_sequence_ids(operation.payload)),
                 )
             encoded = await asyncio.to_thread(encode_payload, enriched)
             resolved = Operation(
