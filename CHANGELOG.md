@@ -8,6 +8,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 - `deepseek-v41-flash-lora-128k` now serves rollouts on 4xB300 (`sglang-v0.5.23-0c95f1a`) with native NVFP4 experts, peer-sharded GPU Engram, TRT-LLM attention, breakable prefill CUDA graphs, HiCache (`hicache_ratio=0.75`), and Blackwell `triton_v2` multi-LoRA decode.
 
+
 ## 0.1.12 - 2026-12-11
 
 This patch release fixes a context-parallel backward collective deadlock on `allgather_cp` Miles trainers when any CP rank holds zero response tokens, and switches `deepseek-v41-flash-lora-128k` to packed `thd` micro-batches.

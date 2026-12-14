@@ -240,6 +240,7 @@ def test_deepseek_v41_lora_32k_recipes_keep_tensor_parallelism(name, tp):
     [
         "deepseek-v41-flash-lora-64k",
         "deepseek-v41-flash-1017-lora-64k",
+        "deepseek-v41-flash-1214-lora-64k",
     ],
 )
 def test_deepseek_v41_long_context_recipes_train_one_row_per_micro_batch(name):

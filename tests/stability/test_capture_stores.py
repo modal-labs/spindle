@@ -189,6 +189,42 @@ def test_modal_dict_expire_before_keeps_session_dict_alive() -> None:
     asyncio.run(scenario())
 
 
+def test_modal_dict_call_timeout_ignores_queueing_but_catches_stalls() -> None:
+    dicts: dict[str, _FakeModalDict] = {}
+    store = ModalDictCaptureStore(
+        app_id="ap-test",
+        max_concurrency=1,
+        call_timeout_s=0.2,
+        clock=lambda: 1000.0,
+        dict_factory=lambda name: dicts.setdefault(name, _FakeModalDict(name)),
+    )
+
+    async def scenario() -> None:
+        ids = [f"req-{i}:0" for i in range(4)]
+        for sequence_id in ids:
+            await store.write_sequence(_make_sequence("sess", sequence_id))
+        (handle,) = dicts.values()
+        fast_get = handle.get.aio
+
+        async def slow_get(key: str) -> object | None:
+            await asyncio.sleep(0.05)
+            return await fast_get(key)
+
+        handle.get = SimpleNamespace(aio=slow_get)
+        reads = await asyncio.gather(*(store.read_sequence("sess", i) for i in ids))
+        assert all(read is not None for read in reads)
+
+        async def stalled_get(key: str) -> object | None:
+            await asyncio.Event().wait()
+
+        handle.get = SimpleNamespace(aio=stalled_get)
+        with pytest.raises(TimeoutError):
+            await store.read_sequence("sess", ids[0])
+        assert asyncio.all_tasks() == {asyncio.current_task()}
+
+    asyncio.run(scenario())
+
+
 def test_retry_attempt_id_prevents_chunk_mixing() -> None:
     dicts: dict[str, _FakeModalDict] = {}
     store = ModalDictCaptureStore(
