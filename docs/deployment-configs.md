@@ -134,6 +134,35 @@ class Config(Parent):
 config = Config()
 ```
 
+## Image inputs
+
+`qwen35-9b-vision-lora-16k` trains LoRA adapters on prompts that contain images. It loads `Qwen/Qwen3.5-9B` with its vision tower. The tower stays frozen, and adapters attach to the language model only.
+
+Send each image as an `ImageChunk` with PNG or JPEG bytes, placed between the model's `<|vision_start|>` and `<|vision_end|>` tokens:
+
+```python
+from tinker.types import EncodedTextChunk, ImageChunk, ModelInput
+
+model_input = ModelInput(
+    chunks=[
+        EncodedTextChunk(tokens=tokens_up_to_vision_start),
+        ImageChunk(data=png_bytes, format="png"),
+        EncodedTextChunk(tokens=tokens_from_vision_end),
+    ]
+)
+```
+
+- An image takes one input position per image token. The trainer computes the count from the image size with the model's image processor.
+- `target_tokens` and `weights` need an entry for every image position. Set those weights to 0.
+- `expected_tokens` is optional. If it is set and differs from the trainer's count, the request fails with both numbers.
+- Text chunks cannot contain the model's image, video or audio placeholder tokens.
+- A request with an image the trainer cannot decode fails by itself. Other clients on the same trainer keep training.
+- Image positions count toward `max_context_length`.
+
+Sampling does not accept image inputs. Every other bundled config rejects image chunks.
+
+To accept images on your own Qwen3.5 LoRA config, use `miles-v0.2.0-9e5c16c` with `megatron_to_hf_mode = "raw"` and add the three `miles_cfg.cli_options` overrides from the [vision recipe](../src/spindle/configs/qwen35_9b_vision_lora_16k.py).
+
 ## Spec decoding
 
 We have certain configs with speculative decoding using public DFlash checkpoints, which we finds increases rollout tps by 2-3x depending on workload. Note that this throughput gain is dependent on accept length which can differ based on your training domain, # of steps in RL, and sampling params. 

@@ -33,6 +33,7 @@ from .replay_data import (
     validate_row_limits,
 )
 from .score_centering import validate_score_centering_runtime
+from .token_space_images import TokenSpaceImages
 from .volumes import checkpoint_volume_path, sync_checkpoint_volume
 
 # CPU-side data helpers can be imported without the optional GPU runtime.
@@ -146,6 +147,7 @@ class MilesRuntime:
         self._trainer = None
         self._worker_manager = None
         self._bridge = None
+        self.images: TokenSpaceImages | None = None
         self._owns_ray = False
         self._owns_object_store = False
         self._unit_ids = count(1)
@@ -518,6 +520,8 @@ class MilesRuntime:
         self._bridge = _array_bridge(self._trainer, native=self._v020 is not None)
         if self._v020 is not None:
             self._bridge = self._v020.AdapterBridge(self._bridge, args)
+        if getattr(args, "multimodal_token_space_processing", False):
+            self.images = await asyncio.to_thread(TokenSpaceImages, args, self._call)
         startup.mark("miles_backend_ready")
 
     async def _close(self) -> None:
@@ -589,6 +593,10 @@ def _array_bridge(trainer, *, native=False):
                     ]
             train_data["loss_fn"] = loss_fn
             train_data["loss_fn_config"] = loss_fn_config
+            if any("multimodal_inputs" in row for _, row in slot_datums):
+                train_data["multimodal_inputs"] = [
+                    row.get("multimodal_inputs") for _, row in slot_datums
+                ]
             store = object_store.get_instance()
             data_ref = store.put(
                 value=train_data, value_spec=tinker_runtime.ROLLOUT_DATA_VALUE_SPEC

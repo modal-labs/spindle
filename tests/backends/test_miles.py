@@ -40,6 +40,7 @@ class FakeMilesRuntime:
     supports_async_checkpoint = False
     revision = "a" * 40
     checkpoint_format = "miles_torch_dist"
+    images = None
 
     def __init__(self) -> None:
         self.calls = []

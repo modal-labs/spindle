@@ -26,6 +26,15 @@ from spindle.backends.miles_runtime.runtime import (
     _worker_env,
 )
 from spindle.errors import BackendFailed
+from tests.backends.test_miles_data import (
+    IMAGE_TOKEN,
+    TOKENS_PER_IMAGE,
+    FakeImages,
+    cross_entropy,
+    image,
+    image_datum,
+    text,
+)
 
 
 def test_worker_env_carries_volume_names_to_other_nodes(monkeypatch):
@@ -520,6 +529,51 @@ def test_array_bridge_keeps_the_miles_contract(bridge_store: SimpleNamespace) ->
     assert [o["logprobs"].tolist() for o in outputs] == [[-1.0] * 3, [-2.0] * 2]
     assert outputs[0]["logprobs"].dtype == np.float32
     assert bridge_store.removed == [0]
+
+
+def test_image_rows_reach_miles_expanded_with_their_media(
+    bridge_store: SimpleNamespace,
+) -> None:
+    async def forward_only(*, batch_id: int, data_ref: int) -> list[dict]:
+        return [
+            {
+                "per_datum": [
+                    {"sample_index": index, "loss": 0.0, "logprobs": [0.0]}
+                    for index in range(len(bridge_store.values[-1]["tokens"]))
+                ]
+            }
+        ]
+
+    batch = cross_entropy(
+        image_datum(text(1, 2), targets=[2, 3]),
+        image_datum(
+            image(b"first", expected_tokens=TOKENS_PER_IMAGE),
+            text(5),
+            image(b"second"),
+            targets=[0, 0, 0, 0, 0, 0, 6],
+        ),
+    )
+    prepared = prepare_batch(batch, {"a": 0}, sequence_alignment=4, images=FakeImages())
+    padded = pad_slot_rows(prepared.slot_rows, 4)
+    bridge = _array_bridge(SimpleNamespace(forward_only=forward_only))
+    asyncio.run(bridge._execute_batch("forward_only", 1, padded, "cross_entropy", {}))
+
+    (sent,) = bridge_store.values
+    assert sent["tokens"][1].tolist() == [IMAGE_TOKEN] * 3 + [5] + [IMAGE_TOKEN] * 3 + [
+        6
+    ]
+    assert sent["multimodal_inputs"] == [
+        None,
+        {
+            "images": [
+                "data:image/png;base64,Zmlyc3Q=",
+                "data:image/png;base64,c2Vjb25k",
+            ]
+        },
+        None,
+        None,
+    ]
+    assert all(IMAGE_TOKEN not in tokens for tokens in sent["tokens"][2:])
 
 
 @pytest.mark.parametrize(

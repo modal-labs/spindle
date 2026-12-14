@@ -194,6 +194,7 @@ class MilesCommandBackend(Backend):
                 batch,
                 self.job_to_slot,
                 sequence_alignment=self.config.sequence_alignment,
+                images=self.runtime.images,
             )
             rows = [row for _, row in prepared.slot_rows]
             if any("routed_experts" in row for row in rows):

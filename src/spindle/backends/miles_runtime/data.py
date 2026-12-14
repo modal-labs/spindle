@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from base64 import b64encode
+from collections.abc import Sequence
 from dataclasses import dataclass
 from math import prod
-from typing import Any
+from typing import Any, Protocol
 
 import numpy as np
 from tinker import ForwardBackwardOutput, TensorData
@@ -30,6 +32,31 @@ class PreparedBatch:
     target_lengths: tuple[int, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class ImagePrompt:
+    """Input tokens with one placeholder token where each image goes."""
+
+    tokens: list[int]
+    images: list[str]
+
+
+@dataclass(frozen=True, slots=True)
+class ExpandedPrompt:
+    tokens: np.ndarray
+    image_token_counts: tuple[int, ...]
+
+
+class ImageExpander(Protocol):
+    """Replaces each image placeholder with the tokens the model encodes that image as."""
+
+    image_token_id: int
+    media_token_ids: frozenset[int]
+
+    def expand(
+        self, prompts: Sequence[ImagePrompt]
+    ) -> list[ExpandedPrompt | ValueError]: ...
+
+
 def pad_slot_rows(
     slot_rows: tuple[tuple[int, dict[str, Any]], ...],
     multiple: int,
@@ -38,10 +65,14 @@ def pad_slot_rows(
     if multiple <= 1 or len(slot_rows) % multiple == 0:
         return slot_rows
     slot, last = slot_rows[-1]
+    pad_tokens = last["tokens"][:2]
+    if "multimodal_inputs" in last:
+        # Leading tokens can be image placeholders; the final token never is.
+        pad_tokens = np.repeat(last["tokens"][-1:], 2)
     pad: dict[str, Any] = {
-        "tokens": last["tokens"][:2],
+        "tokens": pad_tokens,
         "target_len": 1,
-        "target_tokens": last["tokens"][1:2],
+        "target_tokens": pad_tokens[1:],
         "padding": True,
     }
     for key in ("weights", "advantages", "sampling_logprobs"):
@@ -67,6 +98,7 @@ def prepare_batch(
     batch: ForwardBatch,
     slots: dict[str, int],
     sequence_alignment: int = 1,
+    images: ImageExpander | None = None,
 ) -> PreparedBatch:
     if batch.loss_fn not in SUPPORTED_LOSSES:
         raise ValueError(f"Miles does not support loss {batch.loss_fn!r}")
@@ -77,24 +109,48 @@ def prepare_batch(
     head_tail = (
         is_head_tail(batch.loss_fn_config) if batch.loss_fn in REPLAY_LOSSES else False
     )
-    entries: list[tuple[int, int, int, dict[str, Any], int]] = []
-    for item_index, item in enumerate(batch.items):
+    for item in batch.items:
         if item.model_id not in slots:
             raise ValueError(f"model {item.model_id} is not loaded")
         if not item.data:
             raise ValueError(f"forward_backward has no data for model {item.model_id}")
-        for datum_index, datum in enumerate(item.data):
-            row = _datum_row(
-                datum,
-                batch.loss_fn,
+    located = [
+        (item_index, datum_index, datum)
+        for item_index, item in enumerate(batch.items)
+        for datum_index, datum in enumerate(item.data)
+    ]
+    model_inputs = _model_inputs(
+        [(datum_index, datum) for _, datum_index, datum in located], images
+    )
+    entries: list[tuple[int, int, int, dict[str, Any], int]] = []
+    for (item_index, datum_index, datum), (input_tokens, image_urls) in zip(
+        located, model_inputs, strict=True
+    ):
+        row = _datum_row(
+            datum,
+            batch.loss_fn,
+            datum_index,
+            head_tail=head_tail,
+            input_tokens=input_tokens,
+        )
+        if images is not None and row["tokens"][-1] in images.media_token_ids:
+            raise ValueError(
+                f"datum {datum_index}: the last target token cannot be a token "
+                "reserved for images, video or audio"
+            )
+        if image_urls:
+            row["multimodal_inputs"] = {"images": image_urls}
+        target_length = int(row["target_len"])
+        _align_row(row, sequence_alignment)
+        entries.append(
+            (
+                slots[batch.items[item_index].model_id],
+                item_index,
                 datum_index,
-                head_tail=head_tail,
+                row,
+                target_length,
             )
-            target_length = int(row["target_len"])
-            _align_row(row, sequence_alignment)
-            entries.append(
-                (slots[item.model_id], item_index, datum_index, row, target_length)
-            )
+        )
 
     entries.sort(key=lambda entry: entry[0])
     return PreparedBatch(
@@ -223,15 +279,80 @@ def _metrics(complete, loss, tokens):
     return metrics
 
 
+def _model_inputs(
+    data: Sequence[tuple[int, Any]], images: ImageExpander | None
+) -> list[tuple[np.ndarray, list[str]]]:
+    """Each datum's input tokens, with image chunks expanded, and its images as data URLs."""
+    model_inputs: list[tuple[np.ndarray, list[str]]] = []
+    pending: list[tuple[int, int, ImagePrompt, list[int | None]]] = []
+    for datum_index, datum in data:
+        chunks = datum.model_input.chunks
+        unsupported = {chunk.type for chunk in chunks} - {"encoded_text", "image"}
+        if unsupported:
+            raise ValueError(
+                f"datum {datum_index}: model_input chunks of type "
+                f"{sorted(unsupported)} are not supported"
+            )
+        tokens: list[int] = []
+        urls: list[str] = []
+        expected: list[int | None] = []
+        for chunk in chunks:
+            if chunk.type == "encoded_text":
+                tokens.extend(chunk.tokens)
+            elif images is None:
+                raise ValueError(
+                    f"datum {datum_index}: this deployment does not accept image inputs"
+                )
+            else:
+                tokens.append(images.image_token_id)
+                encoded = b64encode(chunk.data).decode()
+                urls.append(f"data:image/{chunk.format};base64,{encoded}")
+                expected.append(chunk.expected_tokens)
+        token_array = np.asarray(tokens, dtype=np.int64)
+        if (
+            images is not None
+            and len(urls) != np.isin(token_array, list(images.media_token_ids)).sum()
+        ):
+            raise ValueError(
+                f"datum {datum_index}: model_input text contains a token reserved "
+                "for images, video or audio; send images as image chunks"
+            )
+        if urls:
+            pending.append(
+                (len(model_inputs), datum_index, ImagePrompt(tokens, urls), expected)
+            )
+        model_inputs.append((token_array, urls))
+    if images is None or not pending:
+        return model_inputs
+    expanded = images.expand([prompt for _, _, prompt, _ in pending])
+    for (position, datum_index, prompt, expected), result in zip(
+        pending, expanded, strict=True
+    ):
+        if isinstance(result, ValueError):
+            raise ValueError(f"datum {datum_index}: {result}") from result
+        for image_index, (claimed, actual) in enumerate(
+            zip(expected, result.image_token_counts, strict=True)
+        ):
+            if claimed is not None and claimed != actual:
+                raise ValueError(
+                    f"datum {datum_index}: image {image_index} has expected_tokens "
+                    f"{claimed}, but this model encodes it as {actual} tokens"
+                )
+        model_inputs[position] = (result.tokens, prompt.images)
+    return model_inputs
+
+
 def _datum_row(
     datum,
     loss_fn: str,
     datum_index: int,
     *,
     head_tail: bool = False,
+    input_tokens: np.ndarray | None = None,
 ) -> dict[str, Any]:
     inputs = datum.loss_fn_inputs
-    input_tokens = np.asarray(datum.model_input.to_ints(), dtype=np.int64)
+    if input_tokens is None:
+        input_tokens = np.asarray(datum.model_input.to_ints(), dtype=np.int64)
     if not input_tokens.size:
         raise ValueError(f"datum {datum_index}: model_input cannot be empty")
     target = inputs.get("target_tokens")
