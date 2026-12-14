@@ -16,7 +16,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict
 
-from spindle.errors import BackendFailed, TrainerOutOfMemory
+from spindle.errors import BackendFailed, RequestRejected, TrainerOutOfMemory
 from spindle.request_timing import mark
 from spindle.startup_timing import BACKEND_COMPONENT, StartupTimeline, timeline
 from spindle.telemetry import backend as telemetry
@@ -121,6 +121,8 @@ def create_backend_app(
             return response
         except TrainerOutOfMemory as exc:
             return respond({"error": str(exc), "out_of_memory": True}, status=500)
+        except RequestRejected as exc:
+            return respond({"error": str(exc), "rejected": True}, status=500)
         except Exception as exc:  # noqa: BLE001 - executor errors cross the HTTP boundary
             return respond({"error": str(exc)}, status=500)
 
@@ -393,6 +395,8 @@ class HttpBackendClient:
             message = body.get("error", response.text)
             if body.get("out_of_memory"):
                 raise TrainerOutOfMemory(message)
+            if body.get("rejected"):
+                raise RequestRejected(message)
             raise RuntimeError(message)
         result = body["result"]
         mark(
