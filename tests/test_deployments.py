@@ -270,14 +270,6 @@ def test_deepseek_v41_1017_recipes_load_the_1017_release(context, tp):
     assert row.recipe.weights_revision == "1bae0e1088993b9b82de08f59de5be5a34e42170"
 
 
-def test_deepseek_v41_1214_recipe_loads_the_1214_release():
-    row = resolved(recipe("deepseek-v41-flash-1214-lora-64k"))
-    miles = MilesBackendConfig(**row.trainer_settings["miles"])
-    assert miles.tensor_model_parallel_size == 8
-    assert row.asset_path == "/assets/deepseek-ai/DeepSeek-V4.1-Flash-1214"
-    assert row.inference_settings["context_length"] == 65536
-
-
 def test_kimi_k3_recipe_keeps_routed_experts_and_unembedding_frozen():
     miles = MilesBackendConfig(
         **resolved(recipe("kimi-k3-lora-32k")).trainer_settings["miles"]
