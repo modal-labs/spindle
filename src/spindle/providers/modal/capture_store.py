@@ -24,13 +24,14 @@ from spindle.stability.codec import (
     unpack_capture,
 )
 from spindle.stability.config import DEFAULT_CAPTURE_TTL_SECONDS
-from spindle.stability.store import WriteStats
+from spindle.stability.store import WriteStats, gather_or_cancel
 
 from .kv import current_app_id
 
 CAPTURE_RETRY_DELAYS_S = (0.25, 0.5, 1.0, 2.0, 4.0)
 DEFAULT_DICT_CONCURRENCY = 16
 DEFAULT_DICT_CACHE_SIZE = 256
+DEFAULT_DICT_CALL_TIMEOUT_S = 60.0
 
 
 async def _retry_transient[T](call: Callable[[], Awaitable[T]]) -> T:
@@ -69,6 +70,7 @@ class ModalDictCaptureStore:
         ttl_seconds: float = DEFAULT_CAPTURE_TTL_SECONDS,
         max_concurrency: int = DEFAULT_DICT_CONCURRENCY,
         max_cached_dicts: int = DEFAULT_DICT_CACHE_SIZE,
+        call_timeout_s: float = DEFAULT_DICT_CALL_TIMEOUT_S,
         clock: Callable[[], float] = time.time,
         dict_factory: Callable[[str], Any] | None = None,
         delete_dict: Callable[..., Awaitable[None]] | None = None,
@@ -81,6 +83,7 @@ class ModalDictCaptureStore:
         self.ttl_seconds = ttl_seconds
         self.clock = clock
         self._sem = asyncio.Semaphore(max(1, max_concurrency))
+        self._call_timeout_s = call_timeout_s
         self._max_cached_dicts = max(1, max_cached_dicts)
         self._dicts: OrderedDict[str, Any] = OrderedDict()
         self._dict_factory = dict_factory or self._default_dict
@@ -105,17 +108,19 @@ class ModalDictCaptureStore:
             self._dicts.popitem(last=False)
         return handle
 
+    async def _call[T](self, call: Callable[[], Awaitable[T]]) -> T:
+        # The timeout starts once a slot is free, so queueing behind other reads never fails a call.
+        async with self._sem, asyncio.timeout(self._call_timeout_s):
+            return await _retry_transient(call)
+
     async def _put(self, store: modal.Dict, key: str, value: object) -> None:
-        async with self._sem:
-            await _retry_transient(lambda: store.put.aio(key, value))
+        await self._call(lambda: store.put.aio(key, value))
 
     async def _get(self, store: modal.Dict, key: str) -> object | None:
-        async with self._sem:
-            return await _retry_transient(lambda: store.get.aio(key))
+        return await self._call(lambda: store.get.aio(key))
 
     async def _pop(self, store: modal.Dict, key: str) -> object | None:
-        async with self._sem:
-            return await _retry_transient(lambda: store.pop.aio(key, None))
+        return await self._call(lambda: store.pop.aio(key, None))
 
     @staticmethod
     def _chunk_key(sequence_id: str, attempt_id: str, key: str) -> str:
@@ -145,7 +150,7 @@ class ModalDictCaptureStore:
         store = self._for_session(sequence.session_id)
         try:
             if packed.chunks:
-                await asyncio.gather(
+                await gather_or_cancel(
                     *(
                         self._put(
                             store,
@@ -192,7 +197,7 @@ class ModalDictCaptureStore:
         attempt_id = str(header.get("attempt_id", ""))
         keys = needed_chunk_keys(header, fields)
         try:
-            values = await asyncio.gather(
+            values = await gather_or_cancel(
                 *(
                     self._get(store, self._chunk_key(sequence_id, attempt_id, key))
                     for key in keys
@@ -255,7 +260,7 @@ class ModalDictCaptureStore:
                 with contextlib.suppress(modal.exception.NotFoundError):
                     await self._pop(handle, hdr_key)
                     if chunk_keys:
-                        await asyncio.gather(
+                        await gather_or_cancel(
                             *(self._pop(handle, k) for k in chunk_keys)
                         )
                 expired += 1
