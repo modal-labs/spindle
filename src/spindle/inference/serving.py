@@ -204,6 +204,7 @@ def start_lora_sidecar(
     capture_app_id: str | None = None,
     capture_num_layers: int | None = None,
     capture_experts_per_token: int | None = None,
+    experts_shared_outer_loras: bool = False,
 ) -> subprocess.Popen:
     command = [
         sys.executable,
@@ -226,6 +227,8 @@ def start_lora_sidecar(
         command.extend(["--capture-num-layers", str(capture_num_layers)])
     if capture_experts_per_token is not None:
         command.extend(["--capture-experts-per-token", str(capture_experts_per_token)])
+    if experts_shared_outer_loras:
+        command.append("--experts-shared-outer-loras")
     return subprocess.Popen(command, start_new_session=True)
 
 

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import struct
 
 import httpx
 import pytest
@@ -302,6 +303,77 @@ def test_sidecar_propagates_adapter_registration_failure(tmp_path) -> None:
 
     assert response.status_code == 400
     assert response.json()["error"] == "invalid adapter"
+
+
+@pytest.mark.parametrize(
+    ("sampler_shared", "tensors", "status"),
+    [
+        (True, {"experts.w1.lora_A": [256, 8, 16]}, 400),
+        (True, {"experts.0.gate_proj.lora_A": [8, 16]}, 400),
+        (
+            False,
+            {"experts.w1.lora_A": [1, 8, 16], "experts.w1.lora_B": [256, 32, 8]},
+            400,
+        ),
+        (
+            True,
+            {"experts.w1.lora_A": [1, 8, 16], "experts.w1.lora_B": [256, 32, 8]},
+            200,
+        ),
+        (True, {"shared_experts.gate_proj.lora_A": [8, 16]}, 200),
+    ],
+)
+def test_sidecar_rejects_expert_layout_mismatch_before_loading(
+    tmp_path, sampler_shared, tensors, status
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    header = json.dumps(
+        {
+            f"model.layers.0.mlp.{name}.weight": {
+                "dtype": "BF16",
+                "shape": shape,
+                "data_offsets": [0, 0],
+            }
+            for name, shape in tensors.items()
+        }
+    ).encode()
+    (source / "adapter_model.safetensors").write_bytes(
+        struct.pack("<Q", len(header)) + header
+    )
+    (source / "adapter_config.json").write_text(json.dumps({"r": 8}))
+    bulletin = SnapshotBulletin(tmp_path / "bulletin")
+    bulletin.publish(VersionRef("model-a", 1), source)
+    resolve = bulletin.resolve
+    resolves = []
+    bulletin.resolve = lambda ref: resolves.append(ref) or resolve(ref)
+    loads = []
+
+    def upstream(request):
+        loads.append(request.url.path)
+        return httpx.Response(200, json={"meta_info": {}})
+
+    app = create_app(
+        bulletin,
+        "http://sglang",
+        transport=httpx.MockTransport(upstream),
+        experts_shared_outer_loras=sampler_shared,
+    )
+    request = {
+        "input_ids": [1],
+        "weight_run_id": "model-a",
+        "weight_version": {"exact_version": 1, "min_version": None},
+    }
+    with TestClient(app) as client:
+        responses = [client.post("/generate", json=request) for _ in range(2)]
+
+    assert [response.status_code for response in responses] == [status, status]
+    assert len(resolves) == 1
+    if status == 200:
+        assert loads == ["/load_lora_adapter", "/generate", "/generate"]
+    else:
+        assert "MoE expert LoRA layout" in responses[1].json()["error"]
+        assert loads == []
 
 
 def test_lost_load_acknowledgement_recovers_on_retry(tmp_path):
