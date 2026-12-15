@@ -262,7 +262,7 @@ class MilesBackendConfig(BaseModel):
             str(self.actor_num_nodes),
             "--actor-num-gpus-per-node",
             str(self.actor_num_gpus_per_node),
-            *self._lora_arguments(),
+            *self._parameterization_arguments(),
             "--no-gradient-accumulation-fusion",
             "--optimizer",
             "adam",
@@ -292,9 +292,19 @@ class MilesBackendConfig(BaseModel):
             arguments.append("--sequence-parallel")
         return [*arguments, *self.extra_args]
 
-    def _lora_arguments(self) -> list[str]:
+    def _parameterization_arguments(self) -> list[str]:
         if self.parameterization == "full":
-            return []
+            # Miles sizes a one-step LR schedule from these; clients send the LR each step.
+            return [
+                "--num-rollout",
+                "1",
+                "--rollout-batch-size",
+                str(self.data_parallel_size),
+                "--n-samples-per-prompt",
+                "1",
+                "--global-batch-size",
+                str(self.data_parallel_size),
+            ]
         return [
             "--multi-lora-n-adapters",
             str(self.max_lora_slots),
