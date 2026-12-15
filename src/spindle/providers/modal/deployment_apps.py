@@ -93,7 +93,7 @@ TRAINER_IMAGES = {
     "miles-v0.2.0-f700fd1-qwen4": miles_qwen4_image.image_01_f700fd1,
     # https://github.com/modal-projects/miles/pull/63 Mini context parallelism
     "miles-v0.2.0-969e86d-inkling2-mini-cp": inkling2_mini_context_image.trainer_image,
-    # https://github.com/modal-projects/miles/pull/PLACEHOLDER Tinker losses keep the client's normalization in full-parameter training
+    # https://github.com/modal-projects/miles/pull/68 Full-parameter Tinker loss normalization
     "miles-v0.2.0-e57c01c-inkling2-mini-fft": inkling2_mini_fft_image.trainer_image,
     "miles-v0.2.0-c0bec74-inkling2-mini-attn": inkling2_mini_image.trainer_image,
     # https://github.com/modal-projects/miles/pull/45 Add Inkling2 attention and unembedding multi-LoRA
