@@ -50,7 +50,7 @@ class MilesFullBackend(Backend):
         self.optimizer_step = 0
         self._trained = False
         self._published: tuple[int, int] | None = None
-        self._sampler_captures: dict[str, int | None] = {}
+        self._sampler_captures: dict[str, tuple[int, int] | None] = {}
         self._checkpoint_captures: dict[str, dict[str, Any]] = {}
         self._timer = StepPhaseTimer()
 
@@ -168,7 +168,7 @@ class MilesFullBackend(Backend):
             ),
             flush=True,
         )
-        self._sampler_captures[capture_id] = publish_version
+        self._sampler_captures[capture_id] = (publish_version, self.optimizer_step)
         return SamplerPublication(
             publish_version=publish_version,
             base_model=self.base_model,
@@ -176,8 +176,8 @@ class MilesFullBackend(Backend):
         )
 
     def publish_sampler_snapshot(self, capture_id: str) -> None:
-        version = self._sampler_captures.pop(capture_id)
-        if version is None:
+        published = self._sampler_captures.pop(capture_id)
+        if published is None:
             return
         self.runtime.execute(
             "publish_full_sampler_snapshot",
@@ -185,7 +185,7 @@ class MilesFullBackend(Backend):
             bulletin_root=os.environ["SPINDLE_BULLETIN_ROOT"],
             bulletin_volume=os.environ["SPINDLE_BULLETIN_VOLUME"],
         )
-        self._published = (version, self.optimizer_step)
+        self._published = published
 
     def capture_checkpoint(
         self,
@@ -244,10 +244,15 @@ class MilesFullBackend(Backend):
         except (FileNotFoundError, json.JSONDecodeError) as exc:
             raise ValueError(f"invalid checkpoint: {uri}") from exc
         if (
-            metadata.get("parameterization") != {"type": "full"}
+            metadata.get("backend") != "miles"
+            or metadata.get("parameterization") != {"type": "full"}
             or metadata.get("base_model") != self.base_model
         ):
             raise ValueError("checkpoint does not match this deployment's model")
+        if not restore_optimizer:
+            raise ValueError(
+                "full-parameter Miles checkpoints load only with optimizer state"
+            )
         if restore_optimizer and not metadata.get("has_optimizer"):
             raise ValueError("checkpoint does not include optimizer state")
         if restore_optimizer and metadata.get("topology") != self._topology():

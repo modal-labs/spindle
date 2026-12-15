@@ -60,12 +60,9 @@ _SCALE_SUFFIXES = ("_scale", "_amax", "_outer_scale_denominator")
 
 
 def convert_inkling2_bf16(src: Path, dst: Path) -> None:
-    """Dequantize Inkling2's NVFP4 and MXFP8 experts to BF16.
-
-    The arithmetic matches the reference ``tools/convert_inkling2_to_bf16.py``.
-    ``hf_quant_config.json`` moves the dequantized experts into its BF16 group, so
-    trainers and engines treat them as plain BF16 weights.
-    """
+    """Dequantize Inkling2's NVFP4 and MXFP8 experts to BF16 and list them as
+    BF16 in ``hf_quant_config.json``."""
+    # Deployment validation imports this module where torch is not installed.
     import torch
     from safetensors import safe_open
     from safetensors.torch import save_file
@@ -101,7 +98,7 @@ def convert_inkling2_bf16(src: Path, dst: Path) -> None:
         for g in groups
         if g["compute_dtype"] == "bfloat16" and "fwd_output_dtype" not in g
     )
-    bf16_group["tensors"] = sorted(bf16_group["tensors"] + sorted(nvfp4 | mxfp8))
+    bf16_group["tensors"] = sorted([*bf16_group["tensors"], *nvfp4, *mxfp8])
     quant["model"]["parameter_groups"] = [
         g for g in groups if g["compute_dtype"] not in ("nvfp4", "mxfp8")
     ]

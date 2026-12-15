@@ -270,6 +270,10 @@ def resolve_backend_settings(spec, asset_path):
     elif spec.inference_weight_update == "staged":
         inference.update(weight_update_staging="cpu", weight_version="0")
     elif spec.inference_weight_update == "reload":
+        if not spec.weights_conversion:
+            raise ValueError(
+                "inference_weight_update reload requires weights_conversion"
+            )
         inference.update(weight_version="0")
     else:
         raise ValueError("inference_weight_update must be staged or reload")

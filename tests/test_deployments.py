@@ -935,6 +935,11 @@ def test_full_parameter_miles_rejects_unsupported_setups(changes, match):
         backend_config(recipe("inkling2-mini-fft-64k", **changes))
 
 
+def test_reload_updates_never_patch_the_shared_base_weights():
+    with pytest.raises(ValueError, match="requires weights_conversion"):
+        resolved(recipe("inkling2-mini-fft-64k", weights_conversion=""))
+
+
 def test_reserved_environment_is_checked_by_modal_setup():
     with pytest.raises(ValueError, match="managed"):
         deployment_env({"SPINDLE_BACKEND_CONFIG": "oops"})

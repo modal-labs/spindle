@@ -209,8 +209,6 @@ class FullTinkerActor(MegatronTrainRayActor):
             shard, shard_bytes = {}, 0
 
         for name, tensor in self._checkpoint_weights():
-            if rank != 0:
-                continue
             shard[name] = tensor.detach().to("cpu").contiguous()
             shard_bytes += shard[name].numel() * shard[name].element_size()
             if shard_bytes >= _SHARD_BYTES:
