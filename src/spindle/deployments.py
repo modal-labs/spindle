@@ -70,6 +70,16 @@ def _validate_recipe(recipe: BaseConfig) -> None:
         elif isinstance(default, dict):
             if not isinstance(value, dict):
                 raise ValueError(f"{field} must be object")
+    trainer_options = recipe.miles_cfg.get("cli_options", {})
+    if not isinstance(trainer_options, dict):
+        raise ValueError("miles_cfg.cli_options must be object")
+    trainer_shared = trainer_options.get("experts_shared_outer_loras", False)
+    sampler_shared = recipe.sglang_cfg.get("experts_shared_outer_loras", False)
+    if trainer_shared != sampler_shared:
+        raise ValueError(
+            "miles_cfg.cli_options.experts_shared_outer_loras and "
+            "sglang_cfg.experts_shared_outer_loras must match"
+        )
 
 
 class DeploymentConfig(BaseModel):
