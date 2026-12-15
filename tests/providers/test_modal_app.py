@@ -16,7 +16,7 @@ from spindle.control_plane.keys import model_key, placement_key, trainer_demand_
 from spindle.control_plane.records import ModelRecord
 from spindle.configuration import BaseConfig
 from spindle.deployments import DeploymentConfig, config_path, load
-from spindle.errors import RecordNotFound
+from spindle.errors import RecordNotFound, RequestRejected
 from spindle.providers.local import InMemoryKeyValueStore
 from tests.support import RoutedTestStore
 from spindle.providers.modal import fft_pool
@@ -867,6 +867,41 @@ def test_execute_sample_routes_base_session_without_version(monkeypatch) -> None
         "version": None,
     }
     assert specs == [FFTPoolSpec.base(FULL_DEFINITION)]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [RequestRejected("prompt leaves no room"), ValueError("bad sampler reply")],
+)
+def test_execute_sample_returns_rejections_and_raises_the_rest_for_modal_to_retry(
+    monkeypatch, error: Exception
+) -> None:
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+
+    async def gateway(spec: FFTPoolSpec) -> str:
+        return "https://gateway"
+
+    async def sample(task, gateway, **_):
+        raise error
+
+    monkeypatch.setenv("MODAL_PROXY_TOKEN_ID", "wk-a")
+    monkeypatch.setenv("MODAL_PROXY_TOKEN_SECRET", "ws-a")
+    weights_ready(monkeypatch, FULL_DEFINITION)
+    pools = InMemoryKeyValueStore()
+    base = FFTPoolSpec.base(FULL_DEFINITION)
+    asyncio.run(pools.put(f"fft_pool:{base.app_name}", base.as_dict()))
+    monkeypatch.setattr(modal_app, "pool_gateway", gateway)
+    monkeypatch.setattr(modal_app, "fft_pool_kv", lambda: pools)
+    monkeypatch.setattr(modal_app, "sample_task", sample)
+    run = modal_app.execute_sample.local(base_task(FULL_DEFINITION))
+    if isinstance(error, RequestRejected):
+        assert asyncio.run(run) == {
+            "type": "sample_rejected",
+            "error": "prompt leaves no room",
+        }
+    else:
+        with pytest.raises(ValueError, match="bad sampler reply"):
+            asyncio.run(run)
 
 
 def test_execute_sample_routes_lora_models_to_shared_pool(monkeypatch) -> None:

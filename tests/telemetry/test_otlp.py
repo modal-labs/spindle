@@ -11,6 +11,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
 
+from spindle.errors import RequestRejected
 from spindle.inference.sampling import sample_task
 from spindle.telemetry import otlp
 
@@ -115,7 +116,7 @@ def test_missing_evidence_and_failure_do_not_become_zero_or_leak_errors(spans):
                 task(), "https://example.invalid", transport=httpx.MockTransport(handle)
             )
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RequestRejected):
         asyncio.run(run())
     for s in spans.get_finished_spans():
         assert s.status.status_code == StatusCode.ERROR

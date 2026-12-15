@@ -16,7 +16,7 @@ from stitch.types import VersionRef
 if TYPE_CHECKING:
     from .native_router import NativeRouter as Router
 
-from spindle.errors import without_image_data
+from spindle.errors import RequestRejected, without_image_data
 from spindle.telemetry.sample_stats import SampleAttempt, event_sink, timing_metadata
 from spindle.telemetry.http_trace import HTTPTrace
 from spindle.stability import (
@@ -78,18 +78,21 @@ async def sample_task(
     router: Router | None = None,
 ) -> dict[str, Any]:
     request = task["payload"]
-    prompt, images = _prompt_tokens(request["prompt"], image_token_id)
-    prompt_length = _prompt_length(request["prompt"])
-    params = _sampling_params(
-        request.get("sampling_params") or {},
-        remaining_context=(
-            context_length - prompt_length - context_reserve_tokens
-            if context_length is not None
-            else None
-        ),
-        stop_token_ids_only=stop_token_ids_only,
-    )
-    validate_sample_request(request)
+    try:
+        prompt, images = _prompt_tokens(request["prompt"], image_token_id)
+        prompt_length = _prompt_length(request["prompt"])
+        params = _sampling_params(
+            request.get("sampling_params") or {},
+            remaining_context=(
+                context_length - prompt_length - context_reserve_tokens
+                if context_length is not None
+                else None
+            ),
+            stop_token_ids_only=stop_token_ids_only,
+        )
+        validate_sample_request(request)
+    except ValueError as error:
+        raise RequestRejected(str(error)) from error
     capture_plan = _capture_plan(task)
     sampling_logprobs_mode = (
         capture_plan.sampling_probabilities_mode
@@ -233,7 +236,7 @@ async def sample_task(
     if images:
         expanded = (outputs[0].get("meta_info") or {}).get("prompt_tokens")
         if expanded != prompt_length:
-            raise ValueError(
+            raise RequestRejected(
                 f"the images' expected_tokens make this prompt {prompt_length} tokens, "
                 f"but this model encodes it as {expanded}"
             )
@@ -455,8 +458,8 @@ async def _sample_one(
                 )
             )
             if not retryable:
-                if response.status_code == 400 and images:
-                    raise ValueError(without_image_data(_error_message(response)))
+                if response.status_code == 400:
+                    raise RequestRejected(without_image_data(_error_message(response)))
                 if response.is_error:
                     raise RuntimeError(
                         f"rollout generate returned {response.status_code}: {response.text[:500]}"
@@ -810,8 +813,10 @@ def validate_sample_request(request: dict[str, Any]) -> None:
 
 def _error_message(response: httpx.Response) -> str:
     try:
-        return str(response.json()["error"]["message"])
-    except (ValueError, KeyError, TypeError):
+        body = response.json()
+        error = body.get("error", body)
+        return str(error["message"] if isinstance(error, dict) else error)
+    except (ValueError, KeyError, TypeError, AttributeError):
         return response.text[:500]
 
 

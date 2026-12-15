@@ -5,6 +5,7 @@ import socket
 from unittest.mock import AsyncMock, patch
 
 import httpx
+from spindle.errors import RequestRejected
 from spindle.inference import sampling
 from spindle.inference.sampling import sample_task
 
@@ -576,15 +577,33 @@ UNDECODABLE = httpx.Response(
             UNDECODABLE,
             "^Error while loading data <image>: Could not decode image$",
         ),
+        (
+            [text_chunk(1, 2)],
+            None,
+            httpx.Response(400, json={"error": {"message": "The input is too long"}}),
+            "^The input is too long$",
+        ),
+        (
+            [text_chunk(1, 2)],
+            None,
+            httpx.Response(400, json={"error": "temperature must be a number"}),
+            "^temperature must be a number$",
+        ),
+        (
+            [text_chunk(1, 2)],
+            None,
+            httpx.Response(400, json={"object": "error", "message": "bad top_p"}),
+            "^bad top_p$",
+        ),
     ],
 )
-def test_image_prompts_the_sampler_cannot_serve_are_rejected(
+def test_prompts_the_sampler_cannot_serve_are_rejected(
     chunks: list[dict],
     image_token_id: int | None,
     reply: httpx.Response,
     message: str,
 ) -> None:
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(RequestRejected, match=message):
         asyncio.run(
             sample_task(
                 image_task(*chunks),
@@ -594,6 +613,19 @@ def test_image_prompts_the_sampler_cannot_serve_are_rejected(
                 transport=httpx.MockTransport(lambda _: reply),
             )
         )
+
+
+def test_a_broken_sampler_reply_is_not_blamed_on_the_request() -> None:
+    reply = httpx.Response(200, json=["not", "an", "object"])
+    with pytest.raises(ValueError) as raised:
+        asyncio.run(
+            sample_task(
+                image_task(text_chunk(1, 2)),
+                "http://rollout",
+                transport=httpx.MockTransport(lambda _: reply),
+            )
+        )
+    assert not isinstance(raised.value, RequestRejected)
 
 
 def test_latest_sampling_sets_version_floor() -> None:
