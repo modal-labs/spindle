@@ -1,37 +1,35 @@
 from __future__ import annotations
 
+import hashlib
 import time
 import uuid
 from typing import Any
 
 import modal
 
-from .kv import ModalVolumeStore
+from .kv import current_app_id
 
 
-class VolumeCaptures:
-    """Each capture is a folder of `<time>-<id>.json` turn files in a Modal Volume."""
+class DictCaptures:
+    """One Modal Dict per capture, keyed by turn arrival order."""
 
-    def __init__(self, volume: modal.Volume) -> None:
-        self.volume = volume
+    def __init__(self, app_id: str | None = None) -> None:
+        self.app_id = app_id or current_app_id()
 
-    def _store(self, capture_id: str) -> ModalVolumeStore:
-        return ModalVolumeStore(self.volume, capture_id)
+    def _name(self, capture_id: str) -> str:
+        digest = hashlib.sha256(capture_id.encode()).hexdigest()[:24]
+        return f"{self.app_id}-capture-{digest}"
+
+    def _dict(self, capture_id: str) -> modal.Dict:
+        return modal.Dict.from_name(self._name(capture_id), create_if_missing=True)
 
     async def append(self, capture_id: str, turn: dict[str, Any]) -> None:
         key = f"{time.time_ns():020d}-{uuid.uuid4().hex[:8]}"
-        await self._store(capture_id).put(key, turn)
+        await self._dict(capture_id).put.aio(key, turn)
 
     async def read(self, capture_id: str) -> list[dict[str, Any]]:
-        return [turn for _, turn in await self._store(capture_id).list_items("")]
+        items = [item async for item in self._dict(capture_id).items.aio()]
+        return [turn for _, turn in sorted(items)]
 
     async def delete(self, capture_id: str) -> None:
-        await self._store(capture_id).clear()
-
-
-def openai_captures(frontend: str) -> VolumeCaptures:
-    return VolumeCaptures(
-        modal.Volume.from_name(
-            f"{frontend}-oai-captures", create_if_missing=True, version=2
-        )
-    )
+        await modal.Dict.objects.delete.aio(self._name(capture_id), allow_missing=True)

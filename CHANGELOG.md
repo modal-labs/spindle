@@ -4,6 +4,10 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ## Unreleased
 
+### Added
+
+- The OpenAI-compatible API can record agent rollouts for training. Send `X-Spindle-Capture: <id>` on a non-streamed `/oai/api/v1/chat/completions` request, and Spindle stores the turn's prompt token IDs, response token IDs and logprobs. Read the turns back with `GET /oai/api/v1/captures/<id>` and remove them with `DELETE`.
+
 ## 0.1.13 - 2026-12-14
 
 This release adds a 64K LoRA recipe for DeepSeek-V4.1-Flash-1214, moves the `deepseek-v41-flash-lora-128k` sampler to 4xB300, and fixes score-centering and router-replay `forward_backward` calls that timed out while waiting to fetch sampler captures.

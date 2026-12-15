@@ -305,6 +305,22 @@ Set `model` to a base model name such as `Qwen/Qwen3.5-9B`, to a checkpoint save
 
 Chat replies put reasoning in `reasoning_content` and tool calls in `tool_calls` only when the sampler runs a reasoning parser and a tool-call parser. Without them, both come back as text in `content`. Set them in your config's `overrides`, for example `"sglang_cfg.reasoning_parser": "qwen3"` and `"sglang_cfg.tool_call_parser": "qwen3_coder"` for Qwen3.5. See [Customize the Spindle server](#customize-the-spindle-server).
 
+To train on agent rollouts without a recording proxy, add an `X-Spindle-Capture` header to each chat request in a rollout. Use the same random ID, 16 to 128 characters, for every turn of one rollout. Spindle records each turn's messages, reply, prompt token IDs, response token IDs and logprobs, whatever fields the request asked for. After the rollout, read its turns in order with `GET /oai/api/v1/captures/<id>`, then delete them with `DELETE /oai/api/v1/captures/<id>`. Anyone with the server's API key can read a capture whose ID they know, so treat the ID like a password. Capture works only on non-streamed chat requests. Unread turns expire after 7 days.
+
+```python
+capture = str(uuid.uuid4())
+response = client.chat.completions.create(
+    model="Qwen/Qwen3.5-4B",
+    messages=messages,
+    tools=tools,
+    extra_headers={"X-Spindle-Capture": capture},
+)
+turns = httpx.get(
+    f"{os.environ['TINKER_BASE_URL']}/oai/api/v1/captures/{capture}",
+    headers={"Authorization": f"Bearer {os.environ['TINKER_API_KEY']}"},
+).json()["turns"]
+```
+
 The API serves LoRA configs. Full-parameter configs and scoped runs do not support it yet, and neither do image inputs or `prompt_chunks`.
 
 ## Full-parameter training

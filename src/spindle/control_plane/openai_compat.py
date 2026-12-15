@@ -106,7 +106,7 @@ def openai_error_body(status_code: int, content: bytes) -> dict[str, Any]:
 
 
 CAPTURE_HEADER = "x-spindle-capture"
-_CAPTURE_ID = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_CAPTURE_ID = re.compile(r"[A-Za-z0-9._-]{16,128}")
 _CAPTURE_FIELDS = ("logprobs", "return_token_ids", "return_prompt_token_ids")
 
 
@@ -119,8 +119,11 @@ class OpenAICaptures(Protocol):
 
 
 def capture_id(value: str) -> str:
-    if not _CAPTURE_ID.fullmatch(value) or value in {".", ".."}:
-        raise ValueError("capture ID must be 1-128 letters, digits, '.', '_' or '-'")
+    if not _CAPTURE_ID.fullmatch(value):
+        raise ValueError(
+            "capture ID must be 16-128 letters, digits, '.', '_' or '-', "
+            "such as a random UUID"
+        )
     return value
 
 
@@ -138,7 +141,7 @@ def capture_request(route: str, request: dict[str, Any]) -> tuple[str, ...]:
 def captured_turn(
     request: dict[str, Any], response: dict[str, Any], omitted: tuple[str, ...]
 ) -> dict[str, Any]:
-    """The turn to record, and `response` stripped of fields the caller omitted."""
+    """Return the turn to record; strip forced fields from `response` in place."""
     (choice,) = response["choices"]
     turn = {
         "id": response.get("id"),
@@ -152,6 +155,8 @@ def captured_turn(
         "response_token_ids": choice["response_token_ids"],
         "logprobs": [entry["logprob"] for entry in choice["logprobs"]["content"]],
     }
+    if len(turn["logprobs"]) != len(turn["response_token_ids"]):
+        raise ValueError("sampler returned misaligned logprobs and token IDs")
     if "logprobs" in omitted:
         choice["logprobs"] = None
     if "return_token_ids" in omitted:
