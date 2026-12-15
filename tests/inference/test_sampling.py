@@ -1038,6 +1038,74 @@ def test_openai_request_pins_the_checkpoint_and_retries_until_it_loads() -> None
     assert sent[1]["weight_version"] == {"min_version": None, "exact_version": 7}
 
 
+INLINE_IMAGE = {
+    "type": "image_url",
+    "image_url": {"url": "data:image/png;base64,AAAA"},
+}
+
+
+@pytest.mark.parametrize(
+    ("part", "accepts_images", "error"),
+    [
+        (INLINE_IMAGE, True, None),
+        (INLINE_IMAGE, False, "does not accept image inputs"),
+        (
+            {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+            True,
+            "base64 data URLs",
+        ),
+        (
+            {"type": "image_url", "image_url": {"url": "file:///etc/hostname"}},
+            True,
+            "base64 data URLs",
+        ),
+        (
+            {"type": "video_url", "video_url": {"url": "https://example.com/a.mp4"}},
+            True,
+            "'video_url' are not supported",
+        ),
+        (
+            {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}},
+            True,
+            "'input_audio' are not supported",
+        ),
+        (
+            {"type": "image", "image": "https://example.com/a.png"},
+            True,
+            "'image' are not supported",
+        ),
+    ],
+)
+def test_openai_chat_sends_the_engine_only_inline_images(
+    part: dict, accepts_images: bool, error: str | None
+) -> None:
+    calls = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(200, json={"model": "default"})
+
+    content = [{"type": "text", "text": "What is this?"}, part]
+    messages = [
+        {"role": "system", "content": "Answer briefly."},
+        {"role": "assistant", "content": content},
+    ]
+    body = {"model": "Qwen/Qwen3-8B", "messages": messages}
+
+    def run() -> list:
+        return openai_run(
+            "chat/completions", body, handle, accepts_images=accepts_images
+        )[0]
+
+    if error is None:
+        assert run()[0]["status"] == 200
+        assert calls == ["/v1/chat/completions"]
+    else:
+        with pytest.raises(ValueError, match=error):
+            run()
+        assert calls == []
+
+
 def test_openai_engine_errors_return_without_retrying() -> None:
     calls = []
 

@@ -7,7 +7,11 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 ### Added
 
 - `deepseek-v41-flash-1214-lora-64k`: DeepSeek-V4.1-Flash-1214 LoRA with 64K context. Like `deepseek-v41-flash-1017-lora-64k`, it trains on B300 or B200.
-- Add `qwen35-9b-vision-lora-16k`, a Qwen3.5-9B LoRA recipe that trains on prompts with images. Send images as `ImageChunk`s in `ModelInput`, for training and for sampling; the vision tower stays frozen. See [Image inputs](docs/deployment-configs.md#image-inputs).
+- Add `qwen35-9b-vision-lora-16k`, a Qwen3.5-9B LoRA recipe that trains on prompts with images. Send images as `ImageChunk`s in `ModelInput`, for training and for sampling, or as base64 `image_url` parts in OpenAI chat messages; the vision tower stays frozen. See [Image inputs](docs/deployment-configs.md#image-inputs).
+
+### Changed
+
+- The OpenAI-compatible chat API takes images only as base64 data URLs, and only on configs that accept image inputs. Image links, file paths, video parts and audio parts now fail with a 400. Before, Qwen3.5 samplers fetched the link or opened the path.
 
 ### Fixed
 

@@ -536,6 +536,7 @@ async def openai_task(
     headers: dict[str, str] | None = None,
     context_length: int | None = None,
     context_reserve_tokens: int = 1,
+    accepts_images: bool = False,
     timeout: float = 3000.0,
     retry_timeout: float = OPENAI_RETRY_TIMEOUT_SECONDS,
     on_wait: Callable[[], Awaitable[None]] | None = None,
@@ -544,6 +545,7 @@ async def openai_task(
     """Forward one OpenAI-compatible request. Yields the status, then the body."""
     route = task["payload"]["route"]
     body = dict(task["payload"]["body"])
+    _check_chat_media(body.get("messages"), accepts_images)
     model = body.pop("model")
     # SGLang reads "<base>:<adapter>" model names as adapter requests.
     body["model"] = "default"
@@ -645,6 +647,29 @@ async def openai_task(
 
 class _Retry(Exception):
     pass
+
+
+_TEXT_PARTS = frozenset({"text", "thinking", "reasoning", "tool_reference"})
+
+
+def _check_chat_media(messages: object, accepts_images: bool) -> None:
+    """Lets images through only as base64 data; SGLang would fetch a URL or open a path."""
+    for message in messages if isinstance(messages, list) else ():
+        content = message.get("content") if isinstance(message, dict) else None
+        for part in content if isinstance(content, list) else ():
+            kind = part.get("type") if isinstance(part, dict) else None
+            if kind in _TEXT_PARTS:
+                continue
+            if kind != "image_url":
+                raise ValueError(f"content parts of type {kind!r} are not supported")
+            if not accepts_images:
+                raise ValueError("this deployment does not accept image inputs")
+            image = part.get("image_url")
+            url = image.get("url") if isinstance(image, dict) else image
+            if not isinstance(url, str) or not url.startswith("data:image/"):
+                raise ValueError(
+                    "send images as base64 data URLs, such as data:image/png;base64,..."
+                )
 
 
 def _openai_result(content: bytes, model: str, stats: dict[str, Any] | None) -> bytes:

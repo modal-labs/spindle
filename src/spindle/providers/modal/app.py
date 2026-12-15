@@ -547,6 +547,7 @@ async def execute_openai(task: dict):
             client=_pool_http_client(),
             headers=proxy_auth_headers(),
             context_length=pool.definition.max_context_length,
+            accepts_images=pool.definition.image_token_id is not None,
             on_wait=pool.on_wait,
             stats=stats,
         ):

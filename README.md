@@ -305,7 +305,7 @@ Set `model` to a base model name such as `Qwen/Qwen3.5-9B`, to a checkpoint save
 
 Chat replies put reasoning in `reasoning_content` and tool calls in `tool_calls` only when the sampler runs a reasoning parser and a tool-call parser. Without them, both come back as text in `content`. Set them in your config's `overrides`, for example `"sglang_cfg.reasoning_parser": "qwen3"` and `"sglang_cfg.tool_call_parser": "qwen3_coder"` for Qwen3.5. See [Customize the Spindle server](#customize-the-spindle-server).
 
-The API serves LoRA configs. Full-parameter configs and scoped runs do not support it yet, and neither do image inputs or `prompt_chunks`.
+The API serves LoRA configs. Full-parameter configs and scoped runs do not support it yet, and `prompt_chunks` is not supported. Chat messages can carry images on configs that accept them; see [Image inputs](docs/deployment-configs.md#image-inputs).
 
 ## Full-parameter training
 
