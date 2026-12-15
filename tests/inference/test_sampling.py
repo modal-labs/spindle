@@ -389,7 +389,7 @@ def test_prompt_logprobs_last_n_scores_only_the_suffix() -> None:
                 "prompt_logprobs_last_n": 1,
                 "prompt": {"chunks": [{"type": "image", "data": "x"}]},
             },
-            "only encoded_text",
+            "need expected_tokens",
         ),
         (
             {
@@ -482,6 +482,116 @@ def test_prompt_filling_context_is_rejected() -> None:
                 "http://rollout",
                 context_length=3,
                 transport=httpx.MockTransport(lambda _: response(7)),
+            )
+        )
+
+
+IMAGE_TOKEN = 9
+
+
+def image_task(*chunks: dict) -> dict:
+    request = task()
+    request["payload"]["prompt"]["chunks"] = list(chunks)
+    request["payload"]["sampling_params"] = {}
+    return request
+
+
+def image_chunk(expected_tokens: int | None = 4) -> dict:
+    return {
+        "type": "image",
+        "data": "aW1n",
+        "format": "png",
+        "expected_tokens": expected_tokens,
+    }
+
+
+def text_chunk(*tokens: int) -> dict:
+    return {"type": "encoded_text", "tokens": list(tokens)}
+
+
+def image_response(prompt_tokens: int) -> httpx.Response:
+    reply = response(7)
+    meta = json.loads(reply.content)["meta_info"]
+    return httpx.Response(
+        200, json={"meta_info": {**meta, "prompt_tokens": prompt_tokens}}
+    )
+
+
+def test_image_chunks_reach_the_sampler_as_placeholders_with_their_images() -> None:
+    body = {}
+    stats: dict = {}
+
+    def handle(http_request: httpx.Request) -> httpx.Response:
+        body.update(json.loads(http_request.content))
+        return image_response(7)
+
+    asyncio.run(
+        sample_task(
+            image_task(text_chunk(1, 2), image_chunk(), text_chunk(3)),
+            "http://rollout",
+            context_length=16,
+            image_token_id=IMAGE_TOKEN,
+            transport=httpx.MockTransport(handle),
+            stats=stats,
+        )
+    )
+
+    assert body["input_ids"] == [1, 2, IMAGE_TOKEN, 3]
+    assert body["image_data"] == ["data:image/png;base64,aW1n"]
+    assert body["sampling_params"]["max_new_tokens"] == 16 - 7 - 1
+    assert stats["prompt_tokens"] == 7
+
+
+UNDECODABLE = httpx.Response(
+    400,
+    json={
+        "error": {
+            "message": "Error while loading data data:image/png;base64,aW1n...: "
+            "Could not decode image"
+        }
+    },
+)
+
+
+@pytest.mark.parametrize(
+    ("chunks", "image_token_id", "reply", "message"),
+    [
+        ([image_chunk()], None, image_response(4), "does not accept image inputs"),
+        ([image_chunk(None)], IMAGE_TOKEN, image_response(4), "need expected_tokens"),
+        (
+            [text_chunk(1, IMAGE_TOKEN), image_chunk()],
+            IMAGE_TOKEN,
+            image_response(6),
+            "reserved",
+        ),
+        (
+            [text_chunk(1), image_chunk(5)],
+            IMAGE_TOKEN,
+            image_response(5),
+            "encodes it as 5",
+        ),
+        (
+            [image_chunk()],
+            IMAGE_TOKEN,
+            UNDECODABLE,
+            "^Error while loading data <image>: Could not decode image$",
+        ),
+    ],
+)
+def test_image_prompts_the_sampler_cannot_serve_are_rejected(
+    chunks: list[dict],
+    image_token_id: int | None,
+    reply: httpx.Response,
+    message: str,
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        asyncio.run(
+            sample_task(
+                image_task(*chunks),
+                "http://rollout",
+                context_length=16,
+                image_token_id=image_token_id,
+                transport=httpx.MockTransport(lambda _: reply),
             )
         )
 

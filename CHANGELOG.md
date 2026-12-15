@@ -7,7 +7,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 ### Added
 
 - `deepseek-v41-flash-1214-lora-64k`: DeepSeek-V4.1-Flash-1214 LoRA with 64K context. Like `deepseek-v41-flash-1017-lora-64k`, it trains on B300 or B200.
-- Add `qwen35-9b-vision-lora-16k`, a Qwen3.5-9B LoRA recipe that trains on prompts with images. Send images as `ImageChunk`s in `ModelInput`; the vision tower stays frozen. Sampling does not accept images. See [Image inputs](docs/deployment-configs.md#image-inputs).
+- Add `qwen35-9b-vision-lora-16k`, a Qwen3.5-9B LoRA recipe that trains on prompts with images. Send images as `ImageChunk`s in `ModelInput`, for training and for sampling; the vision tower stays frozen. See [Image inputs](docs/deployment-configs.md#image-inputs).
 
 ### Fixed
 

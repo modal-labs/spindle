@@ -169,6 +169,10 @@ class DeploymentConfig(BaseModel):
         return self.recipe.max_context_length
 
     @property
+    def image_token_id(self) -> int | None:
+        return self.recipe.image_token_id
+
+    @property
     def definition_id(self) -> str:
         return self.recipe.name
 

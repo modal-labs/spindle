@@ -159,9 +159,15 @@ model_input = ModelInput(
 - A request with an image the trainer cannot decode fails by itself. Other clients on the same trainer keep training.
 - Image positions count toward `max_context_length`.
 
-Sampling does not accept image inputs. Every other bundled config rejects image chunks.
+Sampling takes the same image chunks in the prompt, on the base model and on trained adapters:
 
-To accept images on your own Qwen3.5 LoRA config, use `miles-v0.2.0-9e5c16c` with `megatron_to_hf_mode = "raw"` and add the three `miles_cfg.cli_options` overrides from the [vision recipe](../src/spindle/configs/qwen35_9b_vision_lora_16k.py).
+- Each image chunk in a sampling prompt needs `expected_tokens`. The tinker-cookbook renderers set it.
+- If `expected_tokens` differs from the sampler's count, the request fails with both prompt lengths.
+- Prompt logprobs have one entry per position, including image positions.
+
+Every other bundled config rejects image chunks.
+
+To accept images on your own Qwen3.5 LoRA config, use `miles-v0.2.0-9e5c16c` with `megatron_to_hf_mode = "raw"` add the three `miles_cfg.cli_options` overrides from the [vision recipe](../src/spindle/configs/qwen35_9b_vision_lora_16k.py), and set `image_token_id` to the id of the model's `<|image_pad|>` token.
 
 ## Spec decoding
 

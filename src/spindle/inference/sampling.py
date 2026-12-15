@@ -16,6 +16,7 @@ from stitch.types import VersionRef
 if TYPE_CHECKING:
     from .native_router import NativeRouter as Router
 
+from spindle.errors import without_image_data
 from spindle.telemetry.sample_stats import SampleAttempt, event_sink, timing_metadata
 from spindle.telemetry.http_trace import HTTPTrace
 from spindle.stability import (
@@ -65,6 +66,7 @@ async def sample_task(
     context_length: int | None = None,
     context_reserve_tokens: int = 1,
     stop_token_ids_only: bool = False,
+    image_token_id: int | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     client: httpx.AsyncClient | None = None,
     api_key: str | None = None,
@@ -76,11 +78,12 @@ async def sample_task(
     router: Router | None = None,
 ) -> dict[str, Any]:
     request = task["payload"]
-    prompt = _prompt_tokens(request["prompt"])
+    prompt, images = _prompt_tokens(request["prompt"], image_token_id)
+    prompt_length = _prompt_length(request["prompt"])
     params = _sampling_params(
         request.get("sampling_params") or {},
         remaining_context=(
-            context_length - len(prompt) - context_reserve_tokens
+            context_length - prompt_length - context_reserve_tokens
             if context_length is not None
             else None
         ),
@@ -126,16 +129,16 @@ async def sample_task(
     topk_prompt_logprobs = int(request.get("topk_prompt_logprobs") or 0)
     last_n = request.get("prompt_logprobs_last_n")
     # SGLang leaves the first scored position empty, so start one token early.
-    logprob_start_len = len(prompt) - last_n - 1 if last_n else 0
+    logprob_start_len = prompt_length - last_n - 1 if last_n else 0
     routed_experts_start_len = (
         capture_plan.routed_experts_start_len
         if capture_plan is not None and capture_plan.routed_experts
         else 0
     )
-    if routed_experts_start_len > len(prompt):
+    if routed_experts_start_len > prompt_length:
         raise ValueError(
             f"routed_experts_start_len ({routed_experts_start_len}) exceeds "
-            f"prompt length ({len(prompt)})"
+            f"prompt length ({prompt_length})"
         )
     if data_parallel_size < 1:
         raise ValueError("data_parallel_size must be positive")
@@ -187,6 +190,7 @@ async def sample_task(
                 _sample_one(
                     active_client,
                     prompt,
+                    images,
                     params,
                     model_id=model_id,
                     version=version,
@@ -226,6 +230,13 @@ async def sample_task(
             )
         )
 
+    if images:
+        expanded = (outputs[0].get("meta_info") or {}).get("prompt_tokens")
+        if expanded != prompt_length:
+            raise ValueError(
+                f"the images' expected_tokens make this prompt {prompt_length} tokens, "
+                f"but this model encodes it as {expanded}"
+            )
     sequences = [_sequence(output) for output in outputs]
     if stats is not None:
         meta = outputs[0].get("meta_info") or {}
@@ -234,8 +245,8 @@ async def sample_task(
         stats["wait_s"] = sum(row.get("wait_s", 0.0) for row in sequence_stats)
         stats["reroutes"] = sum(row.get("reroutes", 0) for row in sequence_stats)
         stats.update(
-            prompt_tokens=len(prompt),
-            prefill_tokens=len(prompt) * num_samples,
+            prompt_tokens=prompt_length,
+            prefill_tokens=prompt_length * num_samples,
             cached_prompt_tokens=sum(
                 int((output.get("meta_info") or {}).get("cached_tokens") or 0)
                 for output in outputs
@@ -263,6 +274,7 @@ async def sample_task(
 async def _sample_one(
     client: httpx.AsyncClient,
     prompt: list[int],
+    images: list[str],
     params: dict[str, Any],
     *,
     model_id: str | None,
@@ -296,6 +308,8 @@ async def _sample_one(
         "return_logprob": True,
         "routed_dp_rank": routed_dp_rank,
     }
+    if images:
+        body["image_data"] = images
     body.update(
         {
             key: value
@@ -441,6 +455,8 @@ async def _sample_one(
                 )
             )
             if not retryable:
+                if response.status_code == 400 and images:
+                    raise ValueError(without_image_data(_error_message(response)))
                 if response.is_error:
                     raise RuntimeError(
                         f"rollout generate returned {response.status_code}: {response.text[:500]}"
@@ -752,7 +768,7 @@ def validate_sample_request(request: dict[str, Any]) -> None:
     def _get_prompt_length() -> int:
         nonlocal prompt_length
         if prompt_length is None:
-            prompt_length = sum(map(len, _chunk_tokens(request.get("prompt") or {})))
+            prompt_length = _prompt_length(request.get("prompt") or {})
         return prompt_length
 
     if (
@@ -792,29 +808,70 @@ def validate_sample_request(request: dict[str, Any]) -> None:
         )
 
 
-def _chunk_tokens(prompt: dict[str, Any]) -> list[list[Any]]:
+def _error_message(response: httpx.Response) -> str:
+    try:
+        return str(response.json()["error"]["message"])
+    except (ValueError, KeyError, TypeError):
+        return response.text[:500]
+
+
+def _prompt_chunks(prompt: dict[str, Any]) -> list[dict[str, Any]]:
     if not isinstance(prompt, dict):
         raise ValueError("prompt must be an object with chunks")
-    chunks = []
-    for chunk in prompt.get("chunks") or ():
-        if not isinstance(chunk, dict) or chunk.get("type") != "encoded_text":
-            raise ValueError("only encoded_text prompt chunks are supported")
-        values = chunk.get("tokens")
-        if not isinstance(values, list):
-            raise ValueError("encoded_text tokens must be integers")
-        chunks.append(values)
+    chunks = list(prompt.get("chunks") or ())
+    for chunk in chunks:
+        kind = chunk.get("type") if isinstance(chunk, dict) else None
+        if kind == "encoded_text":
+            if not isinstance(chunk.get("tokens"), list):
+                raise ValueError("encoded_text tokens must be integers")
+        elif kind == "image":
+            expected = chunk.get("expected_tokens")
+            if type(expected) is not int or expected < 1:
+                raise ValueError(
+                    "image chunks in a sampling prompt need expected_tokens"
+                )
+        else:
+            raise ValueError("only encoded_text and image prompt chunks are supported")
     return chunks
 
 
-def _prompt_tokens(prompt: dict[str, Any]) -> list[int]:
+def _prompt_length(prompt: dict[str, Any]) -> int:
+    """Tokens in the prompt once each image is expanded."""
+    return sum(
+        chunk["expected_tokens"] if chunk["type"] == "image" else len(chunk["tokens"])
+        for chunk in _prompt_chunks(prompt)
+    )
+
+
+def _prompt_tokens(
+    prompt: dict[str, Any], image_token_id: int | None = None
+) -> tuple[list[int], list[str]]:
+    """Prompt tokens with one placeholder per image, and the images as data URLs."""
     tokens: list[int] = []
-    for values in _chunk_tokens(prompt):
+    images: list[str] = []
+    for chunk in _prompt_chunks(prompt):
+        if chunk["type"] == "image":
+            if image_token_id is None:
+                raise ValueError("this deployment does not accept image inputs")
+            if chunk.get("format") not in ("png", "jpeg") or not isinstance(
+                chunk.get("data"), str
+            ):
+                raise ValueError("image chunks need base64 png or jpeg data")
+            tokens.append(image_token_id)
+            images.append(f"data:image/{chunk['format']};base64,{chunk['data']}")
+            continue
+        values = chunk["tokens"]
         if any(
             isinstance(token, bool) or not isinstance(token, int) for token in values
         ):
             raise ValueError("encoded_text tokens must be integers")
+        if image_token_id in values:
+            raise ValueError(
+                f"encoded_text tokens contain {image_token_id}, which is reserved "
+                "for images; send images as image chunks"
+            )
         tokens.extend(values)
-    return tokens
+    return tokens, images
 
 
 def _sampling_params(

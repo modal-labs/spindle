@@ -513,6 +513,7 @@ async def execute_sample(task: dict) -> dict:
             client=_pool_http_client(),
             context_length=pool.definition.max_context_length,
             stop_token_ids_only=pool.stop_token_ids_only,
+            image_token_id=pool.definition.image_token_id,
             router=pool.router,
             on_wait=pool.on_wait,
             stats=stats,
