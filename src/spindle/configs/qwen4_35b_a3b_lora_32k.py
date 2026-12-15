@@ -16,6 +16,7 @@ class Config(Parent):
         **Parent.trainer_env,
         "HF_MODULES_CACHE": "/tmp/huggingface/modules",
         "CUBLAS_WORKSPACE_CONFIG": ":4096:8",
+        "TORCH_ALLOW_TF32_CUBLAS_OVERRIDE": "1",
     }
     inference_gpu = "B300"
     inference_gpus_per_node = 1
@@ -43,6 +44,7 @@ class Config(Parent):
         "miles_cfg.max_lora_slots": 4,
         "miles_cfg.cli_options.moe_permute_fusion": False,
         "miles_cfg.cli_options.deterministic_mode": True,
+        "miles_cfg.cli_options.experts_shared_outer_loras": True,
         "miles_cfg.cli_options.custom_model_provider_path": (
             "miles_plugins.models.qwen3_8_next.model_provider."
             "get_qwen3_8_next_model_provider"
@@ -60,6 +62,7 @@ class Config(Parent):
         "sglang_cfg.cuda_graph_backend_prefill": "breakable",
         "sglang_cfg.linear_attn_prefill_backend": "flashinfer",
         "sglang_cfg.mamba_ssm_dtype": "float32",
+        "sglang_cfg.experts_shared_outer_loras": True,
     }
 
 
