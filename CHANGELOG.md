@@ -4,6 +4,10 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ## Unreleased
 
+### Fixed
+
+- The OpenAI-compatible chat API now refuses image, video and audio content parts with a 400. It passed them to the sampler, which fetched any link and tried to open any file path it was given as an image.
+
 ## 0.2.0 - 2026-12-18
 
 This release adds six Loom recipes, parallel sampler exports and support for resuming compatible Miles training runs on Loom.
