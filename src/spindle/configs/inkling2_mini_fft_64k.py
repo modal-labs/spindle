@@ -17,7 +17,7 @@ class Config(BaseConfig):
     parameterization = "full"
     backend = "miles"
     trainer_image = "miles-v0.2.0-e57c01c-inkling2-mini-fft"
-    inference_image = "sglang-inkling2-mini-4625c44"
+    inference_image = "sglang-inkling2-mini-4625c44-admin"
     inference_weight_update = "reload"
     max_context_length = 65536
     trainer_gpu = "B300"

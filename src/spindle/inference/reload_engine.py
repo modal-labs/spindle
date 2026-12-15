@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import struct
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
+import httpx
 import numpy as np
 from safetensors import safe_open
-from stitch.engines.sglang import SGLangEngine
+from stitch.engines.sglang import SGLangEngine, _raise_for_engine
 from stitch.types import VersionManifest, VersionRef
 
 from spindle.backends.megatron_runtime.fft.delta import apply_sparse_overwrite
@@ -26,6 +29,31 @@ class ReloadSGLangEngine(SGLangEngine):
         self.checkpoint_dir = Path(checkpoint_dir)
         self._local_version: int | None = None
         self._tensors: dict[str, tuple[Path, int, int]] = {}
+        key = os.environ.get("SPINDLE_SGLANG_ADMIN_KEY")
+        self._headers = {"Authorization": f"Bearer {key}"} if key else {}
+
+    async def _post(
+        self,
+        path: str,
+        payload: dict[str, Any],
+        *,
+        timeout: float | None,
+        action: str | None = None,
+    ) -> None:
+        async with httpx.AsyncClient(
+            timeout=timeout, trust_env=False, headers=self._headers
+        ) as client:
+            response = await client.post(f"{self._base_url}{path}", json=payload)
+        _raise_for_engine(response, action or path)
+
+    async def _get(self, path: str, *, ok: tuple[int, ...] = (200,)) -> httpx.Response:
+        async with httpx.AsyncClient(
+            timeout=self._control_timeout, trust_env=False, headers=self._headers
+        ) as client:
+            response = await client.get(f"{self._base_url}{path}")
+        if response.status_code not in ok:
+            _raise_for_engine(response, path)
+        return response
 
     async def initialize_update_destination(self, boot_version: int = 0) -> None:
         model_info = await self._get_json("/model_info")
