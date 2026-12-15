@@ -105,7 +105,6 @@ class SnapshotBulletin:
         source = Path(source_dir)
         target = self.snapshot_dir(ref)
         with self._lock, ThreadPoolExecutor(max_workers=1) as hasher:
-            # Hash the source while it is copied; both read the same files.
             manifest = hasher.submit(_manifest, ref, source)
             created = self._install(target, source, manifest)
             if not created:
