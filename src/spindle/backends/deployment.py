@@ -229,6 +229,16 @@ def resolve_backend_settings(spec, asset_path):
         **serving_options(spec, draft_model_path),
     }
     if spec.parameterization == "lora":
+        attention_dp_size = (
+            inference.get("dp_size", 1)
+            if inference.get("enable_dp_attention")
+            else inference.get("attn_dp_size", 1)
+        )
+        if inference.get("lora_backend") == "triton_v2" and attention_dp_size > 1:
+            raise ValueError(
+                "sglang_cfg.lora_backend triton_v2 does not support data-parallel "
+                "attention (dp_size > 1 with enable_dp_attention, or attn_dp_size > 1)"
+            )
         miles = MilesBackendConfig(**trainer["miles"])
         inference.update(
             enable_lora=True,

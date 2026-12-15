@@ -349,6 +349,20 @@ def test_invalid_routing_fails_at_deploy(changes, match):
 
 
 @pytest.mark.parametrize(
+    "attention_dp",
+    [
+        dict(sglang_cfg__dp_size=2, sglang_cfg__enable_dp_attention=True),
+        dict(sglang_cfg__attn_dp_size=2),
+    ],
+)
+def test_triton_v2_lora_with_data_parallel_attention_fails_at_deploy(attention_dp):
+    two_gpus = dict(inference_gpus_per_node=2, sglang_cfg__tp_size=2, **attention_dp)
+    with pytest.raises(ValueError, match="triton_v2 does not support data-parallel"):
+        resolved(**two_gpus)
+    assert resolved(**two_gpus, sglang_cfg__lora_backend="csgmv")
+
+
+@pytest.mark.parametrize(
     ("preset", "changes", "routing"),
     [
         ("qwen35-9b-lora-16k", {}, "cache_wait"),

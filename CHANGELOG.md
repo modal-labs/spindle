@@ -4,6 +4,10 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ## Unreleased
 
+### Changed
+
+- `spindle deploy` now rejects a LoRA recipe that sets `sglang_cfg.lora_backend` to `triton_v2` together with data-parallel attention (`dp_size` above 1 with `enable_dp_attention`, or `attn_dp_size` above 1). SGLang refuses to start with that combination, so the deploy used to succeed and the sampler then restarted in a loop.
+
 ## 0.1.15 - 2026-12-15
 
 This release adds a 64K Qwen3.6-35B-A3B LoRA recipe for B300, serves the DeepSeek-V4.1-Flash 1214 and 128K sampler experts in MXFP4 again, makes LoRA weight syncs faster, and removes the 100-request cap on full-parameter samplers.
