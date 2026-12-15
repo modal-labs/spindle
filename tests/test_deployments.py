@@ -349,6 +349,21 @@ def test_invalid_routing_fails_at_deploy(changes, match):
 
 
 @pytest.mark.parametrize(
+    ("preset", "changes"),
+    [
+        ("kimi-k3-lora-32k", dict(sglang_cfg__experts_shared_outer_loras=False)),
+        (
+            "qwen35-9b-lora-16k",
+            dict(miles_cfg__cli_options__experts_shared_outer_loras=True),
+        ),
+    ],
+)
+def test_trainer_and_sampler_expert_lora_layouts_must_match(preset, changes):
+    with pytest.raises(ValueError, match="experts_shared_outer_loras"):
+        resolved(recipe(preset, **changes))
+
+
+@pytest.mark.parametrize(
     ("preset", "changes", "routing"),
     [
         ("qwen35-9b-lora-16k", {}, "cache_wait"),

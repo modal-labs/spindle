@@ -4,6 +4,10 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ## Unreleased
 
+### Changed
+
+- `spindle deploy` rejects a recipe whose trainer and sampler disagree on `experts_shared_outer_loras`. Before, such a deployment trained adapters the sampler could not serve.
+
 ## 0.1.15 - 2026-12-15
 
 This release adds a 64K Qwen3.6-35B-A3B LoRA recipe for B300, serves the DeepSeek-V4.1-Flash 1214 and 128K sampler experts in MXFP4 again, makes LoRA weight syncs faster, and removes the 100-request cap on full-parameter samplers.

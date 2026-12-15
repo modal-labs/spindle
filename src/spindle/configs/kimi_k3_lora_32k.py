@@ -46,7 +46,6 @@ class Config(BaseConfig):
         "default_lora_alpha": 32,
         "cli_options": {
             "model_name": "kimi_k3",
-            # Must match the sampler's experts_shared_outer_loras.
             "experts_shared_outer_loras": True,
             "attention_backend": "auto",
             "recompute_granularity": "full",
