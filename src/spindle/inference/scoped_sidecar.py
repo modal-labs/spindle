@@ -90,7 +90,12 @@ class AssignedReconciler(Reconciler):
 
 
 def assigned_app(reconciler, engine, registry):
-    app = create_app(reconciler.gate, reconciler, engine)
+    app = create_app(
+        reconciler.gate,
+        reconciler,
+        engine,
+        proxy_max_connections=None,  # ty: ignore[invalid-argument-type]
+    )
 
     @app.middleware("http")
     async def require_current_run(request, call_next):

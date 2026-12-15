@@ -4,6 +4,10 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ## Unreleased
 
+### Fixed
+
+- Full-parameter samplers now run as many concurrent requests as `sglang_cfg.max_running_requests` allows. The replica's weight-sync proxy capped each one at 100, so a 256-sample Qwen3.6-35B-A3B rollout ran in waves on one replica.
+
 ### Added
 
 - `qwen36-35b-a3b-lora-64k`: Qwen3.6-35B-A3B LoRA with 64K context on B300. The trainer runs on 4xB300, and each sampler replica runs on one B300 with TRT-LLM attention.
