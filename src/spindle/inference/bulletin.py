@@ -9,6 +9,7 @@ import tempfile
 import threading
 import uuid
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -102,12 +103,12 @@ class SnapshotBulletin:
 
     def publish(self, ref: VersionRef, source_dir: str | Path) -> bool:
         source = Path(source_dir)
-        manifest = _manifest(ref, source)
         target = self.snapshot_dir(ref)
-        with self._lock:
+        with self._lock, ThreadPoolExecutor(max_workers=1) as hasher:
+            manifest = hasher.submit(_manifest, ref, source)
             created = self._install(target, source, manifest)
             if not created:
-                if _read_manifest(target) != manifest:
+                if _read_manifest(target) != manifest.result():
                     raise ImmutableSnapshotError(ref.identity)
                 current = self.read_latest(ref.run_id)  # ty: ignore[invalid-argument-type]
                 if current is not None and current.version > ref.version:
@@ -121,7 +122,7 @@ class SnapshotBulletin:
         self,
         target: Path,
         source: Path,
-        manifest: dict[str, Any],
+        manifest: Future[dict[str, Any]],
     ) -> bool:
         if target.exists():
             return False
@@ -132,7 +133,7 @@ class SnapshotBulletin:
             for name in PEFT_FILES:
                 shutil.copy2(source / name, temp / name)
             (temp / _MANIFEST).write_text(
-                json.dumps(manifest, sort_keys=True, separators=(",", ":")),
+                json.dumps(manifest.result(), sort_keys=True, separators=(",", ":")),
                 encoding="utf-8",
             )
             try:

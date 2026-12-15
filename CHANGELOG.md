@@ -4,9 +4,22 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ## Unreleased
 
+### Added
+
+- `qwen36-35b-a3b-lora-64k`: Qwen3.6-35B-A3B LoRA with 64K context on B300. The trainer runs on 4xB300, and each sampler replica runs on one B300 with TRT-LLM attention.
+
+### Changed
+
+- Publishing a LoRA adapter for the sampler hashes its files while copying them instead of before, so each weight sync finishes sooner.
+- `deepseek-v41-flash-1214-lora-64k` and `deepseek-v41-flash-lora-128k` serve routed experts in native MXFP4 again, now that the sampler releases each adapter file after loading it. RL weight syncs work. Both samplers run on Blackwell only, and the 128K sampler needs 4xB300 instead of 8.
+
+## 0.1.14 - 2026-12-14
+
+This patch release fixes RL on `deepseek-v41-flash-1214-lora-64k` and `deepseek-v41-flash-lora-128k`, which stalled after the first weight sync in 0.1.13.
+
 ### Fixed
 
-- RL on `deepseek-v41-flash-1214-lora-64k` and `deepseek-v41-flash-lora-128k` no longer stalls once the trainer publishes a new adapter. With native MXFP4 experts, SGLang kept each loaded adapter file open, so the sampler could not reload the adapter volume and every request for the latest policy failed. Both samplers keep native MXFP4 experts. SGLang now copies each adapter into memory when it loads it.
+- RL on `deepseek-v41-flash-1214-lora-64k` and `deepseek-v41-flash-lora-128k` no longer stalls once the trainer publishes a new adapter. With native MXFP4 experts, SGLang kept each loaded adapter file open, so the sampler could not reload the adapter volume and every request for the latest policy failed. Both samplers serve experts in FP8 again: the 1214 sampler can also run on H200, and the 128K sampler is back on 8xB300.
 
 ## 0.1.13 - 2026-12-14
 
