@@ -15,6 +15,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 ### Changed
 
 - Publishing a LoRA adapter for the sampler hashes its files while copying them instead of before, so each weight sync finishes sooner.
+- `deepseek-v41-flash-1214-lora-64k` and `deepseek-v41-flash-lora-128k` serve routed experts in native MXFP4 again, now that the sampler releases each adapter file after loading it. RL weight syncs work. Both samplers run on Blackwell only, and the 128K sampler needs 4xB300 instead of 8.
 
 ## 0.1.14 - 2026-12-14
 
