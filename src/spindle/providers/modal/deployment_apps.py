@@ -673,7 +673,13 @@ def build_rollout_app(
                             "capture_experts_per_token": experts_per_token,
                         }
                 self.sidecar = (
-                    start_lora_sidecar(**kwargs, **lora_capture_kwargs)  # ty: ignore[invalid-argument-type]
+                    start_lora_sidecar(
+                        **kwargs,  # ty: ignore[invalid-argument-type]
+                        **lora_capture_kwargs,
+                        experts_shared_outer_loras=bool(
+                            options.get("experts_shared_outer_loras")
+                        ),
+                    )
                     if lora
                     else start_fft_sidecar(
                         **kwargs,  # ty: ignore[invalid-argument-type]

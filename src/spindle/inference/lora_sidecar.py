@@ -4,6 +4,8 @@ import argparse
 import asyncio
 import json
 import os
+import re
+import struct
 import time
 import uuid
 from collections import Counter
@@ -49,6 +51,52 @@ def _routing_adapter(payload: dict) -> str:
 
 
 FETCH_METRICS_TIMEOUT_SECONDS = 2.0
+_NUMBERED_EXPERT = re.compile(r"\.experts\.\d+\.")
+_MAX_SAFETENSORS_HEADER_BYTES = 100 << 20
+
+
+class AdapterLayoutMismatch(Exception):
+    pass
+
+
+def _expert_outer_is_shared(adapter_dir: Path) -> bool | None:
+    """Read the MoE expert LoRA layout from the safetensors header; None if it has no expert LoRA."""
+    # SGLang reports unreadable files when it loads them.
+    try:
+        with (adapter_dir / "adapter_model.safetensors").open("rb") as f:
+            (size,) = struct.unpack("<Q", f.read(8))
+            if size > _MAX_SAFETENSORS_HEADER_BYTES:
+                return None
+            header = json.loads(f.read(size))
+        shapes = {
+            name: tensor["shape"]
+            for name, tensor in header.items()
+            if name != "__metadata__"
+        }
+    except (struct.error, ValueError, TypeError, KeyError, AttributeError):
+        return None
+    leading_dims = set()
+    for name, shape in shapes.items():
+        if _NUMBERED_EXPERT.search(name):
+            return False
+        if ".experts." in name and len(shape) == 3:
+            leading_dims.add(shape[0])
+    if not leading_dims:
+        return None
+    return 1 in leading_dims
+
+
+def _check_adapter_layout(adapter_dir: Path, experts_shared_outer_loras: bool) -> None:
+    shared = _expert_outer_is_shared(adapter_dir)
+    if shared is None or shared == experts_shared_outer_loras:
+        return
+    layouts = {True: "shared-outer", False: "per-expert"}
+    raise AdapterLayoutMismatch(
+        f"adapter has a {layouts[shared]} MoE expert LoRA layout, but this "
+        f"deployment serves {layouts[experts_shared_outer_loras]} adapters "
+        "(sglang_cfg.experts_shared_outer_loras). Sample from an adapter trained "
+        "with the same layout, or deploy a recipe whose layout matches it."
+    )
 
 
 def create_app(
@@ -60,6 +108,7 @@ def create_app(
     capture_store: CaptureStore | None = None,
     capture_num_layers: int | None = None,
     capture_experts_per_token: int | None = None,
+    experts_shared_outer_loras: bool = False,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -245,8 +294,10 @@ def create_app(
             return None
         try:
             ref, registration_error = await _prepare_adapter(
-                app, bulletin, str(run_id), constraint
+                app, bulletin, str(run_id), constraint, experts_shared_outer_loras
             )
+        except AdapterLayoutMismatch as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
         except (SnapshotNotFound, ValueError) as exc:
             return JSONResponse(
                 {"error": f"adapter version is not ready: {exc}"},
@@ -405,6 +456,7 @@ async def _prepare_adapter(
     bulletin: SnapshotBulletin,
     run_id: str,
     constraint: VersionConstraint,
+    experts_shared_outer_loras: bool = False,
 ) -> tuple[VersionRef, httpx.Response | None]:
     ref = (
         VersionRef(run_id, constraint.exact_version)
@@ -448,6 +500,10 @@ async def _prepare_adapter(
                     if resolved.identity in app.state.registered_adapters:
                         return resolved, None
                     path = await asyncio.to_thread(bulletin.resolve, resolved)
+                # SGLang accepts a mismatched layout, then its scheduler fails on the next batch.
+                await asyncio.to_thread(
+                    _check_adapter_layout, path, experts_shared_outer_loras
+                )
                 response = await app.state.client.post(
                     "/load_lora_adapter",
                     json={
@@ -609,6 +665,7 @@ def main() -> None:
     parser.add_argument("--capture-app-id", default="")
     parser.add_argument("--capture-num-layers", type=int, default=None)
     parser.add_argument("--capture-experts-per-token", type=int, default=None)
+    parser.add_argument("--experts-shared-outer-loras", action="store_true")
     args = parser.parse_args()
 
     refresh = None
@@ -629,6 +686,7 @@ def main() -> None:
             capture_store=capture_store,
             capture_num_layers=args.capture_num_layers,
             capture_experts_per_token=args.capture_experts_per_token,
+            experts_shared_outer_loras=args.experts_shared_outer_loras,
         ),
         host=args.host,
         port=args.port,

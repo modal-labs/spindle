@@ -4,6 +4,10 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ## Unreleased
 
+### Fixed
+
+- A LoRA sampler now rejects an adapter whose MoE expert layout (per-expert or shared-outer) does not match its deployment with a 400 error. Before, it loaded the adapter: a per-expert adapter on a shared-outer sampler crashed the replica on the next request, and a shared-outer adapter on a per-expert sampler applied its shared factor to only the first expert.
+
 ## 0.1.15 - 2026-12-15
 
 This release adds a 64K Qwen3.6-35B-A3B LoRA recipe for B300, serves the DeepSeek-V4.1-Flash 1214 and 128K sampler experts in MXFP4 again, makes LoRA weight syncs faster, and removes the 100-request cap on full-parameter samplers.
