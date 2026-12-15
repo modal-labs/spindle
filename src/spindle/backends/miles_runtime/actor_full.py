@@ -266,7 +266,7 @@ class FullTinkerActor(MegatronTrainRayActor):
         return bool(self.args.backend.use_distributed_optimizer)
 
     def _checkpoint_weights(self) -> Iterator[tuple[str, torch.Tensor]]:
-        buckets = self._hf_weights.iter_hf_weights(None)
+        buckets = self._hf_weights.iter_hf_weights(dict(self._named_actor_weights()))
         if dist.get_rank() != 0:
             for _ in buckets:
                 pass

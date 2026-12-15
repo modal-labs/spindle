@@ -917,7 +917,7 @@ def test_full_parameter_miles_trains_converted_weights_without_adapters():
     assert miles.hf_checkpoint == "/root/.cache/spindle-weights/inkling2-bf16"
     arguments = miles.miles_arguments()
     assert not any("lora" in argument for argument in arguments)
-    assert arguments[arguments.index("--rollout-batch-size") + 1] == "8"
+    assert arguments[arguments.index("--rollout-batch-size") + 1] == "4"
     assert row.inference_settings["weight_version"] == "0"
     assert "weight_update_staging" not in row.inference_settings
 

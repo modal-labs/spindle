@@ -33,7 +33,8 @@ class Config(BaseConfig):
         "tensor_model_parallel_size": 1,
         "expert_model_parallel_size": 8,
         "expert_tensor_parallel_size": 1,
-        "max_tokens_per_gpu": 65536,
+        "context_parallel_size": 2,
+        "max_tokens_per_gpu": 32768,
         "cli_options": {
             **cast(dict[str, Any], SmallConfig.miles_cfg["cli_options"]),
             "use_distributed_optimizer": True,
