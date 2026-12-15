@@ -42,6 +42,7 @@ class Config(BaseConfig):
     inference_gpu = ["H200", "B300", "B200"]
     inference_gpus_per_node = 2
     inference_target_concurrency = 64
+    inference_scaledown_window_s = 1200
     sglang_cfg = {
         "tp_size": 2,
         "ep_size": 1,
