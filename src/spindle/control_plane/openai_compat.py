@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+import re
+from typing import Any, Protocol
 
 OPENAI_PREFIX = "/oai/api/v1"
 
@@ -102,3 +103,60 @@ def openai_error_body(status_code: int, content: bytes) -> dict[str, Any]:
     else:
         message, kind = body, "invalid_request"
     return {"error": {"message": str(message), "type": kind, "code": status_code}}
+
+
+CAPTURE_HEADER = "x-spindle-capture"
+_CAPTURE_ID = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_CAPTURE_FIELDS = ("logprobs", "return_token_ids", "return_prompt_token_ids")
+
+
+class OpenAICaptures(Protocol):
+    async def append(self, capture_id: str, turn: dict[str, Any]) -> None: ...
+
+    async def read(self, capture_id: str) -> list[dict[str, Any]]: ...
+
+    async def delete(self, capture_id: str) -> None: ...
+
+
+def capture_id(value: str) -> str:
+    if not _CAPTURE_ID.fullmatch(value) or value in {".", ".."}:
+        raise ValueError("capture ID must be 1-128 letters, digits, '.', '_' or '-'")
+    return value
+
+
+def capture_request(route: str, request: dict[str, Any]) -> tuple[str, ...]:
+    """Ask SGLang for token IDs and logprobs; return the fields the caller omitted."""
+    if route != "chat/completions":
+        raise ValueError("capture supports /chat/completions only")
+    if request.get("stream"):
+        raise ValueError("capture requires stream=false")
+    omitted = tuple(field for field in _CAPTURE_FIELDS if not request.get(field))
+    request.update(dict.fromkeys(_CAPTURE_FIELDS, True))
+    return omitted
+
+
+def captured_turn(
+    request: dict[str, Any], response: dict[str, Any], omitted: tuple[str, ...]
+) -> dict[str, Any]:
+    """The turn to record, and `response` stripped of fields the caller omitted."""
+    (choice,) = response["choices"]
+    turn = {
+        "id": response.get("id"),
+        "created": response.get("created"),
+        "model": request["model"],
+        "messages": request["messages"],
+        "tools": request.get("tools"),
+        "message": choice["message"],
+        "finish_reason": choice.get("finish_reason"),
+        "prompt_token_ids": choice["prompt_token_ids"],
+        "response_token_ids": choice["response_token_ids"],
+        "logprobs": [entry["logprob"] for entry in choice["logprobs"]["content"]],
+    }
+    if "logprobs" in omitted:
+        choice["logprobs"] = None
+    if "return_token_ids" in omitted:
+        choice.pop("response_token_ids")
+        # SGLang also returns prompt IDs for return_token_ids alone.
+        if "return_prompt_token_ids" in omitted:
+            choice.pop("prompt_token_ids")
+    return turn
