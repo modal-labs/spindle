@@ -525,6 +525,7 @@ async def openai_task(
     """Forward one OpenAI-compatible request. Yields the status, then the body."""
     route = task["payload"]["route"]
     body = dict(task["payload"]["body"])
+    _check_chat_media(body.get("messages"))
     model = body.pop("model")
     # SGLang reads "<base>:<adapter>" model names as adapter requests.
     body["model"] = "default"
@@ -626,6 +627,19 @@ async def openai_task(
 
 class _Retry(Exception):
     pass
+
+
+_TEXT_PARTS = frozenset({"text", "thinking", "reasoning", "tool_reference"})
+
+
+def _check_chat_media(messages: object) -> None:
+    """Refuses media parts; SGLang would fetch a URL or open a path it is given."""
+    for message in messages if isinstance(messages, list) else ():
+        content = message.get("content") if isinstance(message, dict) else None
+        for part in content if isinstance(content, list) else ():
+            kind = part.get("type") if isinstance(part, dict) else None
+            if kind not in _TEXT_PARTS:
+                raise ValueError(f"content parts of type {kind!r} are not supported")
 
 
 def _openai_result(content: bytes, model: str, stats: dict[str, Any] | None) -> bytes:

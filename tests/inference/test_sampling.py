@@ -896,6 +896,46 @@ def test_openai_request_pins_the_checkpoint_and_retries_until_it_loads() -> None
     assert sent[1]["weight_version"] == {"min_version": None, "exact_version": 7}
 
 
+@pytest.mark.parametrize(
+    ("part", "error"),
+    [
+        ({"type": "text", "text": "And this?"}, None),
+        (
+            {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+            "'image_url' are not supported",
+        ),
+        (
+            {"type": "video_url", "video_url": {"url": "https://example.com/a.mp4"}},
+            "'video_url' are not supported",
+        ),
+    ],
+)
+def test_openai_chat_sends_the_engine_no_media(part: dict, error: str | None) -> None:
+    calls = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(200, json={"model": "default"})
+
+    content = [{"type": "text", "text": "What is this?"}, part]
+    messages = [
+        {"role": "system", "content": "Answer briefly."},
+        {"role": "assistant", "content": content},
+    ]
+    body = {"model": "Qwen/Qwen3-8B", "messages": messages}
+
+    def run() -> list:
+        return openai_run("chat/completions", body, handle)[0]
+
+    if error is None:
+        assert run()[0]["status"] == 200
+        assert calls == ["/v1/chat/completions"]
+    else:
+        with pytest.raises(ValueError, match=error):
+            run()
+        assert calls == []
+
+
 def test_openai_engine_errors_return_without_retrying() -> None:
     calls = []
 

@@ -12,6 +12,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 - On Miles LoRA recipes, a training request the trainer rejects before running it, such as a datum over the context length or with mismatched target lengths, no longer fails other clients' requests that were batched with it.
 - Training usage now counts image positions for an `ImageChunk` sent without `expected_tokens`.
+- The OpenAI-compatible chat API now refuses image, video and audio content parts with a 400. It passed them to the sampler, which fetched any link and tried to open any file path it was given as an image.
 
 ## 0.2.0 - 2026-12-18
 
