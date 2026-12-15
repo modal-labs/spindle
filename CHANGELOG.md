@@ -6,7 +6,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ### Added
 
-- `qwen36-35b-a3b-lora-64k`: Qwen3.6-35B-A3B LoRA with 64K context on B300. The trainer runs on 8xB300, and each sampler replica runs on one B300 with TRT-LLM attention.
+- `qwen36-35b-a3b-lora-64k`: Qwen3.6-35B-A3B LoRA with 64K context on B300. The trainer runs on 4xB300, and each sampler replica runs on one B300 with TRT-LLM attention.
 
 ## 0.1.14 - 2026-12-14
 
