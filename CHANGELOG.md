@@ -4,6 +4,10 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ## Unreleased
 
+### Changed
+
+- `triton_v2` LoRA sampler recipes now pin `sglang-v0.5.23-d05b595` (and `sglang-v0.5.23-d05b595-qwen4` for Qwen4), which adds data-parallel attention (`--attn-dp-size > 1`) support to `triton_v2` and `lora_cutedsl`.
+
 ## 0.1.15 - 2026-12-15
 
 This release adds a 64K Qwen3.6-35B-A3B LoRA recipe for B300, serves the DeepSeek-V4.1-Flash 1214 and 128K sampler experts in MXFP4 again, makes LoRA weight syncs faster, and removes the 100-request cap on full-parameter samplers.
