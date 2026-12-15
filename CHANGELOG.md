@@ -4,9 +4,9 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ## Unreleased
 
-### Fixed
+## 0.1.15 - 2026-12-15
 
-- Full-parameter samplers now run as many concurrent requests as `sglang_cfg.max_running_requests` allows. The replica's weight-sync proxy capped each one at 100, so a 256-sample Qwen3.6-35B-A3B rollout ran in waves on one replica.
+This release speeds up long-context RL on Qwen3.6-35B-A3B LoRA, adds a 64K Qwen3.6-35B-A3B LoRA recipe for B300, and serves the DeepSeek-V4.1-Flash 1214 and 128K sampler experts in MXFP4 again.
 
 ### Added
 
@@ -16,6 +16,10 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 - Publishing a LoRA adapter for the sampler hashes its files while copying them instead of before, so each weight sync finishes sooner.
 - `deepseek-v41-flash-1214-lora-64k` and `deepseek-v41-flash-lora-128k` serve routed experts in native MXFP4 again, now that the sampler releases each adapter file after loading it. RL weight syncs work. Both samplers run on Blackwell only, and the 128K sampler needs 4xB300 instead of 8.
+
+### Fixed
+
+- Full-parameter samplers now run as many concurrent requests as `sglang_cfg.max_running_requests` allows. The replica's weight-sync proxy capped each one at 100, so a 256-sample Qwen3.6-35B-A3B rollout ran in waves on one replica.
 
 ## 0.1.14 - 2026-12-14
 
