@@ -51,7 +51,7 @@ class Config(BaseConfig):
         "max_running_requests": 128,
         "max_queued_requests": 32,
         "max_loaded_loras": 256,
-        "max_loras_per_batch": 8,
+        "max_loras_per_batch": 4,
     }
 
 
