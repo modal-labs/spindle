@@ -928,6 +928,7 @@ def test_full_parameter_miles_trains_converted_weights_without_adapters():
         ({"trainer_max_clients_per_instance": 2}, "one client"),
         ({"sampler_persistence_concurrency": 2}, "sampler_persistence_concurrency"),
         ({"trainer_image": "miles-v0.2.0-969e86d-inkling2-mini-cp"}, "trainer_image"),
+        ({"miles_cfg__cli_options__calculate_per_token_loss": True}, "per_token"),
     ],
 )
 def test_full_parameter_miles_rejects_unsupported_setups(changes, match):

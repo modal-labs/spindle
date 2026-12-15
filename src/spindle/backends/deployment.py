@@ -126,6 +126,10 @@ def backend_config(spec, asset_path="/assets/pending"):
             raise ValueError(
                 "full-parameter Miles requires an -inkling2-mini-fft trainer_image"
             )
+        if spec.miles_cfg.get("cli_options", {}).get("calculate_per_token_loss"):
+            raise ValueError(
+                "full-parameter Miles does not support calculate_per_token_loss"
+            )
     elif spec.parameterization != "lora":
         raise ValueError("Miles requires lora or full parameterization")
     settings = spec.miles_cfg
