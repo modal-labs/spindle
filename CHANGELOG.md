@@ -6,7 +6,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ### Fixed
 
-- RL on `deepseek-v41-flash-1214-lora-64k` and `deepseek-v41-flash-lora-128k` no longer stalls once the trainer publishes a new adapter. With native MXFP4 experts, SGLang kept each loaded adapter file open, so the sampler could not reload the adapter volume and every request for the latest policy failed. Both samplers now use `sglang-v0.5.23-8426953`, which copies adapter weights into memory, and keep native MXFP4 experts.
+- RL on `deepseek-v41-flash-1214-lora-64k` and `deepseek-v41-flash-lora-128k` no longer stalls once the trainer publishes a new adapter. With native MXFP4 experts, SGLang kept each loaded adapter file open, so the sampler could not reload the adapter volume and every request for the latest policy failed. Both samplers keep native MXFP4 experts. SGLang now copies each adapter into memory when it loads it.
 
 ## 0.1.13 - 2026-12-14
 
