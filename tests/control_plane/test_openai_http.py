@@ -4,11 +4,16 @@ from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 import httpx
+import pytest
 
 from fastapi import FastAPI
 
 from spindle.control_plane import ControlPlane, create_control_plane_app
-from spindle.providers.local import InMemoryKeyValueStore, LocalEnginePlatform
+from spindle.providers.local import (
+    InMemoryCaptures,
+    InMemoryKeyValueStore,
+    LocalEnginePlatform,
+)
 from tests.control_plane.test_http import (
     BASE_MODEL,
     DEFINITION,
@@ -23,7 +28,9 @@ API_KEY = "tml-test"
 Reply = Callable[[dict], AsyncIterator[Any]]
 
 
-def openai_app(reply: Reply) -> tuple[FastAPI, list[dict]]:
+def openai_app(
+    reply: Reply, captures: InMemoryCaptures | None = None
+) -> tuple[FastAPI, list[dict]]:
     tasks = []
 
     async def sample(task: dict) -> AsyncIterator[Any]:
@@ -35,7 +42,12 @@ def openai_app(reply: Reply) -> tuple[FastAPI, list[dict]]:
         InMemoryKeyValueStore(), LocalEnginePlatform(DEFINITION, EchoExecutor)
     )
     app = create_control_plane_app(
-        plane, DEFINITIONS, api_key=API_KEY, retrieve_window=1.0, openai_sample=sample
+        plane,
+        DEFINITIONS,
+        api_key=API_KEY,
+        retrieve_window=1.0,
+        openai_sample=sample,
+        openai_captures=captures,
     )
     return app, tasks
 
@@ -165,5 +177,102 @@ def test_streamed_chat_relays_events_and_errors_use_openai_shape() -> None:
         )
         assert rejected.status_code == 401
         assert rejected.json()["error"]["type"] == "unauthorized"
+
+    asyncio.run(run())
+
+
+async def chat_reply(task: dict) -> AsyncIterator[Any]:
+    yield {"status": 200, "content_type": "application/json"}
+    yield json.dumps(
+        {
+            "id": "chat-1",
+            "object": "chat.completion",
+            "created": 1,
+            "model": BASE_MODEL,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "391"},
+                    "finish_reason": "stop",
+                    "logprobs": {
+                        "content": [
+                            {"token": "39", "logprob": -0.5, "top_logprobs": []},
+                            {"token": "1", "logprob": -0.25, "top_logprobs": []},
+                        ]
+                    },
+                    "prompt_token_ids": [1, 2, 3],
+                    "response_token_ids": [8, 9],
+                }
+            ],
+        }
+    ).encode()
+
+
+CAPTURE = "rollout-0123456789abcdef"
+
+
+@pytest.mark.parametrize(
+    ("asked", "kept"),
+    [
+        ((), ()),
+        (("logprobs",), ("logprobs",)),
+        (("return_token_ids",), ("prompt_token_ids", "response_token_ids")),
+        (("return_prompt_token_ids",), ("prompt_token_ids",)),
+    ],
+)
+def test_capture_records_turns_and_returns_only_requested_fields(
+    asked: tuple[str, ...], kept: tuple[str, ...]
+) -> None:
+    async def run() -> None:
+        app, tasks = openai_app(chat_reply, InMemoryCaptures())
+        client = openai_client(app)
+        messages = [{"role": "user", "content": "What is 17 * 23?"}]
+        response = await client.post(
+            "/chat/completions",
+            json={
+                "model": BASE_MODEL,
+                "messages": messages,
+                **dict.fromkeys(asked, True),
+            },
+            headers={"X-Spindle-Capture": CAPTURE},
+        )
+        choice = response.json()["choices"][0]
+        assert (choice["logprobs"] is not None) == ("logprobs" in kept)
+        for field in ("prompt_token_ids", "response_token_ids"):
+            assert (field in choice) == (field in kept)
+        body = tasks[-1]["payload"]["body"]
+        assert body["logprobs"] and body["return_token_ids"]
+        assert body["return_prompt_token_ids"]
+
+        (turn,) = (await client.get(f"/captures/{CAPTURE}")).json()["turns"]
+        assert turn["messages"] == messages
+        assert turn["message"]["content"] == "391"
+        assert turn["prompt_token_ids"] == [1, 2, 3]
+        assert turn["response_token_ids"] == [8, 9]
+        assert turn["logprobs"] == [-0.5, -0.25]
+
+        assert (await client.delete(f"/captures/{CAPTURE}")).status_code == 204
+        assert (await client.get(f"/captures/{CAPTURE}")).json()["turns"] == []
+
+    asyncio.run(run())
+
+
+def test_capture_rejects_streams_completions_and_short_ids() -> None:
+    async def run() -> None:
+        app, tasks = openai_app(chat_reply, InMemoryCaptures())
+        client = openai_client(app)
+        messages = [{"role": "user", "content": "Hi"}]
+        for route, body, capture in (
+            ("/chat/completions", {"messages": messages, "stream": True}, CAPTURE),
+            ("/completions", {"prompt": "Hi"}, CAPTURE),
+            ("/chat/completions", {"messages": messages}, "rollout-1"),
+        ):
+            response = await client.post(
+                route,
+                json={"model": BASE_MODEL, **body},
+                headers={"X-Spindle-Capture": capture},
+            )
+            assert response.status_code == 400
+        assert tasks == []
 
     asyncio.run(run())

@@ -55,3 +55,17 @@ class InMemorySessionKeyValueStores:
 
     async def delete_session(self, session_id: str) -> None:
         self.stores.pop(session_id, None)
+
+
+class InMemoryCaptures:
+    def __init__(self) -> None:
+        self.turns: dict[str, list[dict]] = {}
+
+    async def append(self, capture_id: str, turn: dict) -> None:
+        self.turns.setdefault(capture_id, []).append(copy.deepcopy(turn))
+
+    async def read(self, capture_id: str) -> list[dict]:
+        return copy.deepcopy(self.turns.get(capture_id, []))
+
+    async def delete(self, capture_id: str) -> None:
+        self.turns.pop(capture_id, None)

@@ -61,7 +61,12 @@ from .deployments import (
 )
 from .keys import placement_key
 from .openai_compat import (
+    CAPTURE_HEADER,
     OPENAI_PREFIX,
+    OpenAICaptures,
+    capture_id,
+    capture_request,
+    captured_turn,
     openai_error_body,
     openai_request,
     parse_model,
@@ -332,6 +337,7 @@ def create_control_plane_app(
     stop_apps: Callable[[Routable], Awaitable[None]] | None = None,
     usage_sink: DirectorySink | None = None,
     openai_sample: Callable[[dict], AsyncGenerator[Any]] | None = None,
+    openai_captures: OpenAICaptures | None = None,
     external_weights: ExternalWeightsStore | None = None,
 ) -> FastAPI:
     routes = (
@@ -865,6 +871,15 @@ def create_control_plane_app(
         try:
             body = await request.json()
             shaped = openai_request(route, body)
+            capture = request.headers.get(CAPTURE_HEADER)
+            omitted: tuple[str, ...] = ()
+            if capture is not None:
+                if openai_captures is None:
+                    return openai_error(
+                        404, "this deployment does not capture requests", "not_found"
+                    )
+                capture = capture_id(capture)
+                omitted = capture_request(route, shaped)
             target = await openai_target(shaped.get("model"))
             chunks = openai_sample(
                 {
@@ -896,7 +911,43 @@ def create_control_plane_app(
             return openai_exception(exc)
         if status >= 400:
             return error_response(status, openai_error_body(status, content))
+        if capture is not None:
+            # A client that gave up never sees this turn, so it is not on its path.
+            if await request.is_disconnected():
+                return Response(status_code=499)
+            try:
+                response = json.loads(content)
+                turn = captured_turn(shaped, response, omitted)
+                await openai_captures.append(capture, turn)
+            except Exception as exc:
+                logging.getLogger(__name__).exception("capture %s failed", capture)
+                failed = openai_error(500, f"capture failed: {exc}", "capture_failed")
+                failed.headers["x-should-retry"] = "false"
+                return failed
+            content = json.dumps(response).encode()
         return Response(content, status_code=status, media_type=head["content_type"])
+
+    def captures() -> OpenAICaptures:
+        if openai_captures is None:
+            raise HTTPException(404, "this deployment does not capture requests")
+        return openai_captures
+
+    @app.get(f"{OPENAI_PREFIX}/captures/{{capture}}")
+    async def read_capture(capture: str) -> Response:
+        try:
+            turns = await captures().read(capture_id(capture))
+        except Exception as exc:
+            return openai_exception(exc)
+        content = await asyncio.to_thread(json.dumps, {"id": capture, "turns": turns})
+        return Response(content, media_type="application/json")
+
+    @app.delete(f"{OPENAI_PREFIX}/captures/{{capture}}")
+    async def delete_capture(capture: str) -> Response:
+        try:
+            await captures().delete(capture_id(capture))
+        except Exception as exc:
+            return openai_exception(exc)
+        return Response(status_code=204)
 
     @app.post(f"{OPENAI_PREFIX}/chat/completions")
     async def chat_completions(request: Request) -> Response:

@@ -81,6 +81,7 @@ from .lora_pool import (
 )
 from .sampling import ModalSamplingTaskPlatform
 from .sampler_storage import BULLETIN_ROOT, ModalSamplerStorage
+from .openai_captures import DictCaptures
 from .usage import USAGE_ROOT, sample_meter, usage_sink, usage_volume
 from .router_image import with_router
 from .trainer_reconciler import (
@@ -988,6 +989,7 @@ def server():
         stop_apps=_stop_apps,
         usage_sink=usage_sink(APP_NAME),
         openai_sample=execute_openai.remote_gen.aio,
+        openai_captures=DictCaptures(),
         external_weights=sampler_storage,
     )
 
