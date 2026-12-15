@@ -6,7 +6,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ## 0.1.15 - 2026-12-15
 
-This release speeds up long-context RL on Qwen3.6-35B-A3B LoRA, adds a 64K Qwen3.6-35B-A3B LoRA recipe for B300, and serves the DeepSeek-V4.1-Flash 1214 and 128K sampler experts in MXFP4 again.
+This release adds a 64K Qwen3.6-35B-A3B LoRA recipe for B300, serves the DeepSeek-V4.1-Flash 1214 and 128K sampler experts in MXFP4 again, makes LoRA weight syncs faster, and removes the 100-request cap on full-parameter samplers.
 
 ### Added
 
