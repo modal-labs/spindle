@@ -18,9 +18,11 @@ class Config(Parent):
         "CUBLAS_WORKSPACE_CONFIG": ":4096:8",
     }
     inference_gpu = "B300"
+    inference_gpus_per_node = 1
     inference_cpu = 32
     inference_memory_mib = 262144
-    inference_max_replicas = 1
+    inference_max_replicas = 2
+    inference_target_concurrency = 32
     overrides = {
         "miles_cfg.model_type": "qwen4-35B-A3B",
         "miles_cfg.megatron_to_hf_mode": "raw",
@@ -48,11 +50,14 @@ class Config(Parent):
         "sglang_cfg.max_loaded_loras": 16,
         "sglang_cfg.lora_backend": "triton_v2",
         "sglang_cfg.moe_runner_backend": "lora_cutedsl",
-        "sglang_cfg.max_running_requests": 32,
+        "sglang_cfg.tp_size": 1,
+        "sglang_cfg.max_running_requests": 64,
         "sglang_cfg.max_queued_requests": 64,
         "sglang_cfg.dtype": "bfloat16",
         "sglang_cfg.trust_remote_code": True,
-        "sglang_cfg.disable_prefill_cuda_graph": True,
+        "sglang_cfg.attention_backend": "trtllm_mha",
+        "sglang_cfg.page_size": 64,
+        "sglang_cfg.cuda_graph_backend_prefill": "breakable",
         "sglang_cfg.linear_attn_prefill_backend": "flashinfer",
         "sglang_cfg.mamba_ssm_dtype": "float32",
     }
