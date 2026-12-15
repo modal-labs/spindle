@@ -25,7 +25,14 @@ from miles.utils.lora.hf_lora_targets import get_hf_lora_targets
 
 
 CHECKPOINT_FORMAT = "miles_adapter_state"
-ACTOR_CLASS = "spindle.backends.miles_runtime.actor_v020.SpindleMilesTrainRayActor"
+ACTOR_CLASSES = {
+    "miles.backends.megatron_utils.lora.actor.MultiLoRATrainRayActor": (
+        "spindle.backends.miles_runtime.actor_v020.SpindleMilesTrainRayActor"
+    ),
+    "miles.backends.megatron_utils.actor.MegatronTrainRayActor": (
+        "spindle.backends.miles_runtime.actor_full.SpindleMilesFullTrainRayActor"
+    ),
+}
 
 
 def configure_actor() -> None:
@@ -35,11 +42,10 @@ def configure_actor() -> None:
 
     def create(cls: type, config: object) -> object:
         spec = original(cls, config)
-        if (
-            spec.worker_class
-            == "miles.backends.megatron_utils.lora.actor.MultiLoRATrainRayActor"
-        ):
-            return spec.model_copy(update={"worker_class": ACTOR_CLASS})
+        if spec.worker_class in ACTOR_CLASSES:
+            return spec.model_copy(
+                update={"worker_class": ACTOR_CLASSES[spec.worker_class]}
+            )
         return spec
 
     create._spindle_actor_spec = True

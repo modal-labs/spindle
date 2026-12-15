@@ -42,6 +42,7 @@ from spindle.stability import (
     RecipeStabilityConfig,
 )
 from spindle.usage import ContainerUsage, poll_busy
+from spindle.weight_conversion import prepare_weights
 
 from .app_tags import app_tags
 from .capture_store import ModalDictCaptureStore
@@ -64,7 +65,7 @@ from .image_dependencies import (
     TINKER_PACKAGE,
     ignore_config_source,
 )
-from . import inkling2_mini_context_image, inkling2_mini_image
+from . import inkling2_mini_context_image, inkling2_mini_fft_image, inkling2_mini_image
 from .kernel_cache import (
     KERNEL_CACHE_ENV,
     KERNEL_CACHE_ROOT,
@@ -92,6 +93,8 @@ TRAINER_IMAGES = {
     "miles-v0.2.0-f700fd1-qwen4": miles_qwen4_image.image_01_f700fd1,
     # https://github.com/modal-projects/miles/pull/63 Mini context parallelism
     "miles-v0.2.0-969e86d-inkling2-mini-cp": inkling2_mini_context_image.trainer_image,
+    # https://github.com/modal-projects/miles/pull/68 Full-parameter Tinker loss normalization
+    "miles-v0.2.0-e57c01c-inkling2-mini-fft": inkling2_mini_fft_image.trainer_image,
     "miles-v0.2.0-c0bec74-inkling2-mini-attn": inkling2_mini_image.trainer_image,
     # https://github.com/modal-projects/miles/pull/45 Add Inkling2 attention and unembedding multi-LoRA
     "miles-v0.2.0-e186d97-inkling2-attn": inkling2_trainer_image,
@@ -401,6 +404,9 @@ def run_trainer(
         assets.reload()
         ray_address = None
         startup.mark("assets_reloaded")
+    if recipe.weights_conversion:
+        prepare_weights(recipe.weights_conversion, deployment.asset_path)
+        startup.mark("weights_converted")
     trainer_ready = threading.Event()
     if recipe.parameterization == "lora":
         _warm_lora_pool(platform["frontend"], deployment, trainer_ready)
@@ -420,9 +426,11 @@ def run_trainer(
     if ray_address is not None:
         env["SPINDLE_RAY_ADDRESS"] = ray_address
     executor = (
-        "spindle.backends.miles_lora:build_executor"
-        if recipe.backend == "miles"
-        else "spindle.backends.megatron_fft:build_executor"
+        "spindle.backends.megatron_fft:build_executor"
+        if recipe.backend == "megatron"
+        else "spindle.backends.miles_fft:build_executor"
+        if recipe.parameterization == "full"
+        else "spindle.backends.miles_lora:build_executor"
     )
 
     async def failed(error: Exception) -> None:
@@ -636,12 +644,16 @@ def build_rollout_app(
 
             if os.environ.get("SPINDLE_SGLANG_ADMIN_AUTH") == "1":
                 os.environ["SPINDLE_SGLANG_ADMIN_KEY"] = secrets.token_urlsafe(32)
+            model_path = deployment.asset_path
+            if recipe.weights_conversion:
+                model_path = prepare_weights(recipe.weights_conversion, model_path)
+                startup.mark("weights_converted")
             self.sglang = subprocess.Popen(
                 [
                     sys.executable,
                     "-m",
                     "spindle.inference.sglang",
-                    deployment.asset_path,
+                    model_path,
                     json.dumps(options),
                 ],
                 start_new_session=True,
@@ -679,6 +691,11 @@ def build_rollout_app(
                         **kwargs,  # ty: ignore[invalid-argument-type]
                         run_id=pool.model_id,
                         pinned_version=None if pool.latest else pool.version,
+                        reload_checkpoint=(
+                            model_path
+                            if recipe.inference_weight_update == "reload"
+                            else None
+                        ),
                     )
                 )
                 self.supervisor = supervise_children(

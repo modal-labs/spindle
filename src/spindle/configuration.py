@@ -34,6 +34,9 @@ class BaseConfig:
     model_weights = ""
     # Commit of the weights repo to download; empty follows its default branch.
     weights_revision = ""
+    # "inkling2-bf16" dequantizes Inkling2 experts to BF16 on each trainer and
+    # sampler's local disk before loading; empty loads the download as is.
+    weights_conversion = ""
     max_context_length = 16384
     parameterization = "lora"
     backend = "miles"
@@ -88,6 +91,10 @@ class BaseConfig:
     # NEXTN without a separate draft reuses the target checkpoint.
     inference_draft_model = ""
     inference_draft_model_revision = ""
+    # How full-parameter samplers apply new weights: "staged" stages them in
+    # SGLang; "reload" patches a local copy and reloads it from disk, for SGLang
+    # builds without staged updates.
+    inference_weight_update = "staged"
 
     miles_cfg = {}
     megatron_cfg = {}

@@ -6,6 +6,7 @@ from hashlib import sha256
 from spindle.backends.megatron_config import parse_backend_config
 from spindle.backends.miles_config import MilesBackendConfig
 from spindle.config_validation import reject_managed_options
+from spindle.weight_conversion import converted_weights_path
 
 MILES_MANAGED = {
     "context_parallel_size",
@@ -113,19 +114,48 @@ def backend_config(spec, asset_path="/assets/pending"):
         return {"megatron": asdict(config), "checkpoint_dir": "/checkpoints"}
     if spec.backend != "miles":
         raise ValueError(f"unknown backend: {spec.backend}")
-    if spec.parameterization != "lora":
-        raise ValueError("Miles requires lora parameterization")
+    full = spec.parameterization == "full"
+    if full:
+        if spec.trainer_max_clients_per_instance != 1:
+            raise ValueError("FFT trainers admit one client per instance")
+        if spec.trainer_nodes != 1:
+            raise ValueError("full-parameter Miles supports only single-node trainers")
+        if spec.sampler_persistence_concurrency != 1:
+            raise ValueError(
+                "full-parameter Miles requires sampler_persistence_concurrency: 1"
+            )
+        if not spec.trainer_image.endswith("-inkling2-mini-fft"):
+            raise ValueError(
+                "full-parameter Miles requires an -inkling2-mini-fft trainer_image"
+            )
+        if spec.miles_cfg.get("cli_options", {}).get("calculate_per_token_loss"):
+            raise ValueError(
+                "full-parameter Miles does not support calculate_per_token_loss"
+            )
+    elif spec.parameterization != "lora":
+        raise ValueError("Miles requires lora or full parameterization")
     settings = spec.miles_cfg
     reject_managed_options(
         settings,
-        {"hf_checkpoint", "actor_num_gpus_per_node", "actor_num_nodes", "extra_args"},
+        {
+            "hf_checkpoint",
+            "actor_num_gpus_per_node",
+            "actor_num_nodes",
+            "extra_args",
+            "parameterization",
+        },
     )
     reject_managed_options(settings.get("cli_options", {}), MILES_MANAGED)
     config = MilesBackendConfig(
-        hf_checkpoint=asset_path,
+        hf_checkpoint=(
+            converted_weights_path(spec.weights_conversion)
+            if spec.weights_conversion
+            else asset_path
+        ),
         actor_num_gpus_per_node=spec.trainer_gpus_per_node,
         actor_num_nodes=spec.trainer_nodes,
         extra_args=("--seq-length", str(spec.max_context_length)),
+        parameterization=spec.parameterization,
         **settings,
     )
     if config.world_size % (
@@ -135,7 +165,11 @@ def backend_config(spec, asset_path="/assets/pending"):
     if spec.trainer_max_clients_per_instance > config.max_lora_slots:
         raise ValueError("max_clients_per_instance exceeds max_lora_slots")
     if spec.trainer_image.startswith("miles-v0.2.0-"):
-        if config.megatron_to_hf_mode == "raw" and config.lora_type != "canonical_lora":
+        if (
+            not full
+            and config.megatron_to_hf_mode == "raw"
+            and config.lora_type != "canonical_lora"
+        ):
             raise ValueError("Miles native LoRA requires lora_type canonical_lora")
         if (
             config.megatron_to_hf_mode == "bridge"
@@ -144,7 +178,9 @@ def backend_config(spec, asset_path="/assets/pending"):
             raise ValueError(
                 "canonical_lora requires megatron_to_hf_mode raw in Spindle"
             )
-        mini_context = spec.trainer_image.endswith("-inkling2-mini-cp")
+        mini_context = spec.trainer_image.endswith(
+            ("-inkling2-mini-cp", "-inkling2-mini-fft")
+        )
         inkling2 = (
             spec.trainer_image == "miles-v0.2.0-e186d97-inkling2-attn"
             or spec.trainer_image.endswith("-inkling2-long")
@@ -237,6 +273,14 @@ def resolve_backend_settings(spec, asset_path):
         )
         inference.setdefault("max_loaded_loras", 64)
         inference.setdefault("max_loras_per_batch", 8)
-    else:
+    elif spec.inference_weight_update == "staged":
         inference.update(weight_update_staging="cpu", weight_version="0")
+    elif spec.inference_weight_update == "reload":
+        if not spec.weights_conversion:
+            raise ValueError(
+                "inference_weight_update reload requires weights_conversion"
+            )
+        inference.update(weight_version="0")
+    else:
+        raise ValueError("inference_weight_update must be staged or reload")
     return trainer, inference

@@ -4,6 +4,10 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ## Unreleased
 
+### Added
+
+- `inkling2-mini-fft-64k`: full-parameter Inkling-2-Mini training with 64K context. The trainer runs on one 8xB300 node, and each sampler replica runs on one B300. Both convert the released checkpoint to BF16 at startup, and samplers apply each weight update to their local copy and reload it.
+
 ## 0.1.15 - 2026-12-15
 
 This release adds a 64K Qwen3.6-35B-A3B LoRA recipe for B300, serves the DeepSeek-V4.1-Flash 1214 and 128K sampler experts in MXFP4 again, makes LoRA weight syncs faster, and removes the 100-request cap on full-parameter samplers.

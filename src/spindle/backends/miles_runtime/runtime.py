@@ -354,6 +354,10 @@ class MilesRuntime:
             shutil.rmtree(written, ignore_errors=True)
             raise
 
+    def execute(self, method: str, **kwargs: Any) -> list[Any]:
+        """Run an actor method on every trainer rank."""
+        return self._run(self._trainer._execute_slots(method, **kwargs))
+
     def torch_profile_start(self) -> None:
         self._run_best_effort(self._trainer._execute_slots("torch_profile_start"))
 
@@ -515,8 +519,11 @@ class MilesRuntime:
             )
             await self._trainer.init()
         startup.mark("trainer_actors_initialized")
-        self._bridge = _array_bridge(self._trainer, native=self._v020 is not None)
-        if self._v020 is not None:
+        full = self.config.parameterization == "full"
+        self._bridge = _array_bridge(
+            self._trainer, native=self._v020 is not None, adapters=not full
+        )
+        if self._v020 is not None and not full:
             self._bridge = self._v020.AdapterBridge(self._bridge, args)
         startup.mark("miles_backend_ready")
 
@@ -552,6 +559,7 @@ class MilesRuntime:
 
 
 _WORKER_ENV_VARS = (
+    "SPINDLE_DEFINITION_ID",
     "SPINDLE_CHECKPOINT_VOLUME",
     "SPINDLE_BULLETIN_VOLUME",
     "SPINDLE_BULLETIN_ROOT",
@@ -570,7 +578,7 @@ def _loss_mask(row: dict[str, Any]) -> np.ndarray:
     return mask
 
 
-def _array_bridge(trainer, *, native=False):
+def _array_bridge(trainer, *, native=False, adapters=True):
     """Miles's ``_execute_batch`` builds per-token Python lists and returns log
     probabilities with ``.tolist()``; this keeps rows and outputs as arrays."""
 
@@ -579,6 +587,8 @@ def _array_bridge(trainer, *, native=False):
             self, method, batch_id, slot_datums, loss_fn, loss_fn_config
         ):
             train_data = tinker_runtime._build_train_data(slot_datums)
+            if not adapters:
+                del train_data["adapter_slots"]
             train_data["loss_masks"] = [_loss_mask(row) for _, row in slot_datums]
             # Miles slices these per context-parallel rank with list ``+`` or
             # ``torch.cat``; an array would reach ``torch.cat``.

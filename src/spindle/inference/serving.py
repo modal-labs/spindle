@@ -166,6 +166,7 @@ def start_fft_sidecar(
     run_id: str,
     pinned_version: int | None = None,
     scoped_registry: str | None = None,
+    reload_checkpoint: str | None = None,
 ) -> subprocess.Popen:
     command = [
         sys.executable,
@@ -184,6 +185,8 @@ def start_fft_sidecar(
     ]
     if scoped_registry is not None:
         command.extend(["--scoped-registry", scoped_registry])
+    if reload_checkpoint is not None:
+        command.extend(["--reload-checkpoint", reload_checkpoint])
     if pinned_version is not None:
         command.extend(
             [
