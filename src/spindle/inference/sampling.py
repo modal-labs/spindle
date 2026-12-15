@@ -16,6 +16,7 @@ from stitch.types import VersionRef
 if TYPE_CHECKING:
     from .native_router import NativeRouter as Router
 
+from spindle.errors import RequestRejected
 from spindle.telemetry.sample_stats import SampleAttempt, event_sink, timing_metadata
 from spindle.telemetry.http_trace import HTTPTrace
 from spindle.stability import (
@@ -76,17 +77,20 @@ async def sample_task(
     router: Router | None = None,
 ) -> dict[str, Any]:
     request = task["payload"]
-    prompt = _prompt_tokens(request["prompt"])
-    params = _sampling_params(
-        request.get("sampling_params") or {},
-        remaining_context=(
-            context_length - len(prompt) - context_reserve_tokens
-            if context_length is not None
-            else None
-        ),
-        stop_token_ids_only=stop_token_ids_only,
-    )
-    validate_sample_request(request)
+    try:
+        prompt = _prompt_tokens(request["prompt"])
+        params = _sampling_params(
+            request.get("sampling_params") or {},
+            remaining_context=(
+                context_length - len(prompt) - context_reserve_tokens
+                if context_length is not None
+                else None
+            ),
+            stop_token_ids_only=stop_token_ids_only,
+        )
+        validate_sample_request(request)
+    except ValueError as error:
+        raise RequestRejected(str(error)) from error
     capture_plan = _capture_plan(task)
     sampling_logprobs_mode = (
         capture_plan.sampling_probabilities_mode
@@ -441,6 +445,8 @@ async def _sample_one(
                 )
             )
             if not retryable:
+                if response.status_code == 400:
+                    raise RequestRejected(_error_message(response))
                 if response.is_error:
                     raise RuntimeError(
                         f"rollout generate returned {response.status_code}: {response.text[:500]}"
@@ -790,6 +796,15 @@ def validate_sample_request(request: dict[str, Any]) -> None:
             "prompt_logprobs_last_n must be between 1 and the prompt length minus 1, "
             f"got {last_n} for a {plen}-token prompt"
         )
+
+
+def _error_message(response: httpx.Response) -> str:
+    try:
+        body = response.json()
+        error = body.get("error", body)
+        return str(error["message"] if isinstance(error, dict) else error)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return response.text[:500]
 
 
 def _chunk_tokens(prompt: dict[str, Any]) -> list[list[Any]]:

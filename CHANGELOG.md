@@ -4,6 +4,10 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ## Unreleased
 
+### Fixed
+
+- A sampling request the sampler cannot serve, such as a prompt over the context length, now fails once with category `user`. Before, it ran three times and failed after about 10 seconds with category `server`.
+
 ## 0.2.0 - 2026-12-18
 
 This release adds six Loom recipes, parallel sampler exports and support for resuming compatible Miles training runs on Loom.
