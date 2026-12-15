@@ -173,15 +173,23 @@ class FullTinkerActor(MegatronTrainRayActor):
 
     def publish_full_sampler_snapshot(
         self, capture_id: str, bulletin_root: str, bulletin_volume: str
-    ) -> None:
+    ) -> dict[str, str] | None:
         snapshot = self._sampler_captures.pop(capture_id, None)
         if dist.get_rank() != 0:
-            return
+            return None
         if snapshot is None:
             raise KeyError(f"unknown sampler capture: {capture_id}")
-        self._delta_writer.persist(
-            snapshot, bulletin_root=bulletin_root, bulletin_volume=bulletin_volume
-        )
+        # Rank-0 file IO: a failed publish fails the request, not the trainer.
+        try:
+            self._delta_writer.persist(
+                snapshot, bulletin_root=bulletin_root, bulletin_volume=bulletin_volume
+            )
+        except OSError as error:
+            return {
+                "error": f"sampler publish failed: {error}",
+                "error_category": "user",
+            }
+        return None
 
     def reset_sampler_snapshots(self) -> None:
         self._delta_writer = None

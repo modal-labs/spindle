@@ -118,6 +118,8 @@ def backend_config(spec, asset_path="/assets/pending"):
     if full:
         if spec.trainer_max_clients_per_instance != 1:
             raise ValueError("FFT trainers admit one client per instance")
+        if spec.trainer_nodes != 1:
+            raise ValueError("full-parameter Miles supports only single-node trainers")
         if spec.sampler_persistence_concurrency != 1:
             raise ValueError(
                 "full-parameter Miles requires sampler_persistence_concurrency: 1"
