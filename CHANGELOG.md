@@ -4,6 +4,10 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ## Unreleased
 
+### Fixed
+
+- Full-parameter samplers now run as many concurrent requests as `sglang_cfg.max_running_requests` allows. The replica's weight-sync proxy capped each one at 100, so a 256-sample Qwen3.6-35B-A3B rollout ran in waves on one replica.
+
 ## 0.1.14 - 2026-12-14
 
 This patch release fixes RL on `deepseek-v41-flash-1214-lora-64k` and `deepseek-v41-flash-lora-128k`, which stalled after the first weight sync in 0.1.13.
