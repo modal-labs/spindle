@@ -19,7 +19,6 @@ from modal.config import config
 
 from spindle.control_plane import create_control_plane_app
 from spindle.engines import Engine, gpu_count
-from spindle.errors import RequestRejected
 from spindle.inference.sampling import sample_task
 from spindle.inference.serving import (
     SGLANG_ENV,
@@ -42,7 +41,7 @@ from .kernel_cache import KERNEL_CACHE_ENV, KERNEL_CACHE_ROOT, kernel_cache_volu
 from .kv import ModalSessionKeyValueStores, shared_kv
 from .megatron_image import image as default_trainer_image
 from .rollout_image import image_01_c4182b2 as default_sampler_image
-from .sampling import ModalSamplingTaskPlatform, rejected_sample
+from .sampling import ModalSamplingTaskPlatform
 from .sampler_storage import ModalSamplerStorage
 from .scoped_assignment import claim_model
 from .scoped_control import ScopedControlPlane
@@ -407,8 +406,6 @@ def build_app(
                     context_length=engine.training.seq_length,
                     stats=stats,
                 )
-        except RequestRejected as error:
-            return rejected_sample(error)
         finally:
             if pinned_request:
                 try:
