@@ -237,27 +237,21 @@ class FullTinkerActor(MegatronTrainRayActor):
             torch.save(state, directory / f"training_state_rank{rank:05d}.pt")
         dist.barrier()
 
-    def load_full_checkpoint(self, path: str, restore_optimizer: bool) -> None:
+    def load_full_checkpoint(self, path: str) -> None:
         self._heartbeat.bump()
-        directory = Path(path)
-        if restore_optimizer:
-            state = torch.load(
-                directory / f"training_state_rank{dist.get_rank():05d}.pt",
-                map_location="cpu",
-                weights_only=False,
-            )
-            for chunk, chunk_state in zip(self.model, state["model"], strict=True):
-                chunk.load_state_dict(chunk_state, strict=True)
-            self.optimizer.reload_model_params()
-            restore_fft_optimizer_state(
-                self.optimizer,
-                state["optimizer"],
-                use_distributed_optimizer=self._distributed_optimizer,
-            )
-        else:
-            raise NotImplementedError(
-                "weights-only loads need a fresh trainer from these weights"
-            )
+        state = torch.load(
+            Path(path) / f"training_state_rank{dist.get_rank():05d}.pt",
+            map_location="cpu",
+            weights_only=False,
+        )
+        for chunk, chunk_state in zip(self.model, state["model"], strict=True):
+            chunk.load_state_dict(chunk_state, strict=True)
+        self.optimizer.reload_model_params()
+        restore_fft_optimizer_state(
+            self.optimizer,
+            state["optimizer"],
+            use_distributed_optimizer=self._distributed_optimizer,
+        )
         self._zero_grads()
         self.reset_sampler_snapshots()
 

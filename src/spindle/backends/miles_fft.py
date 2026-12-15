@@ -253,13 +253,11 @@ class MilesFullBackend(Backend):
             raise ValueError(
                 "full-parameter Miles checkpoints load only with optimizer state"
             )
-        if restore_optimizer and not metadata.get("has_optimizer"):
+        if not metadata.get("has_optimizer"):
             raise ValueError("checkpoint does not include optimizer state")
-        if restore_optimizer and metadata.get("topology") != self._topology():
+        if metadata.get("topology") != self._topology():
             raise ValueError("checkpoint topology does not match the deployment")
-        self.runtime.execute(
-            "load_full_checkpoint", path=uri, restore_optimizer=restore_optimizer
-        )
+        self.runtime.execute("load_full_checkpoint", path=uri)
         self.accumulating = False
         self.optimizer_step = int(metadata.get("optimizer_step", 0))
         self._trained = True
