@@ -248,6 +248,8 @@ class DeploymentConfig(BaseModel):
             recipe.inference_draft_model_revision,
             recipe.parameterization,
             recipe.max_context_length,
+            recipe.weights_conversion,
+            recipe.inference_weight_update,
             recipe.sglang_cfg,
             recipe.inference_image,
             recipe.inference_gpu,

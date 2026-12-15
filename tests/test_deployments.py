@@ -911,6 +911,28 @@ def test_fft_capacity_is_checked_by_backend_setup():
         backend_config(recipe("qwen35-4b-fft-64k", trainer_max_clients_per_instance=2))
 
 
+def test_full_parameter_miles_trains_converted_weights_without_adapters():
+    row = resolved(recipe("inkling2-mini-fft-64k"))
+    miles = MilesBackendConfig(**row.trainer_settings["miles"])
+    assert miles.hf_checkpoint == "/root/.cache/spindle-weights/inkling2-bf16"
+    assert not any("lora" in argument for argument in miles.miles_arguments())
+    assert row.inference_settings["weight_version"] == "0"
+    assert "weight_update_staging" not in row.inference_settings
+
+
+@pytest.mark.parametrize(
+    "changes,match",
+    [
+        ({"trainer_max_clients_per_instance": 2}, "one client"),
+        ({"sampler_persistence_concurrency": 2}, "sampler_persistence_concurrency"),
+        ({"trainer_image": "miles-v0.2.0-969e86d-inkling2-mini-cp"}, "trainer_image"),
+    ],
+)
+def test_full_parameter_miles_rejects_unsupported_setups(changes, match):
+    with pytest.raises(ValueError, match=match):
+        backend_config(recipe("inkling2-mini-fft-64k", **changes))
+
+
 def test_reserved_environment_is_checked_by_modal_setup():
     with pytest.raises(ValueError, match="managed"):
         deployment_env({"SPINDLE_BACKEND_CONFIG": "oops"})

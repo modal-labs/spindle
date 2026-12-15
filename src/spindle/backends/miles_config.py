@@ -128,6 +128,7 @@ class MilesBackendConfig(BaseModel):
     actor_num_gpus_per_node: PositiveInteger
     actor_num_nodes: PositiveInteger = 1
     megatron_to_hf_mode: Literal["bridge", "raw"] = "bridge"
+    parameterization: Literal["lora", "full"] = "lora"
     lora_type: Literal["lora", "canonical_lora"] = "lora"
     tensor_model_parallel_size: PositiveInteger = 1
     context_parallel_size: PositiveInteger = 1
@@ -261,18 +262,7 @@ class MilesBackendConfig(BaseModel):
             str(self.actor_num_nodes),
             "--actor-num-gpus-per-node",
             str(self.actor_num_gpus_per_node),
-            "--multi-lora-n-adapters",
-            str(self.max_lora_slots),
-            "--lora-rank",
-            str(self.max_lora_rank),
-            "--lora-alpha",
-            str(int(self.default_lora_alpha)),
-            "--lora-dropout",
-            str(self.lora_dropout),
-            "--lora-type",
-            self.lora_type,
-            "--target-modules",
-            ",".join(self.target_modules),
+            *self._lora_arguments(),
             "--no-gradient-accumulation-fusion",
             "--optimizer",
             "adam",
@@ -301,6 +291,24 @@ class MilesBackendConfig(BaseModel):
         if self.tensor_model_parallel_size > 1:
             arguments.append("--sequence-parallel")
         return [*arguments, *self.extra_args]
+
+    def _lora_arguments(self) -> list[str]:
+        if self.parameterization == "full":
+            return []
+        return [
+            "--multi-lora-n-adapters",
+            str(self.max_lora_slots),
+            "--lora-rank",
+            str(self.max_lora_rank),
+            "--lora-alpha",
+            str(int(self.default_lora_alpha)),
+            "--lora-dropout",
+            str(self.lora_dropout),
+            "--lora-type",
+            self.lora_type,
+            "--target-modules",
+            ",".join(self.target_modules),
+        ]
 
     def _batching_arguments(self) -> list[str]:
         if self.dynamic_batch_size:

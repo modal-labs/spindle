@@ -7,6 +7,7 @@ from stitch.engines.sglang import SGLangEngine
 from stitch.service import serve
 from stitch.types import VersionRef
 
+from .reload_engine import ReloadSGLangEngine
 from .fft_bulletin import (
     FFTSnapshotBulletin,
     FFTSnapshotStore,
@@ -24,6 +25,7 @@ def main() -> None:
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--pinned-version", type=int)
     parser.add_argument("--scoped-registry")
+    parser.add_argument("--reload-checkpoint")
     args = parser.parse_args()
 
     refresh = None
@@ -42,9 +44,10 @@ def main() -> None:
             bulletin,
             VersionRef(args.run_id, args.pinned_version),
         )
-    engine = SGLangEngine(
-        args.upstream_url,
-        delta_update_mode="cpu",
+    engine = (
+        ReloadSGLangEngine(args.upstream_url, args.reload_checkpoint)
+        if args.reload_checkpoint
+        else SGLangEngine(args.upstream_url, delta_update_mode="cpu")
     )
     if args.scoped_registry:
         import modal

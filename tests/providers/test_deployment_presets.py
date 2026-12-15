@@ -10,6 +10,7 @@ from spindle.providers.modal.deployment_configs import (
     FRONTEND_SETTINGS_ENV,
     frontend_settings_from_env,
 )
+from spindle.weight_conversion import converted_weights_path
 
 
 @pytest.mark.parametrize(
@@ -20,7 +21,11 @@ from spindle.providers.modal.deployment_configs import (
 def test_all_packaged_recipes_validate_offline(path):
     spec = load(path)
     config = backend_config(spec)
-    assert config[spec.backend]["hf_checkpoint"] == "/assets/pending"
+    assert config[spec.backend]["hf_checkpoint"] == (
+        converted_weights_path(spec.weights_conversion)
+        if spec.weights_conversion
+        else "/assets/pending"
+    )
     serving_options(spec)
     if spec.parameterization == "lora":
         resolved = DeploymentConfig.create(spec)

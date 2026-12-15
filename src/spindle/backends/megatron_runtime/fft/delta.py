@@ -65,7 +65,8 @@ class FFTDeltaWriter:
     copies only the sparse delta back for compression and persistence.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, skip_prefixes: tuple[str, ...] = ("mtp.",)) -> None:
+        self._skip_prefixes = skip_prefixes
         self._parent: VersionRef | None = None
         self._snapshot: dict[str, Any] = {}
         self._encoder = None
@@ -262,7 +263,7 @@ class FFTDeltaWriter:
         by_file: dict[str, list[str]] = {}
         for name, filename in weight_map.items():
             name = str(name)
-            if not name.startswith("mtp."):
+            if not name.startswith(self._skip_prefixes):
                 by_file.setdefault(str(filename), []).append(name)
         snapshot = {}
         for filename, names in by_file.items():
@@ -305,7 +306,7 @@ class FFTDeltaWriter:
         by_file: dict[str, list[str]] = {}
         for name, filename in (index.get("weight_map") or {}).items():
             name = str(name)
-            if not name.startswith("mtp."):
+            if not name.startswith(self._skip_prefixes):
                 by_file.setdefault(str(filename), []).append(name)
         snapshot = {}
         for filename, names in by_file.items():
@@ -349,8 +350,8 @@ class FFTDeltaWriter:
                         raise ValueError(
                             f"FFT delta {ref.identity} has no checksum for {name!r}"
                         )
-                    _apply_sparse_overwrite(
-                        target,
+                    apply_sparse_overwrite(
+                        target.view(torch.uint8).reshape(-1).numpy(),
                         delta.get_tensor(name),
                         checksum=checksum,
                         identity=f"{ref.identity}:{name}",
@@ -455,8 +456,8 @@ def _finish_sparse_overwrite(
     return compressed, xxhash.xxh3_128(current).hexdigest()
 
 
-def _apply_sparse_overwrite(
-    target,
+def apply_sparse_overwrite(
+    target_bytes: np.ndarray,
     compressed: np.ndarray,
     *,
     checksum: str,
@@ -479,7 +480,6 @@ def _apply_sparse_overwrite(
     positions_end = 4 + 4 * count
     positions = np.frombuffer(payload, dtype="<u4", count=count, offset=4)
     values = np.frombuffer(payload, dtype=np.uint8, count=count, offset=positions_end)
-    target_bytes = target.view(torch.uint8).reshape(-1).numpy()
     if positions.size and (
         int(positions[-1]) >= target_bytes.size
         or np.any(positions[1:] <= positions[:-1])
