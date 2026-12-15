@@ -8,6 +8,10 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 - `qwen36-35b-a3b-lora-64k`: Qwen3.6-35B-A3B LoRA with 64K context on B300. The trainer runs on 4xB300, and each sampler replica runs on one B300 with TRT-LLM attention.
 
+### Changed
+
+- Publishing a LoRA adapter for the sampler hashes its files while copying them instead of before, so each weight sync finishes sooner.
+
 ## 0.1.14 - 2026-12-14
 
 This patch release fixes RL on `deepseek-v41-flash-1214-lora-64k` and `deepseek-v41-flash-lora-128k`, which stalled after the first weight sync in 0.1.13.
