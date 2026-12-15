@@ -37,6 +37,8 @@ class Config(BaseConfig):
         "cli_options": {
             **cast(dict[str, Any], SmallConfig.miles_cfg["cli_options"]),
             "use_distributed_optimizer": True,
+            "inkling2_attention_backend": "fa4",
+            "log_probs_backend": "fused",
         },
     }
     trainer_env = SmallConfig.trainer_env
