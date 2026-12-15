@@ -49,6 +49,8 @@ class Config(BaseConfig):
     inference_memory_mib = 393_216
     inference_disk_mib = 524_288
     inference_max_replicas = 8
+    # One GRPO group per replica: SGLang runs its eight samples as one batch.
+    inference_target_concurrency = 1
     inference_scaledown_window_s = 1800
     inference_startup_timeout_s = 3600
     sglang_cfg = {
