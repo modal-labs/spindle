@@ -13,7 +13,12 @@ from spindle.control_plane.keys import (
     session_key,
     session_last_seen_key,
 )
-from spindle.errors import RecordNotFound, RecordUnavailable, SequenceConflict
+from spindle.errors import (
+    RecordNotFound,
+    RecordUnavailable,
+    RequestRejected,
+    SequenceConflict,
+)
 from spindle.providers import SamplingTask
 from spindle.providers.local import (
     InMemoryKeyValueStore,
@@ -249,6 +254,30 @@ def test_sample_future_pends_and_lost_tasks_are_retryable() -> None:
         await tasks.forget(task_id)
         resolution = await plane.retrieve(request_id)
         assert resolution.status == FutureResolutionStatus.RETRYABLE
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("error", "category"),
+    [
+        (RequestRejected("bad prompt"), "user"),
+        (ValueError("bad sampler reply"), "server"),
+    ],
+)
+def test_failed_samples_say_whether_the_request_was_at_fault(error, category) -> None:
+    async def run() -> None:
+        async def failing(task: SamplingTask) -> object:
+            raise error
+
+        plane, _, _, sampling_session_id = await sampling_plane(failing)
+        request_id = await plane.submit_sample(sample_request(sampling_session_id))
+        resolution = await plane.retrieve(request_id, timeout=1)
+        assert (resolution.status, resolution.error, resolution.category) == (
+            FutureResolutionStatus.FAILED,
+            str(error),
+            category,
+        )
 
     asyncio.run(run())
 

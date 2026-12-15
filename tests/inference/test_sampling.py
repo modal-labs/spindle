@@ -5,6 +5,7 @@ import socket
 from unittest.mock import AsyncMock, patch
 
 import httpx
+from spindle.errors import RequestRejected
 from spindle.inference import sampling
 from spindle.inference.sampling import sample_task
 
@@ -484,6 +485,56 @@ def test_prompt_filling_context_is_rejected() -> None:
                 transport=httpx.MockTransport(lambda _: response(7)),
             )
         )
+
+
+@pytest.mark.parametrize(
+    ("chunks", "reply", "message"),
+    [
+        ([{"type": "image", "data": "aW1n", "format": "png"}], None, "encoded_text"),
+        (
+            None,
+            httpx.Response(400, json={"error": {"message": "The input is too long"}}),
+            "^The input is too long$",
+        ),
+        (
+            None,
+            httpx.Response(400, json={"error": "temperature must be a number"}),
+            "^temperature must be a number$",
+        ),
+        (
+            None,
+            httpx.Response(400, json={"object": "error", "message": "bad top_p"}),
+            "^bad top_p$",
+        ),
+    ],
+)
+def test_requests_the_sampler_cannot_serve_are_rejected(
+    chunks: list[dict] | None, reply: httpx.Response | None, message: str
+) -> None:
+    request = task()
+    if chunks is not None:
+        request["payload"]["prompt"]["chunks"] = chunks
+    with pytest.raises(RequestRejected, match=message):
+        asyncio.run(
+            sample_task(
+                request,
+                "http://rollout",
+                transport=httpx.MockTransport(lambda _: reply),
+            )
+        )
+
+
+def test_a_broken_sampler_reply_is_not_blamed_on_the_request() -> None:
+    reply = httpx.Response(200, json=["not", "an", "object"])
+    with pytest.raises(ValueError) as raised:
+        asyncio.run(
+            sample_task(
+                task(),
+                "http://rollout",
+                transport=httpx.MockTransport(lambda _: reply),
+            )
+        )
+    assert not isinstance(raised.value, RequestRejected)
 
 
 def test_latest_sampling_sets_version_floor() -> None:

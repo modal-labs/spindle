@@ -12,6 +12,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 - On Miles LoRA recipes, a training request the trainer rejects before running it, such as a datum over the context length or with mismatched target lengths, no longer fails other clients' requests that were batched with it.
 - Training usage now counts image positions for an `ImageChunk` sent without `expected_tokens`.
+- A sampling request the sampler cannot serve, such as a prompt over the context length, now fails once with category `user`. Before, it ran three times and failed after about 10 seconds with category `server`.
 
 ## 0.2.0 - 2026-12-18
 
