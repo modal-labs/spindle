@@ -344,6 +344,9 @@ def test_sidecar_rejects_expert_layout_mismatch_before_loading(
     (source / "adapter_config.json").write_text(json.dumps({"r": 8}))
     bulletin = SnapshotBulletin(tmp_path / "bulletin")
     bulletin.publish(VersionRef("model-a", 1), source)
+    resolve = bulletin.resolve
+    resolves = []
+    bulletin.resolve = lambda ref: resolves.append(ref) or resolve(ref)
     loads = []
 
     def upstream(request):
@@ -356,21 +359,20 @@ def test_sidecar_rejects_expert_layout_mismatch_before_loading(
         transport=httpx.MockTransport(upstream),
         experts_shared_outer_loras=sampler_shared,
     )
+    request = {
+        "input_ids": [1],
+        "weight_run_id": "model-a",
+        "weight_version": {"exact_version": 1, "min_version": None},
+    }
     with TestClient(app) as client:
-        response = client.post(
-            "/generate",
-            json={
-                "input_ids": [1],
-                "weight_run_id": "model-a",
-                "weight_version": {"exact_version": 1, "min_version": None},
-            },
-        )
+        responses = [client.post("/generate", json=request) for _ in range(2)]
 
-    assert response.status_code == status
+    assert [response.status_code for response in responses] == [status, status]
+    assert len(resolves) == 1
     if status == 200:
-        assert loads == ["/load_lora_adapter", "/generate"]
+        assert loads == ["/load_lora_adapter", "/generate", "/generate"]
     else:
-        assert "MoE expert LoRA layout" in response.json()["error"]
+        assert "MoE expert LoRA layout" in responses[1].json()["error"]
         assert loads == []
 
 

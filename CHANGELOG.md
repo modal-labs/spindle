@@ -6,7 +6,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ### Fixed
 
-- A LoRA sampler now rejects an adapter whose MoE expert layout (per-expert or shared-outer) does not match its deployment with a 400 error. Before, it loaded the adapter: a per-expert adapter on a shared-outer sampler crashed the replica on the next request, and a shared-outer adapter on a per-expert sampler applied its shared factor to only the first expert.
+- A LoRA sampler now returns a 400 error for an adapter whose MoE expert layout doesn't match `sglang_cfg.experts_shared_outer_loras`, instead of loading it. Before, a per-expert adapter crashed a shared-outer sampler, and a shared-outer adapter on a per-expert sampler sampled from the wrong policy.
 
 ## 0.1.15 - 2026-12-15
 

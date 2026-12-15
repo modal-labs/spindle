@@ -60,7 +60,6 @@ class AdapterLayoutMismatch(Exception):
 
 
 def _expert_outer_is_shared(adapter_dir: Path) -> bool | None:
-    """Read the MoE expert LoRA layout from the safetensors header; None if it has no expert LoRA."""
     # SGLang reports unreadable files when it loads them.
     try:
         with (adapter_dir / "adapter_model.safetensors").open("rb") as f:
@@ -68,19 +67,16 @@ def _expert_outer_is_shared(adapter_dir: Path) -> bool | None:
             if size > _MAX_SAFETENSORS_HEADER_BYTES:
                 return None
             header = json.loads(f.read(size))
-        shapes = {
-            name: tensor["shape"]
-            for name, tensor in header.items()
-            if name != "__metadata__"
-        }
+        leading_dims = set()
+        for name, tensor in header.items():
+            if name == "__metadata__":
+                continue
+            if _NUMBERED_EXPERT.search(name):
+                return False
+            if ".experts." in name and len(tensor["shape"]) == 3:
+                leading_dims.add(tensor["shape"][0])
     except (struct.error, ValueError, TypeError, KeyError, AttributeError):
         return None
-    leading_dims = set()
-    for name, shape in shapes.items():
-        if _NUMBERED_EXPERT.search(name):
-            return False
-        if ".experts." in name and len(shape) == 3:
-            leading_dims.add(shape[0])
     if not leading_dims:
         return None
     return 1 in leading_dims
@@ -128,6 +124,7 @@ def create_app(
         )
         app.state.adapter_lock = asyncio.Lock()
         app.state.registered_adapters = {}
+        app.state.rejected_adapters = {}
         app.state.adapter_resolutions = {}
         app.state.routing_requests = {}
         app.state.request_work = {}
@@ -465,6 +462,9 @@ async def _prepare_adapter(
     )
     if ref is not None and ref.identity in app.state.registered_adapters:
         return ref, None
+    rejected = app.state.rejected_adapters
+    if ref is not None and ref.identity in rejected:
+        raise AdapterLayoutMismatch(rejected[ref.identity])
     key = (run_id, constraint.exact_version, constraint.min_version)
     pending = app.state.adapter_resolutions
     task = pending.get(key)
@@ -499,11 +499,17 @@ async def _prepare_adapter(
                         )
                     if resolved.identity in app.state.registered_adapters:
                         return resolved, None
+                    if resolved.identity in rejected:
+                        raise AdapterLayoutMismatch(rejected[resolved.identity])
                     path = await asyncio.to_thread(bulletin.resolve, resolved)
                 # SGLang accepts a mismatched layout, then its scheduler fails on the next batch.
-                await asyncio.to_thread(
-                    _check_adapter_layout, path, experts_shared_outer_loras
-                )
+                try:
+                    await asyncio.to_thread(
+                        _check_adapter_layout, path, experts_shared_outer_loras
+                    )
+                except AdapterLayoutMismatch as error:
+                    rejected[resolved.identity] = str(error)
+                    raise
                 response = await app.state.client.post(
                     "/load_lora_adapter",
                     json={
