@@ -130,7 +130,7 @@ image_08_0c95f1a = runtime_image_08_0c95f1a.add_local_python_source(
 # Adapters loaded without an expert range, as under MXFP4 experts, release their file mapping.
 image_09_8426953 = runtime_image_for(
     image=SGLANG_IMAGE,
-    branch="micah/lora-clone-global-experts",
+    branch=SGLANG_BRANCH,
     revision="8426953691138b948101e05762379d0584eefaa3",
     core_packages=CORE_SAMPLER_PACKAGES,
 ).add_local_python_source("spindle", ignore=ignore_config_source)
