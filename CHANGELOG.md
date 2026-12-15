@@ -4,6 +4,10 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ## Unreleased
 
+### Changed
+
+- `qwen4-35b-a3b-lora-16k`, `-32k` and `-64k` now train shared-outer expert adapters, and the trainer runs fp32 matmuls in TF32. Training steps are about 20% faster, and adapters saved for the sampler are about 5x smaller. Adapters and training states saved by these recipes before this change don't load. Retrain, or deploy a copy of the recipe that sets both `miles_cfg.cli_options.experts_shared_outer_loras` and `sglang_cfg.experts_shared_outer_loras` to `False`.
+
 ## 0.1.15 - 2026-12-15
 
 This release adds a 64K Qwen3.6-35B-A3B LoRA recipe for B300, serves the DeepSeek-V4.1-Flash 1214 and 128K sampler experts in MXFP4 again, makes LoRA weight syncs faster, and removes the 100-request cap on full-parameter samplers.
