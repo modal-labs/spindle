@@ -6,13 +6,53 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ### Added
 
-- `deepseek-v41-flash-1214-lora-64k`: DeepSeek-V4.1-Flash-1214 LoRA with 64K context. Like `deepseek-v41-flash-1017-lora-64k`, it trains on B300 or B200.
 - Add `qwen35-9b-vision-lora-16k`, a Qwen3.5-9B LoRA recipe that trains on prompts with images. Send images as `ImageChunk`s in `ModelInput`; the vision tower stays frozen. Sampling does not accept images. See [Image inputs](docs/deployment-configs.md#image-inputs).
 
 ### Fixed
 
 - On Miles LoRA recipes, a training request the trainer rejects before running it, such as a datum over the context length or with mismatched target lengths, no longer fails other clients' requests that were batched with it.
 - Training usage now counts image positions for an `ImageChunk` sent without `expected_tokens`.
+
+## 0.1.15 - 2026-12-15
+
+This release adds a 64K Qwen3.6-35B-A3B LoRA recipe for B300, serves the DeepSeek-V4.1-Flash 1214 and 128K sampler experts in MXFP4 again, makes LoRA weight syncs faster, and removes the 100-request cap on full-parameter samplers.
+
+### Added
+
+- `qwen36-35b-a3b-lora-64k`: Qwen3.6-35B-A3B LoRA with 64K context on B300. The trainer runs on 4xB300, and each sampler replica runs on one B300 with TRT-LLM attention.
+
+### Changed
+
+- Publishing a LoRA adapter for the sampler hashes its files while copying them instead of before, so each weight sync finishes sooner.
+- `deepseek-v41-flash-1214-lora-64k` and `deepseek-v41-flash-lora-128k` serve routed experts in native MXFP4 again, now that the sampler releases each adapter file after loading it. RL weight syncs work. Both samplers run on Blackwell only, and the 128K sampler needs 4xB300 instead of 8.
+
+### Fixed
+
+- Full-parameter samplers now run as many concurrent requests as `sglang_cfg.max_running_requests` allows. The replica's weight-sync proxy capped each one at 100, so a 256-sample Qwen3.6-35B-A3B rollout ran in waves on one replica.
+
+## 0.1.14 - 2026-12-14
+
+This patch release fixes RL on `deepseek-v41-flash-1214-lora-64k` and `deepseek-v41-flash-lora-128k`, which stalled after the first weight sync in 0.1.13.
+
+### Fixed
+
+- RL on `deepseek-v41-flash-1214-lora-64k` and `deepseek-v41-flash-lora-128k` no longer stalls once the trainer publishes a new adapter. With native MXFP4 experts, SGLang kept each loaded adapter file open, so the sampler could not reload the adapter volume and every request for the latest policy failed. Both samplers serve experts in FP8 again: the 1214 sampler can also run on H200, and the 128K sampler is back on 8xB300.
+
+## 0.1.13 - 2026-12-14
+
+This release adds a 64K LoRA recipe for DeepSeek-V4.1-Flash-1214, moves the `deepseek-v41-flash-lora-128k` sampler to 4xB300, and fixes score-centering and router-replay `forward_backward` calls that timed out while waiting to fetch sampler captures.
+
+### Added
+
+- `deepseek-v41-flash-1214-lora-64k`: DeepSeek-V4.1-Flash-1214 LoRA with 64K context. Like `deepseek-v41-flash-1017-lora-64k`, it trains on B300 or B200. Its sampler also runs on B300 or B200 only, serving the routed experts in native MXFP4, which makes a 64K sample about 40% faster.
+
+### Changed
+
+- `deepseek-v41-flash-lora-128k` now serves rollouts on 4xB300 (`sglang-v0.5.23-0c95f1a`) with native NVFP4 experts, peer-sharded GPU Engram, TRT-LLM attention, breakable prefill CUDA graphs, HiCache (`hicache_ratio=0.75`), and Blackwell `triton_v2` multi-LoRA decode.
+
+### Fixed
+
+- Score centering and router replay no longer fail `forward_backward` with `capture_fetch ... TimeoutError` under large long-context batches. The 60 s timeout now applies to each capture read once it starts, not to time spent waiting in the queue.
 
 ## 0.1.12 - 2026-12-11
 

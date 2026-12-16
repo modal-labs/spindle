@@ -67,6 +67,8 @@ def main() -> None:
         run_id=args.run_id,
         host=args.host,
         port=args.port,
+        # SGLang's max_running_requests and max_queued_requests admit requests.
+        proxy_max_connections=None,  # ty: ignore[invalid-argument-type]
     )
 
 

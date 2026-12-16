@@ -4,6 +4,7 @@ import json
 import pytest
 from stitch.types import PointerRewind, VersionRef
 
+from spindle.inference import bulletin
 from spindle.inference.bulletin import (
     ImmutableSnapshotError,
     SnapshotBulletin,
@@ -43,6 +44,28 @@ def test_publish_is_immutable_monotonic_and_historical(tmp_path):
         board.publish(v1, different)
     with pytest.raises(PointerRewind):
         board.advance(v1)
+
+
+@pytest.mark.parametrize("failure", ["missing_file", "hash_error"])
+def test_failed_publish_leaves_no_snapshot(tmp_path, monkeypatch, failure):
+    board = SnapshotBulletin(tmp_path / "model")
+    ref = VersionRef("run-a", 1)
+    source = export(tmp_path, "v1", b"one")
+    if failure == "missing_file":
+        (source / "adapter_config.json").unlink()
+    else:
+
+        def fail(path):
+            raise PermissionError(path)
+
+        monkeypatch.setattr(bulletin, "_file_manifest", fail)
+
+    with pytest.raises(OSError):
+        board.publish(ref, source)
+
+    run_dir = tmp_path / "model" / "run-a"
+    assert not run_dir.exists() or list(run_dir.iterdir()) == []
+    assert board.read_latest("run-a") is None
 
 
 def test_runs_have_independent_pointers(tmp_path):
