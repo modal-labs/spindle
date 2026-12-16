@@ -182,7 +182,7 @@ The example trains with native LoRA, like its parent. To use Megatron Bridge ins
 
 ## Image inputs
 
-`qwen35-9b-vision-lora-16k` trains LoRA adapters on prompts that contain images. It loads `Qwen/Qwen3.5-9B` with its vision tower. The tower stays frozen, and adapters attach to the language model only.
+Two recipes train LoRA adapters on prompts that contain images: `qwen35-9b-vision-lora-16k` on `Qwen/Qwen3.5-9B` and `qwen38-27b-vision-lora-16k` on `Qwen/Qwen3.8-27B`. Each loads the model with its vision tower. The tower stays frozen, and adapters attach to the language model only.
 
 Send each image as an `ImageChunk` with PNG or JPEG bytes, placed between the model's `<|vision_start|>` and `<|vision_end|>` tokens:
 
@@ -223,7 +223,7 @@ The OpenAI-compatible API takes images in chat messages as `image_url` parts:
 
 Every other bundled config rejects image chunks.
 
-To accept images on your own Qwen3.5 LoRA config, use `miles-v0.2.0-9e5c16c` with `megatron_to_hf_mode = "raw"`, add the three `miles_cfg.cli_options` overrides from the [vision recipe](../src/spindle/configs/qwen35_9b_vision_lora_16k.py), and set `image_token_id` to the id of the model's `<|image_pad|>` token.
+To accept images on your own Qwen3.5 or Qwen3.8 LoRA config, use `miles-v0.2.0-9e5c16c` with `megatron_to_hf_mode = "raw"`, add the three `miles_cfg.cli_options` overrides from a [vision recipe](../src/spindle/configs/qwen35_9b_vision_lora_16k.py), and set `image_token_id` to the id of the model's `<|image_pad|>` token.
 
 ## Spec decoding
 
