@@ -23,6 +23,8 @@ import httpx
 import modal
 import modal.experimental
 
+from spindle.backends.miles_config import MilesBackendConfig
+from spindle.configuration import BaseConfig
 from spindle.deployments import DeploymentConfig
 from spindle.inference.serving import (
     SGLANG_ENV,
@@ -458,6 +460,9 @@ def run_trainer(
         checkpoint_persistence_concurrency=recipe.checkpoint_persistence_concurrency,
         sampler_persistence_concurrency=recipe.sampler_persistence_concurrency,
         max_forward_backward_models=recipe.trainer_max_clients_per_batch,
+        max_forward_backward_tokens=trainer_token_quantum(
+            recipe, deployment.trainer_settings
+        ),
         on_startup_error=failed,
         on_ready=trainer_ready.set,
         capture_store=capture_store,
@@ -469,6 +474,27 @@ def run_trainer(
             base_model=recipe.model,
             started_at=startup.origin,
         ),
+    )
+
+
+def trainer_token_quantum(
+    recipe: BaseConfig, trainer_settings: Mapping[str, Any]
+) -> int | None:
+    """Default multi-client Miles trainers to one micro-batch per fair-share slice."""
+    if recipe.trainer_max_tokens_per_batch is not None:
+        return recipe.trainer_max_tokens_per_batch
+    if recipe.backend != "miles" or recipe.trainer_max_clients_per_instance <= 1:
+        return None
+    miles_raw = trainer_settings.get("miles")
+    if not isinstance(miles_raw, Mapping):
+        return None
+    miles = MilesBackendConfig(**miles_raw)
+    if not miles.dynamic_batch_size:
+        return recipe.max_context_length * miles.data_parallel_size
+    return (
+        miles.max_tokens_per_gpu
+        * miles.context_parallel_size
+        * miles.data_parallel_size
     )
 
 

@@ -1133,3 +1133,23 @@ def test_launchers_do_not_reparse_backend_config(builders, monkeypatch):
     deployment_apps.build_rollout_app(
         row, LoraPoolSpec(row.definition_id), image="test"
     )
+
+
+def test_trainer_token_quantum_defaults_and_override() -> None:
+    row = deployment("qwen4-35b-a3b-lora-64k")
+    settings = row.trainer_settings
+    assert deployment_apps.trainer_token_quantum(row.recipe, settings) == 262144
+
+    row.recipe.trainer_max_tokens_per_batch = 65536
+    assert deployment_apps.trainer_token_quantum(row.recipe, settings) == 65536
+
+    row.recipe.trainer_max_tokens_per_batch = None
+    row.recipe.trainer_max_clients_per_instance = 1
+    assert deployment_apps.trainer_token_quantum(row.recipe, settings) is None
+
+    # Fixed-microbatch recipes (dynamic_batch_size=False) size from max_context_length * DP.
+    fixed = deployment("deepseek-v41-flash-lora-64k")
+    assert (
+        deployment_apps.trainer_token_quantum(fixed.recipe, fixed.trainer_settings)
+        == 131072
+    )

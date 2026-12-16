@@ -46,11 +46,9 @@ and batching order. A seed alone does not guarantee identical training outputs.
 
 When multiple clients hit the same training engine, the engine will try and batch these clients' requests when possible. The intended use of multi-tenancy to maximize trainer utilization is thus to maintain a steady stream of incoming forward_backward data. The engine's current scheduling logic will interleave client batches when large enough, and multi-lora batch when multiple can fit within a single forward pass. The batching is done wrt "compatibility": in particular, fb requests which share the same `loss_fn` and `loss_fn_config`. This includes consecutive compatible requests from one client (see deterministic training section for ensuring gradient accumulation order). 
 
-The EngineServer's packing of ready batches scans all clients whose forward_backward requests are queued, and packs work up till a max token budget set by the compute configuration. The current greedily scheduler does not account for fairness across clients, so given large-enough client batches, the scheduler will effectively take one-client per engine forward_backward (which reduces to multi-tenant interleaving), whereas with small batches, we are still able to saturate trainer with packing multiple client batches into a single forward-backward (which is the multi-lora batching benefit). 
+The `Engine` schedules ready operations with start-time fair queuing over per-model virtual GPU time (short operations such as `optim_step` and checkpoint captures dispatch first). When multiple models share a trainer, large `forward` and `forward_backward` calls slice across datums up to `trainer_max_tokens_per_batch` (defaulting on multi-client Miles trainers to one micro-batch, `max_tokens_per_gpu * CP * DP`, or `max_context_length * DP` when `dynamic_batch_size` is off) so co-resident smaller clients interleave between slices while compatible small slices still pack into shared multi-LoRA passes. Solo clients skip slicing.
 
-Miles then packs the combined batch into microbatches using the deployment's token
-budget. Scheduling order depends on the queued operations, so clients can
-experience different wait times (WIP to figure out a better fair scheduler across clients). 
+Miles then packs each dispatched batch into microbatches using the deployment's token budget.
 
 ```python
 import asyncio

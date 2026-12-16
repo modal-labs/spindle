@@ -229,6 +229,11 @@ class DeploymentConfig(BaseModel):
             self.trainer_settings,
             self.spindle_version,
         )
+        if recipe.trainer_max_tokens_per_batch is not None:
+            identity = (
+                *identity,
+                ("trainer_max_tokens_per_batch", recipe.trainer_max_tokens_per_batch),
+            )
         if self.trainer_refresh is None:
             return identity
         return (*identity, self.trainer_refresh)

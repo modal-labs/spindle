@@ -50,6 +50,9 @@ class BaseConfig:
     trainer_max_clients_per_instance = 1
     # Clients whose forward_backward requests may share one trainer call; None packs all.
     trainer_max_clients_per_batch = None
+    # Input tokens per forward/backward dispatch slice when multiple clients share a trainer;
+    # None auto-sizes to one Miles micro-batch on multi-client LoRA trainers.
+    trainer_max_tokens_per_batch = None
     trainer_timeout_s = 86400
     trainer_env = {}
     # A built-in trainer image name or module:attribute; empty uses the default.

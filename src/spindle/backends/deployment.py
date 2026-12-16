@@ -83,6 +83,12 @@ def backend_config(spec, asset_path="/assets/pending"):
         and spec.trainer_max_clients_per_batch < 1
     ):
         raise ValueError("trainer_max_clients_per_batch must be positive")
+    if spec.trainer_max_tokens_per_batch is not None and (
+        isinstance(spec.trainer_max_tokens_per_batch, bool)
+        or not isinstance(spec.trainer_max_tokens_per_batch, int)
+        or spec.trainer_max_tokens_per_batch < 1
+    ):
+        raise ValueError("trainer_max_tokens_per_batch must be positive")
     if spec.checkpoint_persistence_concurrency < 1:
         raise ValueError("checkpoint_persistence_concurrency must be positive")
     if spec.backend == "megatron":

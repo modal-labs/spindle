@@ -3,13 +3,15 @@ import json
 
 import pytest
 
-from spindle.engine import Engine, FutureStatus, OperationKind
+from spindle.engine import Engine, FutureState, FutureStatus, OperationKind
+from spindle.engine.server import Operation
 from spindle.errors import (
     EngineSaturated,
     RecordNotFound,
     SequenceConflict,
     TrainerOutOfMemory,
 )
+from spindle.proto.responses import EncodedResult, encode_forward_backward_exact
 from tests.support import EchoExecutor
 
 
@@ -688,7 +690,7 @@ def test_batches_compatible_forward_backward_across_models() -> None:
             state = await server.retrieve_future(request_id, timeout=1.0)
             assert state.status == FutureStatus.COMPLETE
         assert [[item.model_id for item in batch] for batch in executor.batches] == [
-            ["model-a", "model-b"]
+            ["model-b", "model-a"]
         ]
         await server.close()
 
@@ -867,7 +869,7 @@ def test_batches_consecutive_forward_backward_for_one_model() -> None:
             assert state.status == FutureStatus.COMPLETE
         assert batches == [
             [("model-a", 1)],
-            [("model-a", 2), ("model-b", 1), ("model-a", 3), ("model-b", 2)],
+            [("model-b", 1), ("model-a", 2), ("model-b", 2), ("model-a", 3)],
             [("model-a", 5)],
         ]
         await server.close()
@@ -909,7 +911,7 @@ def test_forward_backward_batch_limit_splits_coalesced_work() -> None:
             state = await server.retrieve_future(request_id, timeout=1.0)
             assert state.status == FutureStatus.COMPLETE
         assert [len(batch) for batch in batches] == [1, 2, 1]
-        assert batches[1] == [("model-a", 2), ("model-b", 1)]
+        assert batches[1] == [("model-b", 1), ("model-a", 2)]
         await server.close()
 
     asyncio.run(run())
@@ -948,11 +950,12 @@ def test_forward_backward_models_limit_keeps_clients_in_separate_batches() -> No
         for request_id in ("model-a:3", "model-b:1"):
             state = await server.retrieve_future(request_id, timeout=1.0)
             assert state.status == FutureStatus.COMPLETE
-        # One client's queued requests pack together; the other client waits its turn.
+        # model-a just ran, so fair sharing gives model-b the next turn before
+        # model-a coalesces its remaining queued requests.
         assert batches == [
             [("model-a", 1)],
-            [("model-a", 2), ("model-a", 3)],
             [("model-b", 1)],
+            [("model-a", 2), ("model-a", 3)],
         ]
         await server.close()
 
@@ -1768,6 +1771,489 @@ def test_load_waits_for_own_sampler_publish_and_does_not_starve_behind_saves() -
             assert events.index(
                 ("load_weights", "tenant-b"), events.index(("ckpt_done", "tenant-c"))
             ) < events.index(("capture:save_weights", "tenant-d"))
+        finally:
+            await server.close()
+
+    asyncio.run(run())
+
+
+async def _multi_datum_forward_backward(
+    server: Engine,
+    seq_id: int,
+    *,
+    model_id: str = "model-a",
+    datum_lengths: list[int],
+    loss_fn: str = "cross_entropy",
+) -> str:
+    body = json.dumps(
+        {
+            "model_id": model_id,
+            "seq_id": seq_id,
+            "forward_backward_input": {
+                "loss_fn": loss_fn,
+                "data": [
+                    {
+                        "model_input": {
+                            "chunks": [
+                                {"tokens": list(range(i * 10 + 1, i * 10 + 1 + length))}
+                            ]
+                        },
+                        "loss_fn_inputs": {
+                            "target_tokens": {
+                                "data": list(range(1, length + 1)),
+                                "dtype": "int64",
+                                "shape": [length],
+                            }
+                        },
+                    }
+                    for i, length in enumerate(datum_lengths)
+                ],
+            },
+        }
+    ).encode()
+    return await server.forward_backward(body, "application/json")
+
+
+def test_fair_sharing_gives_equal_gpu_time_and_clamps_idle_wakeup() -> None:
+    async def run() -> None:
+        clock = [100.0]
+        order: list[tuple[str, int]] = []
+        first_started = asyncio.Event()
+        release_first = asyncio.Event()
+        woken = False
+
+        class TimedExecutor(EchoExecutor):
+            async def execute_forward_backward_batch(self, executions):
+                nonlocal woken
+                assert len(executions) == 1
+                item = executions[0]
+                order.append(
+                    (item.model_id, item.payload.data[0].model_input.to_ints()[0])
+                )
+                if len(order) == 1:
+                    first_started.set()
+                    await release_first.wait()
+                # model-a costs 10s per op, model-b costs 2s per op, model-c costs 2s.
+                clock[0] += 10.0 if item.model_id == "model-a" else 2.0
+                if not woken and len(order) == 4:
+                    woken = True
+                    await forward_backward(server, 1, model_id="model-c")
+                    await forward_backward(server, 2, model_id="model-c")
+                return await super().execute_forward_backward_batch(executions)
+
+        server = Engine(
+            TimedExecutor(),
+            max_forward_backward_batch=1,
+            max_forward_backward_models=1,
+            monotonic=lambda: clock[0],
+        )
+        for model_id in ("model-a", "model-b", "model-c"):
+            await server.accept_model(model_id, {})
+        try:
+            await forward_backward(server, 1, model_id="model-a")
+            await first_started.wait()
+            for seq_id in (2, 3):
+                await forward_backward(server, seq_id, model_id="model-a")
+            for seq_id in range(1, 6):
+                await forward_backward(server, seq_id, model_id="model-b")
+            release_first.set()
+            for req in ("model-a:3", "model-b:5", "model-c:2"):
+                state = await server.retrieve_future(req, timeout=1.0)
+                assert state.status == FutureStatus.COMPLETE
+
+            # model-a burned 10s on op 1, so model-b runs multiple 2s ops to catch up
+            # before model-a runs again. When model-c wakes up mid-run, its virtual
+            # clock clamps to the active clock rather than 0, so it interleaves fairly
+            # instead of starving model-b behind a backlog of hoarded credits.
+            a2_idx = order.index(("model-a", 2))
+            b_before_a2 = sum(1 for mid, _ in order[:a2_idx] if mid == "model-b")
+            assert b_before_a2 >= 4
+            assert order.index(("model-b", 4)) < order.index(("model-c", 2))
+            assert order.index(("model-b", 5)) < order.index(("model-a", 2))
+            assert order.index(("model-c", 1)) < order.index(("model-a", 2))
+        finally:
+            await server.close()
+
+    asyncio.run(run())
+
+
+def test_token_quantum_slices_large_forward_backward_and_interleaves_clients() -> None:
+    async def run() -> None:
+        clock = [1.0]
+        first_chunk_started = asyncio.Event()
+        release_first_chunk = asyncio.Event()
+        events: list[tuple[str, str, int]] = []
+
+        class SlicingExecutor(EchoExecutor):
+            async def execute_forward_backward_batch(self, executions):
+                for item in executions:
+                    events.append((item.model_id, "fb", len(item.payload.data)))
+                if len(events) == 1:
+                    first_chunk_started.set()
+                    await release_first_chunk.wait()
+                clock[0] += sum(
+                    sum(d.model_input.length for d in item.payload.data)
+                    for item in executions
+                )
+                return await super().execute_forward_backward_batch(executions)
+
+            async def execute(self, model_id, kind, payload):
+                if kind != OperationKind.FORWARD_BACKWARD:
+                    events.append((model_id, kind.value, 0))
+                    clock[0] += 1.0
+                return await super().execute(model_id, kind, payload)
+
+        server = Engine(
+            SlicingExecutor(),
+            max_forward_backward_tokens=8,
+            monotonic=lambda: clock[0],
+        )
+        await server.accept_model("heavy", {"rank": 8})
+        await server.accept_model("light", {"rank": 8})
+        try:
+            # 6 datums * 4 tokens = 24 tokens -> 3 slices of 2 datums (8 tokens each).
+            heavy_fb = await _multi_datum_forward_backward(
+                server, 1, model_id="heavy", datum_lengths=[4, 4, 4, 4, 4, 4]
+            )
+            heavy_opt = await server.optim_step(
+                {"model_id": "heavy", "seq_id": 2, "adam_params": {}}
+            )
+            await first_chunk_started.wait()
+
+            # Light client submits an incompatible loss_fn op + optim_step while heavy
+            # is on slice 0; both must interleave before heavy finishes slice 2.
+            light_fb = await _multi_datum_forward_backward(
+                server, 1, model_id="light", datum_lengths=[4], loss_fn="ppo"
+            )
+            light_opt = await server.optim_step(
+                {"model_id": "light", "seq_id": 2, "adam_params": {}}
+            )
+            release_first_chunk.set()
+
+            for req in (light_fb, light_opt, heavy_fb, heavy_opt):
+                state = await server.retrieve_future(req, timeout=1.0)
+                assert state.status == FutureStatus.COMPLETE
+
+            heavy_fb_indices = [
+                i
+                for i, (mid, kind, _) in enumerate(events)
+                if mid == "heavy" and kind == "fb"
+            ]
+            assert [events[i][2] for i in heavy_fb_indices] == [2, 2, 2]
+            light_fb_idx = events.index(("light", "fb", 1))
+            light_opt_idx = events.index(("light", "optim_step", 0))
+            heavy_opt_idx = events.index(("heavy", "optim_step", 0))
+            assert (
+                heavy_fb_indices[0] < light_fb_idx < light_opt_idx < heavy_fb_indices[1]
+            )
+            assert heavy_fb_indices[-1] < heavy_opt_idx
+
+            # Solo client skips token-quantum slicing once light unloads.
+            await server.unload_model("light")
+            events.clear()
+            solo_fb = await _multi_datum_forward_backward(
+                server, 3, model_id="heavy", datum_lengths=[4, 4, 4, 4, 4, 4]
+            )
+            assert (
+                await server.retrieve_future(solo_fb, timeout=1.0)
+            ).status == FutureStatus.COMPLETE
+            assert events == [("heavy", "fb", 6)]
+        finally:
+            await server.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("encoded", [False, True])
+def test_chunked_forward_backward_merges_outputs_and_metrics(encoded: bool) -> None:
+    async def run() -> None:
+        class MetricExecutor(EchoExecutor):
+            async def execute_forward_backward_batch(self, executions):
+                results = []
+                for item in executions:
+                    data = item.payload.data
+                    losses = [float(d.model_input.to_ints()[0]) for d in data]
+                    lengths = [d.model_input.length for d in data]
+                    trained = sum(length - 1 for length in lengths)
+                    total_loss = sum(losses)
+                    total_resp = sum(lengths)
+                    kl_sum = sum(loss * 0.5 for loss in losses)
+                    result: object = {
+                        "loss_fn_output_type": "ArrayRecord",
+                        "loss_fn_outputs": [
+                            {
+                                "loss:sum": {
+                                    "data": [loss],
+                                    "dtype": "float32",
+                                    "shape": [1],
+                                },
+                                "logprobs": {
+                                    "data": [-loss] * length,
+                                    "dtype": "float32",
+                                    "shape": [length],
+                                },
+                            }
+                            for loss, length in zip(losses, lengths, strict=True)
+                        ],
+                        "metrics": {
+                            "loss:sum": total_loss,
+                            "loss:mean": total_loss / max(total_resp, 1),
+                            "tokens:sum": float(trained),
+                            "n_sequences:sum": float(len(data)),
+                            "response_length:mean": total_resp / max(len(data), 1),
+                            "kl:sum": kl_sum,
+                            "kl:mean": kl_sum / max(trained, 1),
+                        },
+                    }
+                    if encoded:
+                        result = encode_forward_backward_exact(result)
+                        assert isinstance(result, EncodedResult)
+                    results.append(result)
+                return results
+
+        server = Engine(MetricExecutor(), max_forward_backward_tokens=9)
+        await server.accept_model("a", {})
+        await server.accept_model("b", {})
+        try:
+            # 5 datums with lengths [4, 5, 3, 6, 4] -> chunks [4, 5], [3, 6], [4].
+            req = await _multi_datum_forward_backward(
+                server, 1, model_id="a", datum_lengths=[4, 5, 3, 6, 4]
+            )
+            state = await server.retrieve_future(req, timeout=1.0)
+            assert state.status == FutureStatus.COMPLETE
+            out = (
+                state.result.to_json()
+                if isinstance(state.result, EncodedResult)
+                else state.result
+            )
+            assert isinstance(out, dict)
+            assert len(out["loss_fn_outputs"]) == 5
+            assert [item["loss:sum"]["data"][0] for item in out["loss_fn_outputs"]] == [
+                1.0,
+                11.0,
+                21.0,
+                31.0,
+                41.0,
+            ]
+            metrics = out["metrics"]
+            expected_loss = 1.0 + 11.0 + 21.0 + 31.0 + 41.0
+            expected_resp = 4 + 5 + 3 + 6 + 4
+            expected_trained = 3 + 4 + 2 + 5 + 3
+            assert metrics["loss:sum"] == pytest.approx(expected_loss)
+            assert metrics["loss:mean"] == pytest.approx(expected_loss / expected_resp)
+            assert metrics["tokens:sum"] == pytest.approx(expected_trained)
+            assert metrics["n_sequences:sum"] == pytest.approx(5.0)
+            assert metrics["response_length:mean"] == pytest.approx(expected_resp / 5.0)
+            assert metrics["kl:sum"] == pytest.approx(expected_loss * 0.5)
+            assert metrics["kl:mean"] == pytest.approx(
+                (expected_loss * 0.5) / expected_trained
+            )
+        finally:
+            await server.close()
+
+    asyncio.run(run())
+
+
+def test_chunked_forward_backward_handles_mid_chunk_failure_and_unload() -> None:
+    async def run() -> None:
+        slice_started = asyncio.Event()
+        release_slice = asyncio.Event()
+        dispatched: list[tuple[str, int]] = []
+        finished_in_observer: list[tuple[str, FutureStatus]] = []
+        fail_on_second = True
+
+        class Observer:
+            def register_model(self, model_id: str, spec: object) -> None:
+                pass
+
+            def forget_model(self, model_id: str) -> None:
+                pass
+
+            def begin(self, operation: Operation) -> None:
+                pass
+
+            def reuse(self, request_id: str) -> None:
+                pass
+
+            def finish(self, operation: Operation, state: FutureState) -> None:
+                finished_in_observer.append((operation.request_id, state.status))
+
+            def set_activity(self, lane: str, activity: str) -> None:
+                pass
+
+            def state(
+                self, models: tuple[str, ...], state: str, **detail: object
+            ) -> None:
+                pass
+
+            def span(
+                self,
+                models: tuple[str, ...],
+                operation: str,
+                lane: str,
+                started: float,
+                ended: float,
+                **detail: object,
+            ) -> None:
+                pass
+
+        class FlakyExecutor(EchoExecutor):
+            async def execute_forward_backward_batch(self, executions):
+                nonlocal fail_on_second
+                item = executions[0]
+                dispatched.append((item.model_id, len(item.payload.data)))
+                if item.model_id == "a" and fail_on_second and len(dispatched) == 2:
+                    fail_on_second = False
+                    raise TrainerOutOfMemory("oom on chunk 1")
+                if item.model_id == "b" and len(dispatched) == 4:
+                    slice_started.set()
+                    await release_slice.wait()
+                return await super().execute_forward_backward_batch(executions)
+
+        server = Engine(
+            FlakyExecutor(),
+            max_forward_backward_tokens=4,
+            observer=Observer(),
+        )
+        await server.accept_model("a", {"lora_config": {"rank": 8}})
+        await server.accept_model("b", {"lora_config": {"rank": 8}})
+        try:
+            # 1) Mid-chunk forward_backward failure fences dirty gradients until load_weights.
+            failed_req = await _multi_datum_forward_backward(
+                server, 1, model_id="a", datum_lengths=[4, 4, 4]
+            )
+            fenced_opt = await server.optim_step(
+                {"model_id": "a", "seq_id": 2, "adam_params": {}}
+            )
+            reload_req = await server.load_weights(
+                {"model_id": "a", "seq_id": 3, "path": "tinker://a/weights/ckpt"}
+            )
+            recovered_req = await _multi_datum_forward_backward(
+                server, 4, model_id="a", datum_lengths=[4]
+            )
+            assert (
+                await server.retrieve_future(failed_req, timeout=1.0)
+            ).status == FutureStatus.FAILED
+            fenced_state = await server.retrieve_future(fenced_opt, timeout=1.0)
+            assert fenced_state.status == FutureStatus.FAILED
+            assert "load_weights" in (fenced_state.error or "")
+            assert (
+                await server.retrieve_future(reload_req, timeout=1.0)
+            ).status == FutureStatus.COMPLETE
+            assert (
+                await server.retrieve_future(recovered_req, timeout=1.0)
+            ).status == FutureStatus.COMPLETE
+
+            # 2) While b is mid-chunk, unload_model aborts remaining slices with
+            # exactly one observer finish call.
+            await _multi_datum_forward_backward(
+                server, 1, model_id="b", datum_lengths=[4, 4, 4]
+            )
+            await slice_started.wait()
+
+            unload_task = asyncio.create_task(server.unload_model("b"))
+            await asyncio.sleep(0)
+            release_slice.set()
+            await asyncio.wait_for(unload_task, timeout=1.0)
+
+            assert sum(1 for mid, _ in dispatched if mid == "b") == 1
+            assert [
+                status for req_id, status in finished_in_observer if req_id == "b:1"
+            ] == [FutureStatus.FAILED]
+        finally:
+            await server.close()
+
+    asyncio.run(run())
+
+
+def test_consecutive_chunked_forward_backward_ops_all_complete_in_order() -> None:
+    async def run() -> None:
+        server = Engine(EchoExecutor(), max_forward_backward_tokens=8)
+        await server.accept_model("a", {})
+        await server.accept_model("b", {})
+        try:
+            # Each op has 3 datums * 4 tokens = 12 tokens -> sliced into [2, 1] datums.
+            # Pipelining consecutive chunked ops plus optim_step must never coalesce
+            # seq+1 chunk 0 into seq's final chunk batch and orphan seq as PENDING.
+            req1 = await _multi_datum_forward_backward(
+                server, 1, model_id="a", datum_lengths=[4, 4, 4]
+            )
+            req2 = await _multi_datum_forward_backward(
+                server, 2, model_id="a", datum_lengths=[4, 4, 4]
+            )
+            req3 = await _multi_datum_forward_backward(
+                server, 3, model_id="a", datum_lengths=[4, 4, 4]
+            )
+            opt = await server.optim_step(
+                {"model_id": "a", "seq_id": 4, "adam_params": {}}
+            )
+            for req in (req1, req2, req3, opt):
+                state = await server.retrieve_future(req, timeout=1.0)
+                assert state.status == FutureStatus.COMPLETE
+        finally:
+            await server.close()
+
+    asyncio.run(run())
+
+
+def test_solo_step_advances_virtual_clock_for_arriving_clients() -> None:
+    async def run() -> None:
+        clock = [100.0]
+        solo_started = asyncio.Event()
+        release_solo = asyncio.Event()
+        second_started = asyncio.Event()
+        release_second = asyncio.Event()
+        order: list[tuple[str, int]] = []
+
+        class TimedExecutor(EchoExecutor):
+            async def execute_forward_backward_batch(self, executions):
+                item = executions[0]
+                order.append(
+                    (item.model_id, item.payload.data[0].model_input.to_ints()[0])
+                )
+                if len(order) == 1:
+                    solo_started.set()
+                    await release_solo.wait()
+                    clock[0] += 150.0
+                else:
+                    if len(order) == 2:
+                        second_started.set()
+                        await release_second.wait()
+                    clock[0] += 10.0
+                return await super().execute_forward_backward_batch(executions)
+
+        server = Engine(
+            TimedExecutor(),
+            max_forward_backward_batch=1,
+            max_forward_backward_models=1,
+            monotonic=lambda: clock[0],
+        )
+        await server.accept_model("heavy", {})
+        try:
+            await forward_backward(server, 1, model_id="heavy")
+            await solo_started.wait()
+            # Keep heavy backlogged across solo completion so the engine never hits
+            # the idle transition before light arrives and submits work.
+            for seq_id in (2, 3, 4):
+                await forward_backward(server, seq_id, model_id="heavy")
+            accept_task = asyncio.create_task(server.accept_model("light", {}))
+            await asyncio.sleep(0)
+            release_solo.set()
+            await accept_task
+            await second_started.wait()
+            for seq_id in (1, 2, 3, 4):
+                await forward_backward(server, seq_id, model_id="light")
+            release_second.set()
+
+            for req in ("heavy:4", "light:4"):
+                state = await server.retrieve_future(req, timeout=1.0)
+                assert state.status == FutureStatus.COMPLETE
+
+            # Without solo virtual-clock advancement, light would start 150s behind
+            # heavy and run all 4 ops back-to-back instead of interleaving 2 and 2.
+            after_solo = [mid for mid, _ in order[1:]]
+            assert after_solo[:4].count("heavy") == 2
+            assert after_solo[:4].count("light") == 2
         finally:
             await server.close()
 
