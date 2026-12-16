@@ -16,7 +16,7 @@ MILES_REPOSITORY = "https://github.com/modal-projects/miles.git"
 MILES_BRANCH = "codex/qwen4-lora"
 
 
-def runtime_image(miles_commit: str) -> modal.Image:
+def runtime_image(miles_commit: str, branch: str = MILES_BRANCH) -> modal.Image:
     return (
         modal.Image.from_registry(BASE_IMAGE)
         .entrypoint([])
@@ -37,7 +37,7 @@ def runtime_image(miles_commit: str) -> modal.Image:
         .run_commands(
             f'test "$(git -C /root/miles rev-parse HEAD)" = "{MILES_RELEASE_COMMIT}"',
             f"git -C /root/miles fetch --depth=1 {MILES_REPOSITORY} {miles_commit}"
-            f" && git -C /root/miles checkout -B {MILES_BRANCH} FETCH_HEAD",
+            f" && git -C /root/miles checkout -B {branch} FETCH_HEAD",
             MEGATRON_RUNTIME_CHECK,
         )
         .add_local_python_source("spindle", ignore=ignore_config_source)
