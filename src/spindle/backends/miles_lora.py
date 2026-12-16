@@ -202,20 +202,20 @@ class MilesCommandBackend(Backend):
             rows = [row for _, row in prepared.slot_rows]
             if any("routed_experts" in row for row in rows):
                 if not all("routed_experts" in row for row in rows):
-                    raise ValueError(
+                    raise RequestRejected(
                         "router replay is required for every datum in a batch"
                     )
                 if not self.config.cli_options.get(
                     "use_rollout_routing_replay",
                     "--use-rollout-routing-replay" in self.config.extra_args,
                 ):
-                    raise ValueError(
+                    raise RequestRejected(
                         "router replay requires --use-rollout-routing-replay in the Miles configuration"
                     )
             if any("sampling_mask_ids" in row for row in rows):
                 temperature = batch.loss_fn_config.get("sampling_temperature")
                 if temperature is None or not 0 < temperature < float("inf"):
-                    raise ValueError(
+                    raise RequestRejected(
                         "sampling replay requires a positive finite sampling_temperature in loss_fn_config"
                     )
         phase_name = "forward_only" if batch.forward_only else "forward_backward"

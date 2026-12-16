@@ -780,7 +780,7 @@ def test_failed_forward_batch_retries_each_forward_alone() -> None:
         (RuntimeError, FutureStatus.FAILED, []),
     ],
 )
-def test_packed_forward_backward_out_of_memory_fails_only_the_oversized_request(
+def test_packed_forward_backward_fails_only_the_request_at_fault(
     error, neighbour_status, reruns
 ) -> None:
     async def run() -> None:
