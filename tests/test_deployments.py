@@ -1518,3 +1518,21 @@ def test_trainer_refresh_changes_revision_and_is_omitted_when_unset():
     assert base.trainer_revision() != refreshed.trainer_revision()
     restored = DeploymentConfig.from_registry(refreshed.model_dump(mode="json"))
     assert restored.trainer_revision() == refreshed.trainer_revision()
+
+
+@pytest.mark.parametrize("bad_tokens", [0, -100, True])
+def test_trainer_max_tokens_per_batch_validation_and_identity(
+    bad_tokens: int | bool,
+) -> None:
+    with pytest.raises(ValueError, match="trainer_max_tokens_per_batch"):
+        DeploymentConfig.create(recipe(trainer_max_tokens_per_batch=bad_tokens))
+
+    base = resolved(recipe(model="org/model-a"))
+    explicit_none = resolved(
+        recipe(model="org/model-a", trainer_max_tokens_per_batch=None)
+    )
+    tuned = resolved(recipe(model="org/model-a", trainer_max_tokens_per_batch=131072))
+    assert base.trainer_identity() == explicit_none.trainer_identity()
+    assert ("trainer_max_tokens_per_batch", None) not in base.trainer_identity()
+    assert base.trainer_identity() != tuned.trainer_identity()
+    assert base.trainer_revision() != tuned.trainer_revision()

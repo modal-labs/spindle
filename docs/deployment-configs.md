@@ -57,7 +57,7 @@ Each parent's settings and overrides apply before its child's. Constructor field
 
 `trainer_gpu` and `inference_gpu` take one GPU type or a list in preference order, such as `["H200", "B300"]`. Modal schedules the first type with capacity. GPU counts and parallelism settings apply to every entry, so list only types the recipe fits on.
 
-When several clients share a trainer, it trains all of their queued batches together by default, and each client waits for the whole step to finish. For RL, where clients sample at different times, set `trainer_max_clients_per_batch = 1`. The trainer then runs one client at a time, so each client can go back to sampling as soon as its own step is done.
+When several clients share a trainer, the engine schedules them with start-time fair queuing and slices large `forward`/`forward_backward` calls to `trainer_max_tokens_per_batch` (defaulting to one micro-batch on multi-client Miles trainers) while packing compatible small slices together. For RL, where clients sample at different times, set `trainer_max_clients_per_batch = 1` to keep each pass dedicated to one client. Solo clients skip slicing.
 
 Checkpoint saves persist in the background on a single checkpoint I/O lane (`checkpoint_persistence_concurrency = 1` by default), keeping peak host memory at one snapshot. On Miles LoRA trainers with enough host RAM for several queued host snapshots, raise `checkpoint_persistence_concurrency` so additional models can capture snapshots and resume GPU training while earlier writes finish in sequence; Megatron full-parameter trainers require `1`.
 

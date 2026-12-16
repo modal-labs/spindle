@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 from math import isfinite, prod
@@ -177,3 +178,139 @@ def encode_result(result: dict[str, Any]) -> bytes | None:
             )
         return message.SerializeToString()
     return None
+
+
+def _merge_forward_backward_metrics(
+    chunk_metrics: Sequence[Mapping[str, float]],
+    chunk_datum_counts: Sequence[int],
+) -> dict[str, float]:
+    keys: dict[str, None] = {}
+    for metrics in chunk_metrics:
+        for key in metrics:
+            keys[key] = None
+    merged: dict[str, float] = {}
+    for key in keys:
+        if key.endswith(":sum"):
+            merged[key] = float(
+                sum(float(metrics.get(key, 0.0)) for metrics in chunk_metrics)
+            )
+    total_tokens = merged.get("tokens:sum")
+    total_seqs = merged.get("n_sequences:sum", float(sum(chunk_datum_counts)))
+    total_response_tokens: float | None = None
+    if chunk_metrics and all(
+        "response_length:mean" in metrics for metrics in chunk_metrics
+    ):
+        total_response_tokens = sum(
+            float(metrics["response_length:mean"])
+            * float(metrics.get("n_sequences:sum", count))
+            for metrics, count in zip(chunk_metrics, chunk_datum_counts, strict=True)
+        )
+    for key in keys:
+        if key.endswith(":sum"):
+            continue
+        if key == "response_length:mean":
+            if total_response_tokens is not None:
+                merged[key] = total_response_tokens / max(total_seqs, 1.0)
+            else:
+                seq_weights = [
+                    float(metrics.get("n_sequences:sum", count))
+                    for metrics, count in zip(
+                        chunk_metrics, chunk_datum_counts, strict=True
+                    )
+                    if key in metrics
+                ]
+                numerator = sum(
+                    float(metrics[key]) * w
+                    for metrics, w in zip(
+                        (m for m in chunk_metrics if key in m),
+                        seq_weights,
+                        strict=True,
+                    )
+                )
+                merged[key] = numerator / max(sum(seq_weights), 1.0)
+            continue
+        if key.endswith(":mean"):
+            sum_key = f"{key[:-5]}:sum"
+            if (
+                key == "loss:mean"
+                and sum_key in merged
+                and total_response_tokens is not None
+            ):
+                merged[key] = merged[sum_key] / max(total_response_tokens, 1.0)
+                continue
+            if sum_key in merged and total_tokens is not None:
+                merged[key] = merged[sum_key] / max(total_tokens, 1.0)
+                continue
+            weights = [
+                float(metrics.get("tokens:sum", count))
+                for metrics, count in zip(
+                    chunk_metrics, chunk_datum_counts, strict=True
+                )
+            ]
+            weight_total = sum(
+                w
+                for w, metrics in zip(weights, chunk_metrics, strict=True)
+                if key in metrics
+            )
+            numerator = sum(
+                float(metrics[key]) * w
+                for w, metrics in zip(weights, chunk_metrics, strict=True)
+                if key in metrics
+            )
+            merged[key] = numerator / max(weight_total, 1.0)
+            continue
+        for metrics in reversed(chunk_metrics):
+            if key in metrics:
+                merged[key] = float(metrics[key])
+                break
+    return merged
+
+
+def merge_forward_backward_results(
+    results: Sequence[object],
+    chunk_datum_counts: Sequence[int],
+) -> object:
+    """Merge chunked forward/backward outputs and metrics back into one result."""
+    if not results:
+        raise ValueError("cannot merge empty forward_backward results")
+    if len(results) == 1:
+        return results[0]
+    if all(isinstance(item, EncodedResult) for item in results):
+        encoded_items = [item for item in results if isinstance(item, EncodedResult)]
+        messages = [
+            pb.ForwardBackwardOutput.FromString(item.body) for item in encoded_items
+        ]
+        merged_metrics = _merge_forward_backward_metrics(
+            [dict(msg.metrics) for msg in messages],
+            chunk_datum_counts,
+        )
+        merged = pb.ForwardBackwardOutput(
+            loss_fn_output_type=messages[0].loss_fn_output_type,
+            metrics=merged_metrics,
+        )
+        for msg in messages:
+            merged.loss_fn_outputs.extend(msg.loss_fn_outputs)
+        return EncodedResult(merged.SerializeToString())
+
+    decoded = [
+        item.to_json() if isinstance(item, EncodedResult) else item for item in results
+    ]
+    if all(
+        isinstance(item, dict)
+        and "loss_fn_outputs" in item
+        and "loss_fn_output_type" in item
+        for item in decoded
+    ):
+        dict_items = [item for item in decoded if isinstance(item, dict)]
+        outputs: list[Any] = []
+        for item in dict_items:
+            outputs.extend(item["loss_fn_outputs"])
+        return {
+            "loss_fn_output_type": dict_items[0]["loss_fn_output_type"],
+            "loss_fn_outputs": outputs,
+            "metrics": _merge_forward_backward_metrics(
+                [item.get("metrics") or {} for item in dict_items],
+                chunk_datum_counts,
+            ),
+        }
+    return results[-1]

@@ -4,6 +4,10 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ## Unreleased
 
+### Changed
+
+- Multi-client trainers now schedule GPU operations with start-time fair queuing and token-quantum slicing (`trainer_max_tokens_per_batch`) instead of strict FIFO. When multiple models share a trainer, large `forward` and `forward_backward` calls slice across datums up to one micro-batch (`max_tokens_per_gpu * CP * DP` by default on Miles trainers) so co-resident smaller clients interleave instead of waiting behind an entire step. Solo clients skip slicing.
+
 ## 0.1.15 - 2026-12-15
 
 This release adds a 64K Qwen3.6-35B-A3B LoRA recipe for B300, serves the DeepSeek-V4.1-Flash 1214 and 128K sampler experts in MXFP4 again, makes LoRA weight syncs faster, and removes the 100-request cap on full-parameter samplers.
