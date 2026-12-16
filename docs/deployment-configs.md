@@ -221,9 +221,9 @@ The OpenAI-compatible API takes images in chat messages as `image_url` parts:
 - Other media parts, such as video and audio, fail with a 400.
 - `usage.prompt_tokens` includes the image positions.
 
-Every other bundled config rejects image chunks.
+Every other bundled config rejects image chunks. If a text recipe for the same model is deployed on the same frontend, pass the vision recipe's name as `base_model`. A request by model name can go to the text recipe, which rejects the images.
 
-To accept images on your own Qwen3.5 or Qwen3.8 LoRA config, use `miles-v0.2.0-9e5c16c` with `megatron_to_hf_mode = "raw"`, add the three `miles_cfg.cli_options` overrides from a [vision recipe](../src/spindle/configs/qwen35_9b_vision_lora_16k.py), and set `image_token_id` to the id of the model's `<|image_pad|>` token.
+To accept images on your own Qwen3.5 or Qwen3.8 LoRA config, use `miles-v0.2.0-9e5c16c` with `megatron_to_hf_mode = "raw"`, add the three `miles_cfg.cli_options` overrides from a [vision recipe](../src/spindle/configs/qwen35_9b_vision_lora_16k.py), and set `image_token_id` to the id of the model's `<|image_pad|>` token. Start from a config that trains on one node without context parallel, as both vision recipes do.
 
 ## Spec decoding
 
