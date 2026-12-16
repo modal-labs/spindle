@@ -6,7 +6,7 @@ class Config(Parent):
 
     name = "deepseek-v41-flash-lora-8k-b300"
     trainer_image = "miles-v0.1.2-99e1ebe"
-    inference_image = "sglang-v0.5.23-0c95f1a"
+    inference_image = "sglang-v0.5.23-d05b595"
     trainer_gpu = ["B300", "B200"]
     inference_gpu = ["B300", "B200"]
     overrides = {

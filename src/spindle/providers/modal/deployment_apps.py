@@ -123,6 +123,9 @@ TRAINER_IMAGES = {
     "megatron-2d1fa8d-fla06": megatron_fla_image,
 }
 SAMPLER_IMAGES = {
+    # https://github.com/modal-projects/sglang/pull/128 DP-attention support in triton_v2 and lora_cutedsl.
+    "sglang-v0.5.23-d05b595": rollout_image.image_10_d05b595,
+    "sglang-v0.5.23-d05b595-qwen4": qwen4_image.image_04_d05b595,
     # https://github.com/modal-projects/sglang/pull/129 Release adapter file mappings when loading without an expert range
     "sglang-v0.5.23-8426953": rollout_image.image_09_8426953,
     # https://github.com/modal-projects/sglang/pull/127 + #120 SM100 multi-LoRA decode and Qwen4 serving.

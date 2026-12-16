@@ -5,6 +5,7 @@ from .rollout_image import (
     CORE_SAMPLER_PACKAGES,
     SGLANG_IMAGE,
     runtime_image_08_0c95f1a,
+    runtime_image_10_d05b595,
     runtime_image_for,
 )
 
@@ -37,5 +38,10 @@ image_02_461c0b0 = (
 
 # Qwen4 serving with checkpoint FP4 K/V round trip plus SM100 multi-LoRA decode.
 image_03_0c95f1a = runtime_image_08_0c95f1a.pip_install(
+    *QWEN4_TOKENIZER_PACKAGES
+).add_local_python_source("spindle", ignore=ignore_config_source)
+
+# Qwen4 serving with DP-attention triton_v2 and lora_cutedsl support (sglang#128).
+image_04_d05b595 = runtime_image_10_d05b595.pip_install(
     *QWEN4_TOKENIZER_PACKAGES
 ).add_local_python_source("spindle", ignore=ignore_config_source)

@@ -134,3 +134,14 @@ image_09_8426953 = runtime_image_for(
     revision="8426953691138b948101e05762379d0584eefaa3",
     core_packages=CORE_SAMPLER_PACKAGES,
 ).add_local_python_source("spindle", ignore=ignore_config_source)
+
+# DP-attention support in triton_v2 and lora_cutedsl (sglang#128).
+runtime_image_10_d05b595 = runtime_image_for(
+    image=SGLANG_IMAGE,
+    branch=SGLANG_BRANCH,
+    revision="d05b59529308aea88fb1d602e4c35d61b65c24bd",
+    core_packages=CORE_SAMPLER_PACKAGES,
+)
+image_10_d05b595 = runtime_image_10_d05b595.add_local_python_source(
+    "spindle", ignore=ignore_config_source
+)

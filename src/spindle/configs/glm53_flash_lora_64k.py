@@ -6,7 +6,7 @@ from spindle.configuration import BaseConfig
 class Config(BaseConfig):
     name = "glm53-flash-lora-64k"
     trainer_image = "miles-v0.1.2-99e1ebe-glm53"
-    inference_image = "sglang-v0.5.23-0c95f1a"
+    inference_image = "sglang-v0.5.23-d05b595"
     model = "zai-org/GLM-5.3-Flash"
     model_weights = "zai-org/GLM-5.3-Flash-BF16"
     max_context_length = 65552
