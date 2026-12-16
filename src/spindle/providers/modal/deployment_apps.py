@@ -123,6 +123,8 @@ TRAINER_IMAGES = {
     "megatron-2d1fa8d-fla06": megatron_fla_image,
 }
 SAMPLER_IMAGES = {
+    # https://github.com/modal-projects/sglang/pull/129 Release adapter file mappings when loading without an expert range
+    "sglang-v0.5.23-8426953": rollout_image.image_09_8426953,
     # https://github.com/modal-projects/sglang/pull/127 + #120 SM100 multi-LoRA decode and Qwen4 serving.
     "sglang-v0.5.23-0c95f1a": rollout_image.image_08_0c95f1a,
     "sglang-v0.5.23-0c95f1a-qwen4": qwen4_image.image_03_0c95f1a,
