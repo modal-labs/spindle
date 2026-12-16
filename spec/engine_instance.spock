@@ -1,0 +1,750 @@
+// One trainer instance's keys, and everyone who touches them.
+//
+// Source: src/spindle/providers/modal/serve.py (`serve_engine`) and
+// src/spindle/providers/modal/engines.py (`ModalEnginePlatform.get_instance`,
+// `set_instance_state`, `stop_instance`, `list_instances`). The store is a Modal
+// Dict: every action below is one single-key `get`, `put` or `delete`, or one poll
+// of the trainer's Modal call. Nothing else is atomic.
+//
+// Keys, for one instance id (ids are never reused):
+//   engine_instance:{id}  the trainer's own report: state, boot and endpoint
+//   engine_state:{id}     the state the control plane asked for ("draining")
+//   engine_stopped:{id}   left by stop_instance so late trainer writes stay hidden
+//
+// The model starts just after `spawn_instance` seeded the record.
+
+const BOOTS: Nat;
+
+type Boot = 0..=BOOTS;
+
+type Reader;
+
+type Reported =
+    | Starting
+    | Running
+    | Stopped
+    // Written into the record only by origin/main's control plane.
+    | Draining
+    | Dead
+
+struct Record {
+    state: Reported,
+    // Which boot's endpoint the record carries; 0 is the seed, with none.
+    boot: Boot,
+}
+
+type Trainer =
+// About to write "starting" for this boot.
+    | Queued(Boot)
+    | Booting(Boot)
+    | Serving(Boot)
+    // Wrote "stopped" in its `finally`.
+    | Exited(Boot)
+    | Gone
+
+type ReadPc =
+    | ReadIdle
+    | ReadState
+    | ReadCall
+    | ReadStopped
+    | MarkDead
+
+// What get_instance returned.
+type View =
+    | Unknown
+    | Absent
+    | Is(Reported)
+
+type DrainPc =
+    | DrainIdle
+    | DrainPut
+    | DrainVerify
+    | DrainUndo
+    | DrainDone
+    | DrainFailed
+
+type StopPc =
+    | StopIdle
+    | StopMark
+    | StopRecord
+    | StopState
+
+// OWN_KEYS: the control plane writes engine_state and never the trainer's record
+// (the fix). When false it rewrites the record from a copy, as on origin/main.
+const OWN_KEYS: Bool;
+// TOMBSTONE: stop_instance leaves engine_stopped, and a read checks it before
+// returning an instance (the fix).
+const TOMBSTONE: Bool;
+// CHECK_STOPPED_BEFORE_POLL: check engine_stopped right after engine_state and
+// before polling the Modal call (the fix). Checking it only after a terminal
+// poll lets a transient poll error resurrect a stopped trainer as running.
+const CHECK_STOPPED_BEFORE_POLL: Bool;
+// POLL_MAY_LAG: _call_finished treats transient Modal poll errors and cancel
+// propagation lag as "still running" (False).
+const POLL_MAY_LAG: Bool;
+// list_instances sweeps what a stopped instance left behind once engine_stopped is
+// older than a grace period, and engine_stopped itself a grace period after that.
+// That is sound only if the grace period outlasts the cancelled trainer and every
+// control-plane call that was already running. GRACE_OUTLASTS_CALLS states that
+// timing assumption.
+const GRACE_OUTLASTS_CALLS: Bool;
+
+struct State {
+    record: Option<Record>,
+    draining: Bool,
+    stopped: Bool,
+    // The trainer's Modal call has finished or was cancelled.
+    call_done: Bool,
+    trainer: Trainer,
+    // The trainer's latest write.
+    reported: Option<Record>,
+    read: Map<Reader, ReadPc>,
+    read_record: Map<Reader, Option<Record>>,
+    read_draining: Map<Reader, Bool>,
+    view: Map<Reader, View>,
+    // Reads that began after stop_instance or set_instance_state had returned.
+    after_stop: Set<Reader>,
+    after_drain: Set<Reader>,
+    drain: DrainPc,
+    drain_record: Option<Record>,
+    drained: Bool,
+    stop: StopPc,
+    stop_done: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            record: Some(Record { state: Starting, boot: 0 }),
+            draining: false,
+            stopped: false,
+            call_done: false,
+            trainer: Queued(1),
+            reported: None,
+            read: {r -> ReadIdle for r: Reader},
+            read_record: {r -> None for r: Reader},
+            read_draining: {r -> false for r: Reader},
+            view: {r -> Unknown for r: Reader},
+            after_stop: {},
+            after_drain: {},
+            drain: DrainIdle,
+            drain_record: None,
+            drained: false,
+            stop: StopIdle,
+            stop_done: false,
+        }
+    }
+
+    fn report(self, state: Reported, boot: Boot, trainer: Trainer) -> State {
+        let record = Some(Record { state, boot });
+        Self {
+            ..self,
+            record,
+            reported: record,
+            trainer,
+        }
+    }
+
+    // serve_engine: put the "starting" record. A call cancelled while still
+    // queued never runs.
+    action serve_start(self) -> State {
+        require let Queued(boot) = self.trainer;
+        require !self.call_done;
+        self.report(Starting, boot, Booting(boot))
+    }
+
+    // serve_engine: put the "running" record with the tunnel endpoint.
+    action serve_ready(self) -> State {
+        require let Booting(boot) = self.trainer;
+        self.report(Running, boot, Serving(boot))
+    }
+
+    // serve_engine `finally`: put the "stopped" record.
+    action serve_exit(self) -> State {
+        match self.trainer {
+            Booting(boot) => self.report(Stopped, boot, Exited(boot)),
+            Serving(boot) => self.report(Stopped, boot, Exited(boot)),
+            Queued(boot) => {
+                require false;
+                self
+            }
+            Exited(boot) => {
+                require false;
+                self
+            }
+            Gone => {
+                require false;
+                self
+            }
+        }
+    }
+
+    fn boot(self) -> Boot {
+        match self.trainer {
+            Queued(boot) => boot,
+            Booting(boot) => boot,
+            Serving(boot) => boot,
+            Exited(boot) => boot,
+            Gone => 0,
+        }
+    }
+
+    // Modal retries the call in a new container, with the same instance id.
+    action retry(self) -> State {
+        require self.trainer != Gone && self.trainer != Queued(self.boot());
+        require !self.call_done && self.boot() < BOOTS;
+        Self {
+            ..self,
+            trainer: Queued(self.boot() + 1),
+        }
+    }
+
+    // The container returns or is killed; it writes nothing more.
+    action vanish(self) -> State {
+        require self.trainer != Gone;
+        Self {
+            ..self,
+            trainer: Gone,
+            call_done: true,
+        }
+    }
+
+    fn terminal(state: Reported) -> Bool {
+        state == Stopped || state == Dead
+    }
+
+    fn answer(self, r: Reader, view: View) -> State {
+        Self {
+            ..self,
+            read: self.read.update(r, ReadIdle),
+            view: self.view.update(r, view),
+        }
+    }
+
+    // get_instance: get engine_instance.
+    action read_record(self, r: Reader) -> State {
+        require self.read[r] == ReadIdle;
+        let began = Self {
+            ..self,
+            read_record: self.read_record.update(r, self.record),
+            read_draining: self.read_draining.update(r, false),
+            view: self.view.update(r, Unknown),
+            after_stop: if self.stop_done { self.after_stop | {r} } else { self.after_stop - {r} },
+            after_drain: if self.drained { self.after_drain | {r} } else { self.after_drain - {r} },
+        };
+        match self.record {
+            None => began.answer(r, Absent),
+            Some(record) => if !State::terminal(record.state) {
+                Self {
+                    ..began,
+                    read: began.read.update(r, if OWN_KEYS { ReadState } else { ReadCall }),
+                }
+            } else if TOMBSTONE {
+                Self {
+                    ..began,
+                    read: began.read.update(r, ReadStopped),
+                }
+            } else {
+                began.answer(r, Is(record.state))
+            },
+        }
+    }
+
+    // get engine_state. Read before engine_stopped: stop_instance marks stopped
+    // before deleting engine_state, so a reader cannot miss both.
+    action read_state(self, r: Reader) -> State {
+        require self.read[r] == ReadState;
+        Self {
+            ..self,
+            read:
+                self.read.update(
+                    r,
+                    if TOMBSTONE && CHECK_STOPPED_BEFORE_POLL { ReadStopped } else { ReadCall },
+                ),
+            read_draining: self.read_draining.update(r, self.draining),
+        }
+    }
+
+    // Poll the trainer's Modal call. Transient poll errors or slow cancel
+    // propagation may report a finished call as still running.
+    action read_call(self, r: Reader) -> State {
+        require self.read[r] == ReadCall;
+        require let Some(record) = self.read_record[r];
+        let still_running = if self.read_draining[r] {
+            self.answer(r, Is(Draining))
+        } else {
+            self.answer(r, Is(record.state))
+        };
+        let finished = Self {
+            ..self,
+            read:
+                self.read.update(
+                    r,
+                    if !OWN_KEYS {
+                        MarkDead
+                    } else if TOMBSTONE && !CHECK_STOPPED_BEFORE_POLL {
+                        ReadStopped
+                    } else {
+                        ReadIdle
+                    },
+                ),
+            view:
+                self.view.update(
+                    r,
+                    if OWN_KEYS && (!TOMBSTONE || CHECK_STOPPED_BEFORE_POLL) {
+                        Is(Dead)
+                    } else {
+                        Unknown
+                    },
+                ),
+        };
+        if self.call_done {
+            any {
+                finished,
+                {
+                    require POLL_MAY_LAG;
+                    still_running
+                },
+            }
+        } else {
+            still_running
+        }
+    }
+
+    // get engine_stopped, before reporting a terminal record or polling a live one.
+    action read_stopped(self, r: Reader) -> State {
+        require self.read[r] == ReadStopped;
+        require let Some(record) = self.read_record[r];
+        if self.stopped {
+            self.answer(r, Absent)
+        } else if State::terminal(record.state) {
+            self.answer(r, Is(record.state))
+        } else if CHECK_STOPPED_BEFORE_POLL {
+            Self {
+                ..self,
+                read: self.read.update(r, ReadCall),
+            }
+        } else {
+            self.answer(r, Is(Dead))
+        }
+    }
+
+    // origin/main: put the copy it read back, as "dead".
+    action mark_dead(self, r: Reader) -> State {
+        require self.read[r] == MarkDead;
+        require let Some(record) = self.read_record[r];
+        Self {
+            ..self,
+            record: Some(Record { state: Dead, boot: record.boot }),
+        }.answer(r, Is(Dead))
+    }
+
+    // set_instance_state(id, "draining"): get engine_instance.
+    action drain_begin(self) -> State {
+        require !self.drain_in_flight();
+        match self.record {
+            None => Self {
+                ..self,
+                drain: DrainFailed,
+            },
+            Some(record) => Self {
+                ..self,
+                drain: DrainPut,
+                drain_record: Some(record),
+            },
+        }
+    }
+
+    // put engine_state. origin/main instead puts the record copy back as "draining".
+    action drain_put(self) -> State {
+        require self.drain == DrainPut;
+        require let Some(record) = self.drain_record;
+        if OWN_KEYS {
+            Self {
+                ..self,
+                draining: true,
+                drain: DrainVerify,
+            }
+        } else {
+            Self {
+                ..self,
+                record: Some(Record { state: Draining, boot: record.boot }),
+                drain: DrainDone,
+                drained: true,
+            }
+        }
+    }
+
+    // get engine_stopped: stop_instance may already have swept engine_state.
+    action drain_verify(self) -> State {
+        require self.drain == DrainVerify;
+        if TOMBSTONE && self.stopped {
+            Self {
+                ..self,
+                drain: DrainUndo,
+            }
+        } else {
+            Self {
+                ..self,
+                drain: DrainDone,
+                drained: true,
+            }
+        }
+    }
+
+    // delete engine_state.
+    action drain_undo(self) -> State {
+        require self.drain == DrainUndo;
+        Self {
+            ..self,
+            draining: false,
+            drain: DrainFailed,
+        }
+    }
+
+    // stop_instance: cancel the trainer's Modal call.
+    action stop_cancel(self) -> State {
+        require self.stop == StopIdle;
+        Self {
+            ..self,
+            call_done: true,
+            stop: if TOMBSTONE { StopMark } else { StopRecord },
+        }
+    }
+
+    // put engine_stopped.
+    action stop_mark(self) -> State {
+        require self.stop == StopMark;
+        Self {
+            ..self,
+            stopped: true,
+            stop: StopRecord,
+        }
+    }
+
+    // delete engine_instance.
+    action stop_record(self) -> State {
+        require self.stop == StopRecord;
+        if OWN_KEYS {
+            Self {
+                ..self,
+                record: None,
+                stop: StopState,
+            }
+        } else {
+            Self {
+                ..self,
+                record: None,
+                stop: StopIdle,
+                stop_done: true,
+            }
+        }
+    }
+
+    // delete engine_state.
+    action stop_state(self) -> State {
+        require self.stop == StopState;
+        Self {
+            ..self,
+            draining: false,
+            stop: StopIdle,
+            stop_done: true,
+        }
+    }
+
+    fn drain_in_flight(self) -> Bool {
+        self.drain == DrainPut || self.drain == DrainVerify || self.drain == DrainUndo
+    }
+
+    fn grace_passed(self) -> Bool {
+        !GRACE_OUTLASTS_CALLS
+        || self.trainer == Gone && !self.drain_in_flight() && self.stop == StopIdle
+    }
+
+    // list_instances finds engine_stopped older than the grace period:
+    // delete engine_instance.
+    action sweep_record(self) -> State {
+        require self.stopped && self.record != None && self.grace_passed();
+        Self {
+            ..self,
+            record: None,
+        }
+    }
+
+    // delete engine_state.
+    action sweep_state(self) -> State {
+        require self.stopped && self.draining && self.grace_passed();
+        Self {
+            ..self,
+            draining: false,
+        }
+    }
+
+    // A grace period after it last found anything to sweep: delete engine_stopped.
+    action sweep_stopped(self) -> State {
+        require self.stopped && self.record == None && !self.draining && self.grace_passed();
+        require !GRACE_OUTLASTS_CALLS
+        || all r: Reader {
+            self.read[r] == ReadIdle
+        };
+        Self {
+            ..self,
+            stopped: false,
+        }
+    }
+
+    // A control-plane container dies between two store calls.
+    action crash_drain(self) -> State {
+        require self.drain_in_flight();
+        Self {
+            ..self,
+            drain: DrainFailed,
+        }
+    }
+
+    action crash_stop(self) -> State {
+        require self.stop != StopIdle;
+        Self {
+            ..self,
+            stop: StopIdle,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.serve_start(),
+            self.serve_ready(),
+            self.serve_exit(),
+            self.retry(),
+            self.vanish(),
+            self.drain_begin(),
+            self.drain_put(),
+            self.drain_verify(),
+            self.drain_undo(),
+            self.stop_cancel(),
+            self.stop_mark(),
+            self.stop_record(),
+            self.stop_state(),
+            self.sweep_record(),
+            self.sweep_state(),
+            self.sweep_stopped(),
+            self.crash_drain(),
+            self.crash_stop(),
+            any r: Reader {
+                self.read_record(r),
+                self.read_state(r),
+                self.read_call(r),
+                self.read_stopped(r),
+            },
+        }
+    }
+
+    action origin_main_next(self) -> State {
+        any { self.next(), any r: Reader { self.mark_dead(r), }, }
+    }
+
+    // Once stop_instance has returned, the instance never shows up again.
+    fn stopped_stays_gone(self) -> Bool {
+        all r: Reader {
+            r in self.after_stop ==> self.view[r] == Unknown || self.view[r] == Absent
+        }
+    }
+
+    // Once the control plane has drained an instance, no restart or late write of
+    // the trainer makes it look usable again.
+    fn drain_sticks(self) -> Bool {
+        all r: Reader {
+            r in self.after_drain ==> self.view[r] != Is(Starting) && self.view[r] != Is(Running)
+        }
+    }
+
+    // The control plane never rolls the record back: it always carries the
+    // endpoint of the trainer's latest boot.
+    fn endpoint_is_current(self) -> Bool {
+        match self.record {
+            None => true,
+            Some(record) => match self.reported {
+                None => record.boot == 0,
+                Some(latest) => record.boot == latest.boot,
+            },
+        }
+    }
+
+    // set_instance_state racing stop_instance leaves no engine_state behind.
+    fn no_orphan_state(self) -> Bool {
+        self.stop_done && self.drain != DrainFailed && !self.drain_in_flight() ==> !self.draining
+    }
+
+    // What makes the four invariants above inductive, for any number of readers.
+    fn proof(self) -> Bool {
+        (self.stop != StopIdle || self.stopped || self.stop_done ==> self.call_done)
+        && (self.trainer == Gone || self.drain == DrainUndo ==> self.call_done)
+        && (
+            self.stop == StopRecord || self.stop == StopState || self.drain == DrainUndo
+            ==> self.stopped
+        )
+        && (
+            self.stop_done && !self.stopped
+            ==> self.trainer == Gone && self.record == None && !self.drain_in_flight()
+        )
+        && (
+            self.drained || self.drain == DrainVerify
+            ==> self.draining
+            || self.stopped
+            || (
+                self.trainer == Gone && self.record == None
+                && all r: Reader {
+                    self.read[r] == ReadIdle
+                }
+            )
+        )
+        && all r: Reader {
+            (r in self.after_stop ==> self.stop_done)
+            && (r in self.after_stop && self.read[r] != ReadIdle ==> self.stopped)
+            && (r in self.after_stop ==> self.read[r] != ReadCall)
+            && (self.stop_done && !self.stopped ==> self.read[r] == ReadIdle)
+            && (r in self.after_drain ==> self.drained)
+            && (
+                r in self.after_drain && self.read[r] == ReadStopped
+                ==> match self.read_record[r] {
+                    None => false,
+                    Some(rec) => State::terminal(rec.state)
+                    || self.read_draining[r]
+                    || self.stopped,
+                }
+            )
+            && (r in self.after_drain && self.read[r] == ReadCall ==> self.read_draining[r])
+            && (self.read[r] != ReadIdle ==> self.read_record[r] != None)
+        }
+    }
+
+    fn clean(self) -> Bool {
+        self.record == None && !self.draining && !self.stopped
+    }
+
+    // Whatever crashed along the way, every key of the instance can still go away.
+    fn keys_can_always_be_reclaimed() -> Temporal {
+        always(possibly(|s: State| s.clean() && s.trainer == Gone))
+    }
+}
+
+// Safety of the fixed protocol. `spock trace` checks recorded runs of the code
+// against this model.
+model fixed {
+    const BOOTS = 2;
+    type Reader = {r1};
+    const OWN_KEYS = true;
+    const TOMBSTONE = true;
+    const CHECK_STOPPED_BEFORE_POLL = true;
+    const POLL_MAY_LAG = true;
+    const GRACE_OUTLASTS_CALLS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::stopped_stays_gone,
+        State::drain_sticks,
+        State::endpoint_is_current,
+        State::no_orphan_state,
+    ];
+    hidden = [
+        State::retry,
+        State::vanish,
+        State::crash_drain,
+        State::crash_stop,
+    ];
+    deadlock = false;
+}
+
+// The same safety for any number of concurrent readers, by induction.
+model any_readers {
+    const BOOTS = 2;
+    const OWN_KEYS = true;
+    const TOMBSTONE = true;
+    const CHECK_STOPPED_BEFORE_POLL = true;
+    const POLL_MAY_LAG = true;
+    const GRACE_OUTLASTS_CALLS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::stopped_stays_gone,
+        State::drain_sticks,
+        State::endpoint_is_current,
+        State::no_orphan_state,
+    ];
+    inductive = [
+        State::stopped_stays_gone,
+        State::drain_sticks,
+        State::endpoint_is_current,
+        State::no_orphan_state,
+        State::proof,
+    ];
+    deadlock = false;
+}
+
+// Branching-time recovery.
+model recovers {
+    ..fixed;
+    invariants = [];
+    properties = [State::keys_can_always_be_reclaimed];
+}
+
+// origin/main: serve_engine's late "stopped" write brings the record back after
+// stop_instance deleted it.
+model record_resurrected {
+    ..fixed;
+    next = State::origin_main_next;
+    const OWN_KEYS = false;
+    const TOMBSTONE = false;
+    invariants = [State::stopped_stays_gone];
+    expect = invariant(State::stopped_stays_gone);
+}
+
+// origin/main: a restarted trainer's "starting" and "running" writes replace the
+// "draining" the control plane put in the same record.
+model drain_overwritten {
+    ..fixed;
+    next = State::origin_main_next;
+    const OWN_KEYS = false;
+    const TOMBSTONE = false;
+    invariants = [State::drain_sticks];
+    expect = invariant(State::drain_sticks);
+}
+
+// origin/main: set_instance_state and the dead-marking read put back the copy
+// they read, so a restarted trainer's record gets its old boot's endpoint again.
+model stale_copy_written_back {
+    ..fixed;
+    next = State::origin_main_next;
+    const OWN_KEYS = false;
+    const TOMBSTONE = false;
+    invariants = [State::endpoint_is_current];
+    expect = invariant(State::endpoint_is_current);
+}
+
+// Separate keys alone do not stop the late write: the tombstone is needed too.
+model no_tombstone {
+    ..fixed;
+    const TOMBSTONE = false;
+    invariants = [State::stopped_stays_gone];
+    expect = invariant(State::stopped_stays_gone);
+}
+
+// Why engine_stopped must be checked before polling: checking it only after a
+// terminal poll lets a transient poll error or slow cancel resurrect a stopped
+// trainer as running.
+model late_tombstone_poll_lag {
+    ..fixed;
+    const CHECK_STOPPED_BEFORE_POLL = false;
+    invariants = [State::stopped_stays_gone];
+    expect = invariant(State::stopped_stays_gone);
+}
+
+// Why the timing assumption is needed: sweeping engine_stopped while the cancelled
+// trainer can still write, or while a read still holds its last write, lets that
+// write through.
+model early_sweep {
+    ..fixed;
+    const GRACE_OUTLASTS_CALLS = false;
+    invariants = [State::stopped_stays_gone];
+    expect = invariant(State::stopped_stays_gone);
+}

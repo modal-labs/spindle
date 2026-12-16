@@ -24,11 +24,13 @@ from .kv import shared_kv
 
 RECONCILE_CALL_KEY = "trainer_reconcile:call"
 RECONCILE_START_KEY = "trainer_reconcile:start"
+RECONCILE_RIGHT_PREFIX = "trainer_reconcile_right:"
 RECONCILE_STARTED_AT_KEY = "trainer_reconcile:started_at"
 RECONCILE_REQUEST_PREFIX = "trainer_reconcile_request:"
 RECONCILE_COMPLETE_PREFIX = "trainer_reconcile_complete:"
 TRAINER_PLAN_PREFIX = "trainer_plan:"
 RECONCILE_DEBOUNCE_SECONDS = 5.0
+RECONCILE_CLAIM_SECONDS = 60.0
 
 _log = logging.getLogger(__name__)
 
@@ -51,6 +53,47 @@ def trainer_plan_key(definition_id: str) -> str:
     return f"{TRAINER_PLAN_PREFIX}{definition_id}"
 
 
+def _stamp() -> dict[str, object]:
+    return {"token": uuid.uuid4().hex, "created_at": time.time()}
+
+
+def _younger_than(stamp: object, seconds: float) -> bool:
+    return (
+        isinstance(stamp, dict)
+        and time.time() - float(stamp.get("created_at", 0)) < seconds
+    )
+
+
+async def _reconciler_live(store: KeyValueStore) -> bool:
+    call_id = await store.get(RECONCILE_CALL_KEY)
+    return call_id is not None and not await _call_finished(str(call_id))
+
+
+async def _delete_claim(store: KeyValueStore, claim: object) -> bool:
+    """Delete `claim` from the start key unless another caller is already doing so.
+
+    The store has no compare-and-delete, so the first caller to create a key named
+    after the claim's token is the only one that deletes it. A caller that dies in
+    between leaves that key to go stale; the next caller then takes the key named
+    after the dead caller's token instead.
+    """
+    right = _stamp()
+    holder = claim
+    while True:
+        token = holder.get("token") if isinstance(holder, dict) else holder
+        key = f"{RECONCILE_RIGHT_PREFIX}{token}"
+        taken = await store.put_if_absent(key, right)
+        if taken.created:
+            break
+        if _younger_than(taken.value, RECONCILE_CLAIM_SECONDS):
+            return False
+        holder = taken.value
+    if await store.get(RECONCILE_START_KEY) == claim:
+        await store.delete(RECONCILE_START_KEY)
+    await store.delete(key)
+    return True
+
+
 async def request_reconcile(
     spawn: Callable[[float], Awaitable[str]],
     definition_id: str,
@@ -60,21 +103,20 @@ async def request_reconcile(
         f"{RECONCILE_REQUEST_PREFIX}{definition_id}",
         uuid.uuid4().hex,
     )
-    call_id = await store.get(RECONCILE_CALL_KEY)
-    if call_id is not None and not await _call_finished(str(call_id)):
+    if await _reconciler_live(store):
         return None
-    claim = {"token": uuid.uuid4().hex, "created_at": time.time()}
+    claim = _stamp()
     inserted = await store.put_if_absent(RECONCILE_START_KEY, claim)
     if not inserted.created:
-        value = inserted.value
-        if (
-            isinstance(value, dict)
-            and time.time() - float(value.get("created_at", 0)) < 60
-        ):
+        if _younger_than(
+            inserted.value, RECONCILE_CLAIM_SECONDS
+        ) or not await _delete_claim(store, inserted.value):
             return None
-        await store.delete(RECONCILE_START_KEY)
         return await request_reconcile(spawn, definition_id)
     try:
+        # Another caller may have spawned and released between the read above and the claim.
+        if await _reconciler_live(store):
+            return None
         now = time.time()
         last_started = await store.get(RECONCILE_STARTED_AT_KEY)
         delay = max(
@@ -91,7 +133,7 @@ async def request_reconcile(
         await store.put(RECONCILE_STARTED_AT_KEY, now + delay)
         return call_id
     finally:
-        await store.delete(RECONCILE_START_KEY)
+        await _delete_claim(store, claim)
 
 
 async def pending_reconciliations() -> dict[str, str]:

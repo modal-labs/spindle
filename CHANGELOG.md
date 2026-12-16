@@ -4,6 +4,13 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ## Unreleased
 
+### Fixed
+
+- A stopped trainer no longer comes back in the instance list. The trainer's last status write could land after the control plane deleted its record, and the record then stayed as `stopped`.
+- A draining trainer stays draining when its container restarts. The restarted trainer used to overwrite the state, and the control plane could write back an old endpoint.
+- Two frontends that replace a dead trainer at the same time now agree on one replacement and cancel the other. Before, each spawned a trainer and one kept running with nothing pointing to it.
+- A slow caller can no longer delete another caller's trainer reconcile claim, and a caller that checked for a running reconciler before taking the claim checks again. Either could start two reconcilers at once.
+
 ## 0.2.0 - 2026-12-18
 
 This release adds six Loom recipes, parallel sampler exports and support for resuming compatible Miles training runs on Loom.
