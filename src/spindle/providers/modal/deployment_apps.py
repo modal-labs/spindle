@@ -64,7 +64,7 @@ from .image_dependencies import (
     TINKER_PACKAGE,
     ignore_config_source,
 )
-from . import inkling2_mini_context_image, inkling2_mini_image
+from . import ergo_image, inkling2_mini_context_image, inkling2_mini_image
 from .kernel_cache import (
     KERNEL_CACHE_ENV,
     KERNEL_CACHE_ROOT,
@@ -88,6 +88,8 @@ from .usage import USAGE_ROOT, sample_meter, start_usage_meter, usage_volume
 # Named images are frozen: add a new name instead of editing one. See docs/deployment-configs.md#images.
 # Each entry notes the fork PR that last changed its commit.
 TRAINER_IMAGES = {
+    # https://github.com/modal-projects/miles/pull/69 Add Amazon Ergo LoRA support
+    "miles-v0.2.0-5c7b622-ergo": ergo_image.trainer_image,
     # https://github.com/modal-projects/miles/pull/61 Qwen4 text LoRA and matched K/V quantization.
     "miles-v0.2.0-f700fd1-qwen4": miles_qwen4_image.image_01_f700fd1,
     # https://github.com/modal-projects/miles/pull/63 Mini context parallelism
@@ -133,6 +135,7 @@ SAMPLER_IMAGES = {
     "sglang-inkling2-mini-4625c44": inkling2_mini_image.sampler_image,
     "sglang-inkling2-mini-4625c44-admin": inkling2_mini_image.authenticated_sampler_image,
     "sglang-inkling2-a2e3c49-head": inkling2_head_lora_sampler_image,
+    "sglang-ergo-497f5cb-admin": ergo_image.sampler_image,
     # https://github.com/modal-projects/sglang/pull/104 Exact speculative top-k replay in mixed scoring batches
     "sglang-v0.5.23-3db151a": rollout_image.image_04_3db151a,
     # https://github.com/modal-projects/sglang/pull/103 Build the DSPARK draft block metadata without host sequence lengths

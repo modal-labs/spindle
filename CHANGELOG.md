@@ -4,6 +4,10 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ## Unreleased
 
+### Added
+
+- `ergo-lora-256k`: experimental Amazon Ergo LoRA with 256K context on B300. Adapters train attention and the shared expert, and routed experts stay frozen. The BF16 trainer runs on four 8xB300 nodes, and each sampler replica runs on 8xB300 with routed experts quantized to MXFP8 at load.
+
 ## 0.1.15 - 2026-12-15
 
 This release adds a 64K Qwen3.6-35B-A3B LoRA recipe for B300, serves the DeepSeek-V4.1-Flash 1214 and 128K sampler experts in MXFP4 again, makes LoRA weight syncs faster, and removes the 100-request cap on full-parameter samplers.

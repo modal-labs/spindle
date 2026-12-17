@@ -283,10 +283,11 @@ def test_deepseek_v41_1017_recipes_load_the_1017_release(context, tp):
     assert row.recipe.weights_revision == "1bae0e1088993b9b82de08f59de5be5a34e42170"
 
 
-def test_kimi_k3_recipe_keeps_routed_experts_and_unembedding_frozen():
-    miles = MilesBackendConfig(
-        **resolved(recipe("kimi-k3-lora-32k")).trainer_settings["miles"]
-    )
+@pytest.mark.parametrize("name", ["kimi-k3-lora-32k", "ergo-lora-256k"])
+def test_shared_expert_recipes_keep_routed_experts_and_unembedding_frozen(
+    name: str,
+) -> None:
+    miles = MilesBackendConfig(**resolved(recipe(name)).trainer_settings["miles"])
     assert lora_target_flags(miles.target_modules) == (True, True, False)
     assert not any(".experts." in target for target in miles.target_modules)
 
@@ -887,6 +888,33 @@ def test_canonical_slots_require_the_native_capable_image(image):
 def test_mini_context_image_keeps_unsupported_topologies_out(changes, match):
     with pytest.raises(ValueError, match=match):
         backend_config(recipe("inkling2-mini-lora-128k", **changes))
+
+
+@pytest.mark.parametrize(
+    "changes,match",
+    [
+        ({"miles_cfg__model_type": "kimi-k3"}, "ergo model_type"),
+        (
+            {
+                "miles_cfg__expert_model_parallel_size": 8,
+                "miles_cfg__expert_tensor_parallel_size": 2,
+            },
+            "CP=expert-TP=1",
+        ),
+        ({"miles_cfg__context_parallel_size": 2}, "CP=expert-TP=1"),
+        (
+            {
+                "trainer_gpus_per_node": 16,
+                "trainer_nodes": 2,
+                "miles_cfg__tensor_model_parallel_size": 16,
+            },
+            "KV heads",
+        ),
+    ],
+)
+def test_ergo_image_keeps_unsupported_topologies_out(changes: dict, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        backend_config(recipe("ergo-lora-256k", **changes))
 
 
 def test_backend_dispatch_rejects_unknown_backend():

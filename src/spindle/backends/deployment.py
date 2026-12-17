@@ -7,6 +7,10 @@ from spindle.backends.megatron_config import parse_backend_config
 from spindle.backends.miles_config import MilesBackendConfig
 from spindle.config_validation import reject_managed_options
 
+ERGO_KV_HEADS = 8
+# The reduced-depth types load test checkpoints.
+ERGO_MODEL_TYPES = {"ergo", "ergo-4layer", "ergo-4layer-64experts"}
+
 MILES_MANAGED = {
     "context_parallel_size",
     "expert_model_parallel_size",
@@ -144,6 +148,23 @@ def backend_config(spec, asset_path="/assets/pending"):
             raise ValueError(
                 "canonical_lora requires megatron_to_hf_mode raw in Spindle"
             )
+        if spec.trainer_image.endswith("-ergo"):
+            if (
+                config.model_type not in ERGO_MODEL_TYPES
+                or config.megatron_to_hf_mode != "raw"
+            ):
+                raise ValueError(
+                    "the Ergo trainer requires an ergo model_type and raw mode"
+                )
+            if (
+                config.context_parallel_size != 1
+                or config.expert_tensor_parallel_size != 1
+            ):
+                raise ValueError("Ergo requires CP=expert-TP=1")
+            if ERGO_KV_HEADS % config.tensor_model_parallel_size:
+                raise ValueError(
+                    f"Ergo requires TP to divide its {ERGO_KV_HEADS} KV heads"
+                )
         mini_context = spec.trainer_image.endswith("-inkling2-mini-cp")
         inkling2 = (
             spec.trainer_image == "miles-v0.2.0-e186d97-inkling2-attn"

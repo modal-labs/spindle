@@ -54,6 +54,8 @@ _ATTN_LEAVES = frozenset(
         "wk_dv",
         "wv_dv",
         "wo_ud",
+        "wqkv",
+        "wo",
         *GDN_INPUT_PROJECTIONS,
         "out_proj",
     }
@@ -70,6 +72,8 @@ _MLP_LEAVES = frozenset(
         "w1",
         "w2",
         "w3",
+        "shared_up_proj",
+        "shared_down_proj",
     }
 )
 _UNEMBED_LEAVES = frozenset({"output_layer", "lm_head", "unembed"})
