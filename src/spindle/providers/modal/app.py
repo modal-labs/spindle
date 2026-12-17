@@ -45,7 +45,7 @@ from .deployment_configs import (
     WORKER_ROLE_ENV,
     frontend_settings_from_env,
 )
-from .engines import EngineInstanceRecord, ModalEnginePlatform
+from .engines import ModalEnginePlatform
 from .fft_pool import (
     FFTPoolSpec,
     deploy_pool,
@@ -452,12 +452,11 @@ async def _ensure_weights_ready(definition_id: str) -> None:
             ) from exc
 
 
-async def _trainer_booted(registry, definition_id: str) -> bool:
+async def _trainer_booted(engines: ModalEnginePlatform, definition_id: str) -> bool:
     return any(
-        record.definition_id == definition_id
-        and record.state in {"starting", "running"}
-        for _, value in await registry.list_items("engine_instance:")
-        for record in (EngineInstanceRecord.model_validate(value),)
+        instance.definition_id == definition_id
+        and instance.state in {"starting", "running"}
+        for instance in await engines.list_instances()
     )
 
 
@@ -873,7 +872,7 @@ def _plane():
             return
         if parameterization == "full":
             await ensure_fft_pool.spawn.aio(_latest_pool(model).as_dict())
-        elif await _trainer_booted(kv, model.engine_definition_id):
+        elif await _trainer_booted(engines, model.engine_definition_id):
             # Otherwise the trainer deploys the pool once it boots.
             await ensure_lora_pool.spawn.aio(
                 LoraPoolSpec(model.engine_definition_id, APP_NAME).as_dict()

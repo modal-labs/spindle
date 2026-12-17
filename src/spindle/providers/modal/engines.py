@@ -77,10 +77,6 @@ def successor_key(instance_id: str) -> str:
     return f"engine_successor:{instance_id}"
 
 
-# Longer than a cancelled trainer or an in-flight control-plane call can keep running.
-STOPPED_GRACE_SECONDS = 15 * 60
-
-
 SpawnEngine = Callable[[str, str], Awaitable[str | tuple[str, str]]]
 RevisionLookup = Callable[[str], Awaitable[str | None]]
 
@@ -99,6 +95,7 @@ class ModalEnginePlatform:
         self._clients: dict[str, tuple[tuple[str, str | None], HttpEngineClient]] = {}
         self._call_ids: dict[str, str] = {}
         self._instance_reads: dict[str, asyncio.Task] = {}
+        self._read_version: dict[str, int] = {}
 
     async def ensure_instance(
         self,
@@ -133,6 +130,9 @@ class ModalEnginePlatform:
                         "starting",
                         spawned_revision if isinstance(spawned_revision, str) else None,
                     )
+            if instance is not None and instance.state == "stopped":
+                # Cancel any pending Modal retry before replacing a trainer that exited.
+                await self.stop_instance(instance_id)
             successor = await self.kv.get(successor_key(instance_id))
             if successor is not None:
                 await self.kv.put(key, successor)
@@ -206,53 +206,40 @@ class ModalEnginePlatform:
         if await self.kv.get(stopped_key(instance_id)) is not None:
             # A concurrent stop_instance may have deleted the state key before the put.
             await self.kv.delete(state_key(instance_id))
+            self._invalidate_local(instance_id)
             raise RecordNotFound("engine instance", instance_id)
         record = await self._resolve_revision(
             EngineInstanceRecord.model_validate(value).model_copy(
                 update={"state": state}
             )
         )
+        self._invalidate_local(instance_id, keep_record=True)
         self._records[instance_id] = record
         return record.instance()
 
     async def list_instances(self) -> tuple[EngineInstance, ...]:
-        items = dict(
-            await self.kv.list_items(
-                "engine_instance:", "engine_state:", "engine_stopped:"
-            )
-        )
-        await self._sweep_stopped(items)
         instances = []
-        for key in items:
-            if not key.startswith("engine_instance:"):
-                continue
+        for key in await self.kv.list_keys("engine_instance:"):
             instance = await self.get_instance(key.removeprefix("engine_instance:"))
             if instance is not None:
                 instances.append(instance)
         return tuple(instances)
 
-    async def _sweep_stopped(self, items: dict[str, object]) -> None:
-        now = time.time()
-        for key, stopped_at in items.items():
-            if (
-                not key.startswith("engine_stopped:")
-                or not isinstance(stopped_at, (int, float))
-                or now - stopped_at < STOPPED_GRACE_SECONDS
-            ):
-                continue
-            instance_id = key.removeprefix("engine_stopped:")
-            leftovers = [
-                leftover
-                for leftover in (instance_key(instance_id), state_key(instance_id))
-                if leftover in items
-            ]
-            for leftover in leftovers:
-                await self.kv.delete(leftover)
-            if leftovers:
-                # A read that began before the delete must still find the stop.
-                await self.kv.put(key, now)
-            else:
-                await self.kv.delete(key)
+    async def _cleanup_stopped_keys(self, instance_id: str) -> None:
+        # Delete auxiliary keys before engine_instance so a crash mid-stop leaves
+        # engine_instance discoverable to list_instances for cleanup.
+        await self.kv.delete(call_key(instance_id))
+        await self.kv.delete(revision_key(instance_id))
+        await self.kv.delete(state_key(instance_id))
+        await self.kv.delete(instance_key(instance_id))
+
+    def _invalidate_local(self, instance_id: str, *, keep_record: bool = False) -> None:
+        self._read_version[instance_id] = self._read_version.get(instance_id, 0) + 1
+        self._instance_reads.pop(instance_id, None)
+        if not keep_record:
+            self._records.pop(instance_id, None)
+            self._clients.pop(instance_id, None)
+            self._call_ids.pop(instance_id, None)
 
     async def stop_instance(self, instance_id: str) -> None:
         value = await self.kv.get(instance_key(instance_id))
@@ -267,17 +254,16 @@ class ModalEnginePlatform:
                 await modal.FunctionCall.from_id(str(call_id)).cancel.aio(
                     terminate_containers=True
                 )
+            except (modal.exception.NotFoundError, modal.exception.InvalidError):
+                pass
             except Exception:
+                # Keep the record visible so the next sweep retries cancellation.
                 logging.getLogger(__name__).exception("cancel %s", instance_id)
+                return
         # The trainer may still write its record while its container shuts down.
         await self.kv.put(stopped_key(instance_id), time.time())
-        await self.kv.delete(instance_key(instance_id))
-        await self.kv.delete(state_key(instance_id))
-        await self.kv.delete(call_key(instance_id))
-        await self.kv.delete(revision_key(instance_id))
-        self._records.pop(instance_id, None)
-        self._clients.pop(instance_id, None)
-        self._call_ids.pop(instance_id, None)
+        await self._cleanup_stopped_keys(instance_id)
+        self._invalidate_local(instance_id)
 
     async def get_instance(self, instance_id: str) -> EngineInstance | None:
         pending = self._instance_reads.get(instance_id)
@@ -287,10 +273,12 @@ class ModalEnginePlatform:
         return await asyncio.shield(pending)
 
     async def _read_instance(self, instance_id: str) -> EngineInstance | None:
+        task = asyncio.current_task()
         try:
             return await self._read_live_instance(instance_id)
         finally:
-            self._instance_reads.pop(instance_id, None)
+            if self._instance_reads.get(instance_id) is task:
+                self._instance_reads.pop(instance_id, None)
 
     async def _resolve_revision(
         self,
@@ -303,6 +291,7 @@ class ModalEnginePlatform:
         return record
 
     async def _read_live_instance(self, instance_id: str) -> EngineInstance | None:
+        version = self._read_version.get(instance_id, 0)
         value = await self.kv.get(instance_key(instance_id))
         if value is None:
             return None
@@ -311,17 +300,20 @@ class ModalEnginePlatform:
         )
         if record.state in TERMINAL_STATES:
             if await self.kv.get(stopped_key(instance_id)) is not None:
+                await self._cleanup_stopped_keys(instance_id)
                 return None
         else:
             # Read state before stopped: stop_instance marks stopped before deleting state.
             requested = await self.kv.get(state_key(instance_id))
             if await self.kv.get(stopped_key(instance_id)) is not None:
+                await self._cleanup_stopped_keys(instance_id)
                 return None
             if await self._call_finished(instance_id, record.call_id):
                 record = record.model_copy(update={"state": "dead"})
             elif requested is not None:
                 record = record.model_copy(update={"state": requested})
-        self._records[instance_id] = record
+        if self._read_version.get(instance_id, 0) == version:
+            self._records[instance_id] = record
         return record.instance()
 
     async def _spawn(

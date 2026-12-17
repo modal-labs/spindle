@@ -445,10 +445,12 @@ def test_stopped_instance_stays_gone_after_a_late_trainer_write(
 
         assert await platform.get_instance(instance_id) is None
         assert await platform.list_instances() == ()
-        for _ in range(2):
-            recorder.clock.now += engines.STOPPED_GRACE_SECONDS
-            assert await platform.list_instances() == ()
-        assert not [key for key in await recorder.snapshot() if instance_id in key]
+        remaining = [
+            key
+            for key in await recorder.snapshot()
+            if instance_id in key and not key.startswith("engine_stopped:")
+        ]
+        assert remaining == []
 
     asyncio.run(run())
 
@@ -647,5 +649,137 @@ def test_ensure_instance_replaces_stopped_pointer_while_call_poll_lags(
 
         assert replacement.instance_id != first.instance_id
         assert len(spawned) == 2
+
+    asyncio.run(run())
+
+
+def test_failed_cancel_keeps_running_trainer_visible(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def run() -> None:
+        recorder = Recorder(lambda call: call.kind == "serve")
+        recorder.replace_modal(monkeypatch, TRAINER_CALL)
+        platform, instance_id = await _served_instance(recorder)
+
+        recorder.fail_cancel = True
+        await platform.stop_instance(instance_id)
+
+        listed = await platform.list_instances()
+        assert [(i.instance_id, i.state) for i in listed] == [(instance_id, "running")]
+        assert engines.stopped_key(instance_id) not in await recorder.snapshot()
+
+    asyncio.run(run())
+
+
+def test_crashed_stop_instance_cleans_scanned_keys_and_never_resurrects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def run() -> None:
+        recorder = Recorder(
+            lambda call: (
+                call.actor == "stop"
+                and call.kind == "delete"
+                and call.key.startswith("engine_call:")
+            )
+        )
+        recorder.replace_modal(monkeypatch)
+        spawned: list[str] = []
+
+        async def spawn(definition_id: str, instance_id: str) -> tuple[str, str]:
+            spawned.append(instance_id)
+            return f"fc-{instance_id}", "rev-1"
+
+        async def rev(_definition_id: str) -> str:
+            return "rev-1"
+
+        platform = ModalEnginePlatform(recorder.kv, spawn, rev)
+        first = await platform.ensure_instance(DEFINITION)
+        # Crash stop_instance right after it writes engine_stopped, before deleting keys.
+        await recorder.start("stop", platform.stop_instance(first.instance_id))
+        await recorder.kill("stop")
+        assert engines.stopped_key(first.instance_id) in await recorder.snapshot()
+
+        assert await platform.list_instances() == ()
+        leaked = {
+            k: v
+            for k, v in (await recorder.snapshot()).items()
+            if first.instance_id in k and not k.startswith("engine_stopped:")
+        }
+        assert leaked == {}
+
+        fresh = ModalEnginePlatform(recorder.kv, spawn, rev)
+        failing_call = AsyncMock()
+        failing_call.get.aio.side_effect = modal.exception.ConnectionError("blip")
+        with patch.object(modal.FunctionCall, "from_id", return_value=failing_call):
+            replacement = await fresh.ensure_instance(DEFINITION)
+        assert replacement.instance_id != first.instance_id
+
+    asyncio.run(run())
+
+
+def test_get_instance_coalescing_ignores_stale_read_after_drain_or_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def run() -> None:
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        calls = 0
+
+        async def poll(*_args: object, **_kwargs: object) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                entered.set()
+                await release.wait()
+            raise TimeoutError
+
+        platform, kv, _ = recording_platform()
+        call = AsyncMock()
+        call.get.aio.side_effect = poll
+        with patch.object(modal.FunctionCall, "from_id", return_value=call):
+            instance = await platform.spawn_instance(DEFINITION)
+            first_read = asyncio.create_task(
+                platform.get_instance(instance.instance_id)
+            )
+            await entered.wait()
+
+            await platform.set_instance_state(instance.instance_id, "draining")
+            after_drain = await platform.get_instance(instance.instance_id)
+            assert after_drain is not None and after_drain.state == "draining"
+
+            await platform.stop_instance(instance.instance_id)
+            after_stop = await platform.get_instance(instance.instance_id)
+            assert after_stop is None
+
+            release.set()
+            await first_read
+            assert instance.instance_id not in platform._records
+
+    asyncio.run(run())
+
+
+def test_ensure_instance_cancels_stopped_instance_before_replacing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def run() -> None:
+        recorder = Recorder(lambda call: call.kind == "serve")
+        recorder.replace_modal(monkeypatch, TRAINER_CALL)
+        spawned: list[str] = []
+
+        async def spawn(definition_id: str, instance_id: str) -> str:
+            spawned.append(instance_id)
+            return TRAINER_CALL if len(spawned) == 1 else f"fc-{instance_id}"
+
+        platform = ModalEnginePlatform(recorder.kv, spawn)
+        first = await platform.ensure_instance(DEFINITION)
+        await recorder.start("boot-1", _serve_engine(recorder, first.instance_id))
+        await recorder.finish("boot-1")
+        assert (await recorder.snapshot())[instance_key(first.instance_id)][
+            "state"
+        ] == ("stopped")
+
+        replacement = await platform.ensure_instance(DEFINITION)
+        assert replacement.instance_id != first.instance_id
+        assert TRAINER_CALL in recorder.finished_calls
 
     asyncio.run(run())

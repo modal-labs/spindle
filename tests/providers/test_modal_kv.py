@@ -170,7 +170,7 @@ def test_lora_pool_registry_supports_publication_and_cleanup():
         ("model_assets_ready:test", "engines"),
         ("engine_revision:engine-a", "engines"),
         ("engine_state:engine-a", "engines"),
-        ("engine_stopped:engine-a", "engines"),
+        ("engine_stopped:engine-a", "markers"),
         ("engine_successor:engine-a", "markers"),
         ("trainer_reconcile_right:tok-1", "markers"),
         ("sampler_warm:pool", "engines"),

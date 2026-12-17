@@ -42,6 +42,7 @@ class ReconcileClaim:
         self._tokens: dict[str, tuple[str, str]] = {}
         self._calls: dict[str, str] = {}
         self._claimed: set[str] = set()
+        self._post_recheck: set[str] = set()
         self._removing: dict[str, str] = {}
         self._wants: dict[str, dict[str, str]] = {}
         self._crashed: set[str] = set()
@@ -51,7 +52,11 @@ class ReconcileClaim:
 
     @staticmethod
     def gated(call: Call) -> bool:
-        return call.kind != "poll" and call.key != RECONCILE_STARTED_AT_KEY
+        if call.kind == "poll" or call.key == RECONCILE_STARTED_AT_KEY:
+            return False
+        if call.kind == "get_after_put" and call.key != RECONCILE_START_KEY:
+            return False
+        return True
 
     async def request(self, actor: str, *callers: str) -> None:
         """Start `request_reconcile`; each recursion takes the next spec caller."""
@@ -86,6 +91,7 @@ class ReconcileClaim:
             self._leave(self._actor.get(actor))
             self._actor[actor] = self._callers[actor].pop(0)
             self._claimed.discard(self._actor[actor])
+            self._post_recheck.discard(self._actor[actor])
             return
         caller = self._actor[actor]
         if call is None:
@@ -112,6 +118,12 @@ class ReconcileClaim:
             action = self._action(call, caller)
             if action == "claim" and call.result.created:
                 self._claimed.add(caller)
+            elif action == "tidy":
+                if self._removing.get(caller) == caller:
+                    self._post_recheck.add(caller)
+                self._leave(caller)
+            elif action == "post_recheck":
+                self._post_recheck.discard(caller)
             self._note(actor)
         assert action == expected
         self.recorder.log(await self.state(), action, caller)
@@ -124,11 +136,16 @@ class ReconcileClaim:
         if call.key == RECONCILE_CALL_KEY:
             if call.kind == "put":
                 return "publish"
+            if caller in self._post_recheck:
+                return "post_recheck"
             return "recheck" if caller in self._claimed else "check"
         if call.key == RECONCILE_START_KEY:
-            return {"put_if_absent": "claim", "get": "confirm", "delete": "delete"}[
-                call.kind
-            ]
+            return {
+                "put_if_absent": "claim",
+                "get_after_put": "claim_read",
+                "get": "confirm",
+                "delete": "delete",
+            }[call.kind]
         return {"put_if_absent": "take_right", "delete": "tidy"}[call.kind]
 
     def _pc(self, caller: str) -> str:
@@ -149,11 +166,16 @@ class ReconcileClaim:
         if call.key == RECONCILE_CALL_KEY:
             if call.kind == "put":
                 return "Publish"
+            if caller in self._post_recheck:
+                return "PostRecheck"
             return "Recheck" if caller in self._claimed else "Check"
         if call.key == RECONCILE_START_KEY:
-            return {"put_if_absent": "Claim", "get": "Confirm", "delete": "Delete"}[
-                call.kind
-            ]
+            return {
+                "put_if_absent": "Claim",
+                "get_after_put": "ClaimRead",
+                "get": "Confirm",
+                "delete": "Delete",
+            }[call.kind]
         return {"put_if_absent": "Right", "delete": "Tidy"}[call.kind]
 
     def _reconciler(self, caller: str) -> str:
@@ -190,6 +212,7 @@ class ReconcileClaim:
             ),
             "expired": sorted(self._expired),
             "abandoned": sorted(self._abandoned),
+            "pending": False,
             "lapsed": self._lapsed,
         }
         for caller in CALLERS:
@@ -235,7 +258,13 @@ class ReconcileClaim:
     async def forget(self, caller: str) -> None:
         """Reuse a spec caller for a later invocation with fresh tokens."""
         self._calls.pop(caller, None)
-        for flags in (self._crashed, self._expired, self._abandoned, self._claimed):
+        for flags in (
+            self._crashed,
+            self._expired,
+            self._abandoned,
+            self._claimed,
+            self._post_recheck,
+        ):
             flags.discard(caller)
         self._tokens = {t: o for t, o in self._tokens.items() if o[1] != caller}
         self.recorder.log(await self.state(), "forget", caller)
@@ -248,7 +277,7 @@ def test_request_reconcile_runs_conform_to_the_spec(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     async def run() -> Recorder:
-        recorder = Recorder(ReconcileClaim.gated)
+        recorder = Recorder(ReconcileClaim.gated, split_put_if_absent=True)
         claim = ReconcileClaim(recorder)
         monkeypatch.setattr(trainer_reconciler, "shared_kv", lambda: recorder.kv)
         monkeypatch.setattr(trainer_reconciler, "time", recorder.clock)
@@ -258,7 +287,7 @@ def test_request_reconcile_runs_conform_to_the_spec(
         await claim.request("first", "c1")
         for action in ("request", "check", "claim", "recheck", "spawn", "publish"):
             await claim.step("first", action)
-        for action in RELEASE:
+        for action in (*RELEASE, "post_recheck"):
             await claim.step("first", action)
         assert recorder.outcome("first") == "fc-1"
 
@@ -278,14 +307,21 @@ def test_request_reconcile_runs_conform_to_the_spec(
         await claim.age(RECONCILE_CLAIM_SECONDS, "expire", "c3")
 
         await claim.request("dies-with-right", "c2")
-        for action in ("request", "check", "claim", "take_right"):
+        for action in ("request", "check", "claim", "claim_read", "take_right"):
             await claim.step("dies-with-right", action)
         await claim.crash("dies-with-right")
         await claim.age(RECONCILE_CLAIM_SECONDS, "abandon", "c2")
 
         await claim.forget("c1")
         await claim.request("inherits", "c1")
-        for action in ("request", "check", "claim", "take_right", *RELEASE[:3]):
+        for action in (
+            "request",
+            "check",
+            "claim",
+            "claim_read",
+            "take_right",
+            *RELEASE[:3],
+        ):
             await claim.step("inherits", action)
         assert RECONCILE_START_KEY not in await recorder.snapshot()
         await claim.crash("inherits")

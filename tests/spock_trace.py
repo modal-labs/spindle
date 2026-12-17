@@ -56,12 +56,19 @@ class Clock:
 
 
 class Recorder:
-    def __init__(self, gated: Callable[[Call], bool] = lambda call: True) -> None:
+    def __init__(
+        self,
+        gated: Callable[[Call], bool] = lambda call: True,
+        *,
+        split_put_if_absent: bool = False,
+    ) -> None:
         self.values = InMemoryKeyValueStore()
         self.kv = _GatedStore(self)
         self.clock = Clock()
         self.lines: list[dict[str, object]] = []
         self.finished_calls: set[str] = set()
+        self.fail_cancel = False
+        self._split_put_if_absent = split_put_if_absent
         self._gated = gated
         self._waiting: dict[str, Call] = {}
         self._go: dict[str, asyncio.Event] = {}
@@ -155,6 +162,8 @@ class Recorder:
 
         async def cancel(terminate_containers: bool = False) -> None:
             await self.effect("cancel", call_id)
+            if self.fail_cancel:
+                raise modal.exception.ConnectionError("cancel failed")
             self.finished_calls.add(call_id)
 
         return SimpleNamespace(
@@ -249,6 +258,11 @@ class _GatedStore:
             "put_if_absent", key, value, lambda: self._values.put_if_absent(key, value)
         )
         assert isinstance(result, InsertResult)
+        if not result.created and self._recorder._split_put_if_absent:
+            existing = await self._recorder.call(
+                "get_after_put", key, None, lambda: self._values.get(key)
+            )
+            return InsertResult(False, existing)
         return result
 
     async def delete(self, key: str) -> None:

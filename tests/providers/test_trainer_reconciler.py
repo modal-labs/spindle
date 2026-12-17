@@ -1,5 +1,7 @@
 import asyncio
 
+from types import SimpleNamespace
+
 import pytest
 
 from spindle.control_plane import ControlPlane, FutureResolutionStatus
@@ -9,10 +11,14 @@ from spindle.providers.local import (
     LocalEnginePlatform,
 )
 from spindle.providers.modal import trainer_reconciler
+from spindle.providers.modal.kv import ModalKeyValueStore
 from spindle.providers.modal.trainer_reconciler import (
     RECONCILE_CALL_KEY,
+    RECONCILE_RIGHT_PREFIX,
     RECONCILE_START_KEY,
+    pending_reconciliations,
     reconcile_trainers,
+    release_reconcile_call,
     request_reconcile,
 )
 from tests.spock_trace import Call, Recorder
@@ -476,7 +482,7 @@ class ReconcileCallers:
             lambda call: (
                 call.kind == "spawn"
                 or call.key in {RECONCILE_START_KEY, RECONCILE_CALL_KEY}
-                or call.key.startswith(f"{RECONCILE_START_KEY}:")
+                or call.key.startswith(RECONCILE_RIGHT_PREFIX)
             )
         )
         self.recorder.replace_modal(monkeypatch)
@@ -540,7 +546,7 @@ def test_stalled_reconcile_caller_keeps_its_successors_claim(
         assert not [
             key
             for key in await callers.recorder.snapshot()
-            if key == RECONCILE_START_KEY or key.startswith(f"{RECONCILE_START_KEY}:")
+            if key == RECONCILE_START_KEY or key.startswith(RECONCILE_RIGHT_PREFIX)
         ]
 
     asyncio.run(run())
@@ -599,5 +605,115 @@ def test_claim_recovers_after_a_caller_dies_while_removing_it(
         await callers.start("recovers")
         assert await callers.finish("recovers") == "fc-1"
         assert await callers.claim() is None
+
+    asyncio.run(run())
+
+
+async def _value(value: object) -> object:
+    return value
+
+
+def test_put_if_absent_returning_none_retries_without_deleting_live_claim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def run() -> None:
+        recorder = Recorder(
+            lambda call: call.kind == "spawn" or call.key == RECONCILE_START_KEY,
+            split_put_if_absent=True,
+        )
+        values: dict[str, object] = {
+            RECONCILE_START_KEY: {"token": "old", "created_at": recorder.clock.now}
+        }
+
+        async def dict_get(key: str) -> object | None:
+            return await recorder.call(
+                "get_after_put", key, None, lambda: _value(values.get(key))
+            )
+
+        async def dict_put(
+            key: str, value: object, *, skip_if_exists: bool = False
+        ) -> bool:
+            async def apply() -> bool:
+                if skip_if_exists and key in values:
+                    return False
+                values[key] = value
+                return True
+
+            return bool(await recorder.call("put_if_absent", key, value, apply))
+
+        async def dict_pop(key: str, default: object = None) -> object:
+            async def apply() -> object:
+                return values.pop(key, default)
+
+            return await recorder.call("delete", key, None, apply)
+
+        fake_dict = SimpleNamespace(
+            get=SimpleNamespace(aio=dict_get),
+            put=SimpleNamespace(aio=dict_put),
+            pop=SimpleNamespace(aio=dict_pop),
+        )
+        store = ModalKeyValueStore(fake_dict)  # ty: ignore[invalid-argument-type]
+        monkeypatch.setattr(trainer_reconciler, "shared_kv", lambda: store)
+        monkeypatch.setattr(trainer_reconciler, "time", recorder.clock)
+        recorder.replace_modal(monkeypatch)
+        spawned: list[str] = []
+
+        async def spawn(_delay: float) -> str:
+            await recorder.effect("spawn")
+            spawned.append(f"fc-{len(spawned) + 1}")
+            return spawned[-1]
+
+        await recorder.start("loser", request_reconcile(spawn, DEFINITION))
+        await recorder.step("loser")  # put(skip_if_exists=True) fails on "old"
+        # "old" is released before loser's follow-up get(), producing InsertResult(False, None).
+        del values[RECONCILE_START_KEY]
+        await recorder.step(
+            "loser"
+        )  # get() returns None; loser retries instead of deleting
+
+        await recorder.start("winner", request_reconcile(spawn, DEFINITION))
+        await recorder.step("winner")  # winner inserts its live claim
+        winner_claim = values[RECONCILE_START_KEY]
+        assert isinstance(winner_claim, dict) and winner_claim["token"] != "old"
+
+        # Stepping loser must not delete winner's live claim or touch right:None.
+        await recorder.finish("loser")
+        assert values.get(RECONCILE_START_KEY) == winner_claim
+        assert f"{RECONCILE_RIGHT_PREFIX}None" not in values
+        await recorder.finish("winner")
+        assert spawned == ["fc-1"]
+
+    asyncio.run(run())
+
+
+def test_non_spawning_claim_holder_rechecks_after_release_for_pending_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def run() -> None:
+        callers = ReconcileCallers(monkeypatch)
+        # `slow` checks liveness (none), then stalls before taking the claim.
+        await callers.start("slow")
+        await callers.until_waiting("slow", "put_if_absent", RECONCILE_START_KEY)
+
+        # `first` spawns fc-1 and releases its claim.
+        await callers.start("first")
+        assert await callers.finish("first") == "fc-1"
+
+        # `slow` acquires the claim, sees fc-1 live on its in-claim recheck, and
+        # pauses right before deleting its claim.
+        await callers.until_waiting("slow", "delete", RECONCILE_START_KEY)
+
+        # fc-1 finishes and releases the call key.
+        await release_reconcile_call("fc-1")
+        callers.recorder.finished_calls.add("fc-1")
+
+        # `late` writes a new request while `slow` holds the claim, backs off, and returns.
+        await callers.start("late")
+        assert await callers.finish("late") is None
+        assert await pending_reconciliations()
+
+        # `slow` finishes releasing, rechecks after release, and spawns fc-2 for `late`.
+        assert await callers.finish("slow") == "fc-2"
+        assert callers.spawned == ["fc-1", "fc-2"]
 
     asyncio.run(run())

@@ -246,6 +246,12 @@ def test_prepare_model_leaves_lora_pool_to_trainer_boot(
         "ensure_lora_pool",
         SimpleNamespace(spawn=SimpleNamespace(aio=spawn)),
     )
+    running_call = SimpleNamespace(
+        get=SimpleNamespace(aio=AsyncMock(side_effect=TimeoutError))
+    )
+    monkeypatch.setattr(
+        modal_app.modal.FunctionCall, "from_id", lambda _call_id: running_call
+    )
 
     async def run() -> None:
         if trainer_state is not None:
@@ -254,6 +260,7 @@ def test_prepare_model_leaves_lora_pool_to_trainer_boot(
                 definition_id=LORA_DEFINITION,
                 revision="",
                 state=trainer_state,
+                call_id="fc-engine-a",
             )
             await registry.put(
                 "engine_instance:engine-a", record.model_dump(mode="json")
@@ -1785,3 +1792,53 @@ def test_deploy_apps_stops_what_it_deployed_for_a_config_removed_meanwhile(monke
     asyncio.run(modal_app.deploy_apps.local(recipe.name))
     assert stopped == [recipe.trainer_app_name]
     modal_app._start_weights_download.assert_not_awaited()
+
+
+@pytest.mark.parametrize("scenario", ["draining", "dead", "stopped_with_late_write"])
+def test_trainer_booted_ignores_unusable_trainers(monkeypatch, scenario) -> None:
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    kv = InMemoryKeyValueStore()
+
+    async def spawn(definition_id: str, instance_id: str) -> str:
+        return f"fc-{instance_id}"
+
+    async def run() -> None:
+        engines = modal_app.ModalEnginePlatform(kv, spawn)
+        finished: set[str] = set()
+
+        def from_id(call_id: str) -> SimpleNamespace:
+            async def get(timeout: float = 0) -> None:
+                if call_id not in finished:
+                    raise TimeoutError
+
+            async def cancel(terminate_containers: bool = False) -> None:
+                finished.add(call_id)
+
+            return SimpleNamespace(
+                get=SimpleNamespace(aio=get),
+                cancel=SimpleNamespace(aio=cancel),
+            )
+
+        monkeypatch.setattr(modal_app.modal.FunctionCall, "from_id", from_id)
+        instance = await engines.spawn_instance(LORA_DEFINITION)
+        if scenario == "draining":
+            await engines.set_instance_state(instance.instance_id, "draining")
+        elif scenario == "dead":
+            finished.add(f"fc-{instance.instance_id}")
+        else:
+            await engines.stop_instance(instance.instance_id)
+            late = EngineInstanceRecord(
+                instance_id=instance.instance_id,
+                definition_id=LORA_DEFINITION,
+                revision="",
+                state="running",
+                call_id=f"fc-{instance.instance_id}",
+            )
+            await kv.put(
+                f"engine_instance:{instance.instance_id}",
+                late.model_dump(mode="json"),
+            )
+
+        assert await modal_app._trainer_booted(engines, LORA_DEFINITION) is False
+
+    asyncio.run(run())

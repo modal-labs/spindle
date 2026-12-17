@@ -9,7 +9,8 @@
 // Keys, for one instance id (ids are never reused):
 //   engine_instance:{id}  the trainer's own report: state, boot and endpoint
 //   engine_state:{id}     the state the control plane asked for ("draining")
-//   engine_stopped:{id}   left by stop_instance so late trainer writes stay hidden
+//   engine_stopped:{id}   write-once marker in unscanned spindle-markers; never
+//                         deleted so late writes and cached call ids stay hidden
 //
 // The model starts just after `spawn_instance` seeded the record.
 
@@ -82,12 +83,9 @@ const CHECK_STOPPED_BEFORE_POLL: Bool;
 // POLL_MAY_LAG: _call_finished treats transient Modal poll errors and cancel
 // propagation lag as "still running" (False).
 const POLL_MAY_LAG: Bool;
-// list_instances sweeps what a stopped instance left behind once engine_stopped is
-// older than a grace period, and engine_stopped itself a grace period after that.
-// That is sound only if the grace period outlasts the cancelled trainer and every
-// control-plane call that was already running. GRACE_OUTLASTS_CALLS states that
-// timing assumption.
-const GRACE_OUTLASTS_CALLS: Bool;
+// ABORT_ON_CANCEL_ERROR: stop_instance returns without tombstoning or deleting
+// records if FunctionCall.cancel fails with a transient error (the fix).
+const ABORT_ON_CANCEL_ERROR: Bool;
 
 struct State {
     record: Option<Record>,
@@ -312,11 +310,16 @@ impl State {
     }
 
     // get engine_stopped, before reporting a terminal record or polling a live one.
+    // On a tombstone, clean up leftover scanned keys from late writes or crashed stops.
     action read_stopped(self, r: Reader) -> State {
         require self.read[r] == ReadStopped;
         require let Some(record) = self.read_record[r];
         if self.stopped {
-            self.answer(r, Absent)
+            Self {
+                ..self,
+                record: None,
+                draining: false,
+            }.answer(r, Absent)
         } else if State::terminal(record.state) {
             self.answer(r, Is(record.state))
         } else if CHECK_STOPPED_BEFORE_POLL {
@@ -412,12 +415,37 @@ impl State {
         }
     }
 
-    // put engine_stopped.
+    // stop_instance: FunctionCall.cancel raises a transient error.
+    action stop_cancel_fail(self) -> State {
+        require self.stop == StopIdle;
+        require !self.call_done;
+        if ABORT_ON_CANCEL_ERROR {
+            self
+        } else {
+            Self {
+                ..self,
+                stop: if TOMBSTONE { StopMark } else { StopRecord },
+            }
+        }
+    }
+
+    // put engine_stopped (write-once in unscanned spindle-markers).
     action stop_mark(self) -> State {
         require self.stop == StopMark;
         Self {
             ..self,
             stopped: true,
+            stop: if OWN_KEYS { StopState } else { StopRecord },
+        }
+    }
+
+    // delete engine_state (deleted before engine_instance so a crashed stop stays
+    // discoverable to list_instances for cleanup).
+    action stop_state(self) -> State {
+        require self.stop == StopState;
+        Self {
+            ..self,
+            draining: false,
             stop: StopRecord,
         }
     }
@@ -425,28 +453,9 @@ impl State {
     // delete engine_instance.
     action stop_record(self) -> State {
         require self.stop == StopRecord;
-        if OWN_KEYS {
-            Self {
-                ..self,
-                record: None,
-                stop: StopState,
-            }
-        } else {
-            Self {
-                ..self,
-                record: None,
-                stop: StopIdle,
-                stop_done: true,
-            }
-        }
-    }
-
-    // delete engine_state.
-    action stop_state(self) -> State {
-        require self.stop == StopState;
         Self {
             ..self,
-            draining: false,
+            record: None,
             stop: StopIdle,
             stop_done: true,
         }
@@ -454,43 +463,6 @@ impl State {
 
     fn drain_in_flight(self) -> Bool {
         self.drain == DrainPut || self.drain == DrainVerify || self.drain == DrainUndo
-    }
-
-    fn grace_passed(self) -> Bool {
-        !GRACE_OUTLASTS_CALLS
-        || self.trainer == Gone && !self.drain_in_flight() && self.stop == StopIdle
-    }
-
-    // list_instances finds engine_stopped older than the grace period:
-    // delete engine_instance.
-    action sweep_record(self) -> State {
-        require self.stopped && self.record != None && self.grace_passed();
-        Self {
-            ..self,
-            record: None,
-        }
-    }
-
-    // delete engine_state.
-    action sweep_state(self) -> State {
-        require self.stopped && self.draining && self.grace_passed();
-        Self {
-            ..self,
-            draining: false,
-        }
-    }
-
-    // A grace period after it last found anything to sweep: delete engine_stopped.
-    action sweep_stopped(self) -> State {
-        require self.stopped && self.record == None && !self.draining && self.grace_passed();
-        require !GRACE_OUTLASTS_CALLS
-        || all r: Reader {
-            self.read[r] == ReadIdle
-        };
-        Self {
-            ..self,
-            stopped: false,
-        }
     }
 
     // A control-plane container dies between two store calls.
@@ -522,12 +494,10 @@ impl State {
             self.drain_verify(),
             self.drain_undo(),
             self.stop_cancel(),
+            self.stop_cancel_fail(),
             self.stop_mark(),
-            self.stop_record(),
             self.stop_state(),
-            self.sweep_record(),
-            self.sweep_state(),
-            self.sweep_stopped(),
+            self.stop_record(),
             self.crash_drain(),
             self.crash_stop(),
             any r: Reader {
@@ -570,39 +540,35 @@ impl State {
         }
     }
 
+    // A trainer whose Modal call was never cancelled is never tombstoned and hidden.
+    fn live_trainer_not_hidden(self) -> Bool {
+        !self.call_done ==> !self.stopped
+    }
+
     // set_instance_state racing stop_instance leaves no engine_state behind.
     fn no_orphan_state(self) -> Bool {
         self.stop_done && self.drain != DrainFailed && !self.drain_in_flight() ==> !self.draining
     }
 
-    // What makes the four invariants above inductive, for any number of readers.
+    // What makes the five invariants above inductive, for any number of readers.
     fn proof(self) -> Bool {
         (self.stop != StopIdle || self.stopped || self.stop_done ==> self.call_done)
         && (self.trainer == Gone || self.drain == DrainUndo ==> self.call_done)
         && (
-            self.stop == StopRecord || self.stop == StopState || self.drain == DrainUndo
+            self.stop == StopRecord
+            || self.stop == StopState
+            || self.stop_done
+            || self.drain == DrainUndo
             ==> self.stopped
         )
+        && (self.drained || self.drain == DrainVerify ==> self.draining || self.stopped)
         && (
-            self.stop_done && !self.stopped
-            ==> self.trainer == Gone && self.record == None && !self.drain_in_flight()
-        )
-        && (
-            self.drained || self.drain == DrainVerify
-            ==> self.draining
-            || self.stopped
-            || (
-                self.trainer == Gone && self.record == None
-                && all r: Reader {
-                    self.read[r] == ReadIdle
-                }
-            )
+            self.stop == StopRecord && self.drain != DrainFailed && !self.drain_in_flight()
+            ==> !self.draining
         )
         && all r: Reader {
             (r in self.after_stop ==> self.stop_done)
-            && (r in self.after_stop && self.read[r] != ReadIdle ==> self.stopped)
             && (r in self.after_stop ==> self.read[r] != ReadCall)
-            && (self.stop_done && !self.stopped ==> self.read[r] == ReadIdle)
             && (r in self.after_drain ==> self.drained)
             && (
                 r in self.after_drain && self.read[r] == ReadStopped
@@ -619,10 +585,10 @@ impl State {
     }
 
     fn clean(self) -> Bool {
-        self.record == None && !self.draining && !self.stopped
+        self.record == None && !self.draining
     }
 
-    // Whatever crashed along the way, every key of the instance can still go away.
+    // Whatever crashed along the way, every scanned key of the instance can still go away.
     fn keys_can_always_be_reclaimed() -> Temporal {
         always(possibly(|s: State| s.clean() && s.trainer == Gone))
     }
@@ -637,13 +603,14 @@ model fixed {
     const TOMBSTONE = true;
     const CHECK_STOPPED_BEFORE_POLL = true;
     const POLL_MAY_LAG = true;
-    const GRACE_OUTLASTS_CALLS = true;
+    const ABORT_ON_CANCEL_ERROR = true;
     init = State::init;
     next = State::next;
     invariants = [
         State::stopped_stays_gone,
         State::drain_sticks,
         State::endpoint_is_current,
+        State::live_trainer_not_hidden,
         State::no_orphan_state,
     ];
     hidden = [
@@ -662,19 +629,21 @@ model any_readers {
     const TOMBSTONE = true;
     const CHECK_STOPPED_BEFORE_POLL = true;
     const POLL_MAY_LAG = true;
-    const GRACE_OUTLASTS_CALLS = true;
+    const ABORT_ON_CANCEL_ERROR = true;
     init = State::init;
     next = State::next;
     invariants = [
         State::stopped_stays_gone,
         State::drain_sticks,
         State::endpoint_is_current,
+        State::live_trainer_not_hidden,
         State::no_orphan_state,
     ];
     inductive = [
         State::stopped_stays_gone,
         State::drain_sticks,
         State::endpoint_is_current,
+        State::live_trainer_not_hidden,
         State::no_orphan_state,
         State::proof,
     ];
@@ -739,12 +708,11 @@ model late_tombstone_poll_lag {
     expect = invariant(State::stopped_stays_gone);
 }
 
-// Why the timing assumption is needed: sweeping engine_stopped while the cancelled
-// trainer can still write, or while a read still holds its last write, lets that
-// write through.
-model early_sweep {
+// Why stop_instance must abort on a failed cancel: writing engine_stopped anyway
+// hides a trainer whose Modal call is still running.
+model tombstone_on_failed_cancel {
     ..fixed;
-    const GRACE_OUTLASTS_CALLS = false;
-    invariants = [State::stopped_stays_gone];
-    expect = invariant(State::stopped_stays_gone);
+    const ABORT_ON_CANCEL_ERROR = false;
+    invariants = [State::live_trainer_not_hidden];
+    expect = invariant(State::live_trainer_not_hidden);
 }

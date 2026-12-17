@@ -53,7 +53,7 @@ KEY_STORES = {
     "trainer_slot_wait": "models",
     "engine_instance": "engines",
     "engine_state": "engines",
-    "engine_stopped": "engines",
+    "engine_stopped": "markers",
     "engine_successor": "markers",
     "model_assets_ready": "engines",
     "model_assets_call": "engines",

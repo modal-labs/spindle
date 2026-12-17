@@ -10,7 +10,6 @@ from spindle.errors import RecordNotFound
 from spindle.providers.contracts import EngineInstance
 from spindle.providers.modal import engines, serve
 from spindle.providers.modal.engines import (
-    STOPPED_GRACE_SECONDS,
     ModalEnginePlatform,
     instance_key,
 )
@@ -37,13 +36,8 @@ GATES = {
     "stop": {
         ("cancel", CALL_ID),
         ("put", "engine_stopped"),
-        ("delete", "engine_instance"),
         ("delete", "engine_state"),
-    },
-    "sweep": {
         ("delete", "engine_instance"),
-        ("delete", "engine_state"),
-        ("delete", "engine_stopped"),
     },
 }
 ACTIONS = {
@@ -57,11 +51,8 @@ ACTIONS = {
     ("drain", "delete", "engine_state"): "drain_undo",
     ("stop", "cancel", CALL_ID): "stop_cancel",
     ("stop", "put", "engine_stopped"): "stop_mark",
-    ("stop", "delete", "engine_instance"): "stop_record",
     ("stop", "delete", "engine_state"): "stop_state",
-    ("sweep", "delete", "engine_instance"): "sweep_record",
-    ("sweep", "delete", "engine_state"): "sweep_state",
-    ("sweep", "delete", "engine_stopped"): "sweep_stopped",
+    ("stop", "delete", "engine_instance"): "stop_record",
 }
 PCS = {
     "read_state": "ReadState",
@@ -71,8 +62,8 @@ PCS = {
     "drain_verify": "DrainVerify",
     "drain_undo": "DrainUndo",
     "stop_mark": "StopMark",
-    "stop_record": "StopRecord",
     "stop_state": "StopState",
+    "stop_record": "StopRecord",
 }
 
 
@@ -146,7 +137,6 @@ class EngineInstanceKeys:
             "read": lambda: platform.get_instance(self.instance_id),
             "drain": lambda: platform.set_instance_state(self.instance_id, "draining"),
             "stop": lambda: platform.stop_instance(self.instance_id),
-            "sweep": platform.list_instances,
         }[role]
         await self.recorder.start(actor, work())
         return actor
@@ -157,6 +147,8 @@ class EngineInstanceKeys:
         role, reader = actor.split(":")[:2]
         reader = reader if role == "read" else ""
         action = ACTIONS.get(_where(call))
+        if action == "stop_cancel" and CALL_ID not in self.recorder.finished_calls:
+            action = "stop_cancel_fail"
         if role == "boot" and call.kind == "put":
             self._boot_ids[call.value["boot_id"]] = self._boot
             self._reported = self._record(call.value)
@@ -183,14 +175,14 @@ class EngineInstanceKeys:
         elif action == "drain_begin" and call.result is not None:
             self._drain_record = self._record(call.result)
         if self.recorder.finished(actor):
-            self._finished(role, reader, actor)
+            await self._finished(role, reader, actor)
         assert action == expected
         if action is not None:
             self.recorder.log(
                 await self.state(), action, *([reader] if role == "read" else [])
             )
 
-    def _finished(self, role: str, reader: str, actor: str) -> None:
+    async def _finished(self, role: str, reader: str, actor: str) -> None:
         if role == "read":
             instance = self.recorder.outcome(actor)
             assert instance is None or isinstance(instance, EngineInstance)
@@ -199,7 +191,8 @@ class EngineInstanceKeys:
             )
         elif role == "stop":
             self.recorder.outcome(actor)
-            self._stop_done = True
+            if engines.stopped_key(self.instance_id) in await self.recorder.snapshot():
+                self._stop_done = True
         elif role == "drain":
             try:
                 self.recorder.outcome(actor)
@@ -329,40 +322,36 @@ def test_trainer_and_control_plane_runs_conform_to_the_spec(
         )
         await trainer(None, "serve_ready")
 
+        recorder.fail_cancel = True
+        failed_stop = await keys.begin("stop")
+        await keys.step(failed_stop, "stop_cancel_fail")
+        assert recorder.finished(failed_stop)
+        recorder.fail_cancel = False
+
+        dying_stop = await keys.begin("stop")
+        await keys.step(dying_stop, "stop_cancel")
+        await keys.step(dying_stop, "stop_mark")
+        await keys.crash(dying_stop)
+
         stop = await keys.begin("stop")
         await keys.step(stop, "stop_cancel")
         await keys.step(stop, "stop_mark")
-        assert await read("r1", "read_record", "read_state", "read_stopped") is None
         late_drain = await keys.begin("drain")
         await keys.step(late_drain, "drain_begin")
-        await keys.step(stop, "stop_record")
         await keys.step(stop, "stop_state")
+        await keys.step(stop, "stop_record")
         for action in ("drain_put", "drain_verify", "drain_undo"):
             await keys.step(late_drain, action)
 
         await trainer(None, "serve_exit")
         assert instance_key(keys.instance_id) in await recorder.snapshot()
-        assert await read("r1", "read_record", "read_stopped") is None
-
         dying_drain = await keys.begin("drain")
         await keys.step(dying_drain, "drain_begin")
         await keys.step(dying_drain, "drain_put")
         await keys.crash(dying_drain)
-        dying_stop = await keys.begin("stop")
-        await keys.step(dying_stop, "stop_cancel")
-        await keys.step(dying_stop, "stop_mark")
-        await keys.crash(dying_stop)
+        assert await read("r1", "read_record", "read_stopped") is None
+        assert instance_key(keys.instance_id) not in await recorder.snapshot()
         await keys.vanish()
-
-        recorder.clock.now += STOPPED_GRACE_SECONDS
-        sweep = await keys.begin("sweep")
-        await keys.step(sweep, "sweep_record")
-        await keys.step(sweep, "sweep_state")
-        assert recorder.outcome(sweep) == ()
-        recorder.clock.now += STOPPED_GRACE_SECONDS
-        sweep = await keys.begin("sweep")
-        await keys.step(sweep, "sweep_stopped")
-        assert not [key for key in await recorder.snapshot() if keys.instance_id in key]
         return recorder
 
     recorder = asyncio.run(run())
