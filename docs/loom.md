@@ -10,7 +10,7 @@ Follow the [server setup](../README.md#set-up-the-server), then select Loom in t
 uv run spindle deploy gpt-oss-20b-lora-32k-loom qwen35-9b-instruct-lora-32k-loom
 ```
 
-The 32K recipes support 32,768 tokens per document, two concurrent adapters per trainer and LoRA ranks from 1 through 32.
+The 32K recipes support 32,768 tokens per document and LoRA ranks from 1 through 32. The Qwen3.5 0.8B trainer supports eight concurrent adapters and four parallel sampler exports. It packs up to 65,536 tokens across four GPUs per microbatch. The other 32K trainers support two concurrent adapters.
 
 | Recipe | Base model | Trainer | Per sampler |
 | --- | --- | --- | --- |
@@ -18,6 +18,7 @@ The 32K recipes support 32,768 tokens per document, two concurrent adapters per 
 | `gpt-oss-120b-lora-32k-loom` | openai/gpt-oss-120b | 2 × B300 | H200 |
 | `qwen3-4b-lora-32k-loom` | Qwen/Qwen3-4B | B300 | B200 |
 | `qwen3-8b-lora-32k-loom` | Qwen/Qwen3-8B | 2 × B300 | B200 |
+| `qwen35-0-8b-lora-32k-loom` | Qwen/Qwen3.5-0.8B | 4 × B300 | B200 |
 | `qwen35-4b-lora-32k-loom` | Qwen/Qwen3.5-4B | 2 × B300 | B200 |
 | `qwen35-9b-instruct-lora-32k-loom` | Qwen/Qwen3.5-9B | 2 × B300 | B200 |
 | `qwen35-35b-a3b-lora-32k-loom` | Qwen/Qwen3.5-35B-A3B | 2 × B300 | 2 × B200 |

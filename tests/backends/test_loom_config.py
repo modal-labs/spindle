@@ -94,3 +94,20 @@ def test_loom_rejects_invalid_layout_before_launch(
 ) -> None:
     with pytest.raises(ValueError, match=error):
         DeploymentConfig.create(Qwen35Loom(overrides=overrides))
+
+
+def test_qwen35_08b_loom_deployment() -> None:
+    deployment = DeploymentConfig.create(load(config_path("qwen35-0-8b-lora-32k-loom")))
+    trainer = deployment.trainer_settings["loom"]
+    assert trainer["preset"] == "qwen3.5-0.8b"
+    assert deployment.recipe.trainer_gpu == "B300"
+    assert trainer["cp"] == 4
+    assert trainer["ep"] == trainer["fsdp"] == 1
+    assert trainer["num_adapters"] == 8
+    assert trainer["microbatch_tokens"] == 65536
+    assert (
+        trainer["max_context_length"]
+        == deployment.inference_settings["context_length"]
+        == 32768
+    )
+    assert deployment.recipe.sampler_persistence_concurrency == 4
