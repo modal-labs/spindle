@@ -307,6 +307,7 @@ allowed-unresolved-imports = [
     "sglang.**",
     "spindle_router.**",
     "torch.**",
+    "triton.**",
 ]
 
 [tool.ty.rules]
