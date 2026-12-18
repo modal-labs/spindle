@@ -11,6 +11,7 @@ import pytest
 from stitch.types import VersionRef
 from tinker import LoraConfig
 
+from spindle.backends import loom_publication as publication
 from spindle.backends.loom_publication import (
     _install_checkpoint,
     _refresh_checkpoint,
@@ -491,3 +492,51 @@ def test_invalid_optimizer_restore_preserves_live_state(
         )
     assert torch.all(model.weight == 123)
     assert opt.state[model.weight] is before
+
+
+def test_shared_checkpoint_mount_is_refreshed_before_readers_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "step" / "adapter"
+    target.mkdir(parents=True)
+    weights = target / "loom_adapter.safetensors"
+    volume = Mock()
+    events: list[str] = []
+
+    def refresh() -> None:
+        events.append("reload")
+        weights.write_bytes(b"adapter")
+
+    volume.reload.side_effect = refresh
+    monkeypatch.setattr(publication, "_volume", lambda name: volume)
+    decision: list[object] = []
+
+    def broadcast(values: list[object], **kwargs: object) -> None:
+        if decision:
+            values[:] = decision
+        else:
+            decision[:] = values
+
+    monkeypatch.setattr(publication.dist, "broadcast_object_list", broadcast)
+    monkeypatch.setattr(publication.dist, "get_rank", Mock(side_effect=[0, 1]))
+
+    def read(uri: str, **kwargs: object) -> None:
+        events.append((Path(uri) / weights.name).read_text())
+
+    trainer = Mock()
+    trainer.load_adapter.side_effect = read
+    for _ in range(2):
+        snapshots = publication.LoomSnapshots(
+            trainer,
+            checkpoint_dir=tmp_path,
+            base_model="tiny",
+            revision=None,
+            command_group=Mock(),
+        )
+        try:
+            snapshots.load_checkpoint(
+                str(target), slot=0, lora_config=LoraConfig(rank=4)
+            )
+        finally:
+            snapshots.close()
+    assert events == ["reload", "adapter", "adapter"]

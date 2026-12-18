@@ -242,7 +242,7 @@ class LoomSnapshots:
         self.preset = preset
         self.group = command_group
         self.writer = self.group is None or dist.get_rank(self.group) == 0
-        self.volume = _volume("SPINDLE_CHECKPOINT_VOLUME")
+        self.volume = _volume("SPINDLE_CHECKPOINT_VOLUME") if self.writer else None
         self.bulletin_volume_name = os.environ.get("SPINDLE_BULLETIN_VOLUME", "")
         bulletin_volume = _volume("SPINDLE_BULLETIN_VOLUME")
         self.loom_revision = os.environ.get("SPINDLE_SOURCE_LOOM") or None
@@ -402,10 +402,8 @@ class LoomSnapshots:
             is_legacy_native = (path / "loom_adapter.safetensors").is_file()
             return is_legacy_native, step
 
+        # All ranks share one mount. A second reload can hide files during another rank's read.
         is_legacy_native, meta_step = self._on_writer(prepare_load)
-        # Reload the checkpoint volume on follower ranks so they observe rank 0's refreshed files.
-        if not self.writer and self.volume is not None:
-            self.volume.reload()
         if is_legacy_native:
             self.trainer.load_adapter(uri, slot=slot, optimizer_state=restore_optimizer)
             return meta_step or 0
