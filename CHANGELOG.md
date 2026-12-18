@@ -4,6 +4,14 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ## Unreleased
 
+## 0.1.16 - 2026-12-17
+
+This release adds images for text-only Qwen3.5 checkpoints.
+
+### Added
+
+- Text-only Qwen3.5 checkpoints, saved from `Qwen3_5ForCausalLM` with a flat `qwen3_5_text` config, train with native or Megatron Bridge LoRA and serve LoRA adapters. Use the `miles-v0.2.0-9231c96` trainer image and the `sglang-v0.5.23-6ce41f3` sampler image. Bridge training now runs in BF16 even when the checkpoint was saved in FP32. See [deployment configs](docs/deployment-configs.md#text-only-qwen35-checkpoints).
+
 ## 0.1.15 - 2026-12-15
 
 This release adds a 64K Qwen3.6-35B-A3B LoRA recipe for B300, serves the DeepSeek-V4.1-Flash 1214 and 128K sampler experts in MXFP4 again, makes LoRA weight syncs faster, and removes the 100-request cap on full-parameter samplers.
