@@ -128,12 +128,26 @@ def _install_v012_hooks(tinker_losses) -> None:
 
     @wraps(original_outputs)
     def gather_per_datum_outputs(args, batch, log_probs, per_datum_losses):
-        # Miles reassembles 1-D log probabilities across CP ranks; do it per label column.
         widths = [
             log_prob.shape[1] if log_prob.ndim == 2 else 0 for log_prob in log_probs
         ]
         if not any(widths):
             return original_outputs(args, batch, log_probs, per_datum_losses)
+        if _context_parallel_size(args) == 1:
+            # Without CP, Miles only concatenates and splits by numel.
+            outputs = original_outputs(
+                args,
+                batch,
+                [log_prob.reshape(-1) for log_prob in log_probs],
+                per_datum_losses,
+            )
+            return [
+                {**output, "logprobs": output["logprobs"].reshape(-1, width)}
+                if width
+                else output
+                for output, width in zip(outputs, widths, strict=True)
+            ]
+        # Miles reassembles 1-D log probabilities across CP ranks; do it per label column.
         columns = [
             original_outputs(
                 args,

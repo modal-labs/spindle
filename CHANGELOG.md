@@ -4,6 +4,10 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ## Unreleased
 
+### Changed
+
+- Training steps with 2-D `target_tokens`, such as distillation over several candidate labels, are faster without context parallelism. Their logprobs come back in one gather instead of one per label column.
+
 ## 0.1.16 - 2026-12-17
 
 This release adds images for text-only Qwen3.5 checkpoints.
