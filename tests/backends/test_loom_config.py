@@ -36,6 +36,10 @@ def test_long_context_loom_deployments(
         assert "moe_runner_backend" not in sampler
         assert sampler["ep_size"] == tp
         assert sampler["enable_hierarchical_cache"]
+    if name.startswith("inkling2"):
+        # The pinned image lacks the Inkling-specific DeepGEMM build.
+        assert sampler.get("moe_a2a_backend") != "megamoe"
+        assert sampler["lora_backend"] == "triton"
 
 
 def test_fsdp_is_opt_in_and_only_changes_the_trainer() -> None:
