@@ -4,11 +4,14 @@ import asyncio
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import time
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -16,6 +19,7 @@ import modal
 from huggingface_hub import snapshot_download
 from stitch.pools.modal_flash import ModalFlashPool
 
+from spindle.configuration import BaseConfig
 from spindle.control_plane import ControlPlane, create_control_plane_app
 from spindle.control_plane.usage import SessionUsageWriter
 from spindle.control_plane.deployments import DeploymentRoutes, RegistryUnavailable
@@ -40,6 +44,11 @@ from .checkpoint_storage import (
     ModalCheckpointStorage,
 )
 from .deployment import image_builder_env, trainer_deployment_env
+from .deployment_apps import (
+    assets_are_read_only,
+    assets_volume,
+    runs_on_gb200,
+)
 from .deployment_configs import (
     FRONTEND_SETTINGS_ENV,
     WORKER_CONFIG_ENV,
@@ -102,6 +111,16 @@ APP_NAME = PLATFORM["frontend"]
 # (unpinned by default) placement.
 FRONTEND_REGION = PLATFORM["modal"]["region"] or "us-east"
 MODEL_ASSET_ROOT = "/assets"
+WEIGHT_SUFFIXES = (".safetensors", ".bin", ".pt")
+# Trainer state that shares the weight suffixes.
+NON_WEIGHT_FILES = {
+    "optimizer.bin",
+    "optimizer.pt",
+    "scaler.pt",
+    "scheduler.pt",
+    "training_args.bin",
+}
+SHARD_NAME = re.compile(r"(.+)-\d+-of-(\d+)(\.\w+)")
 SESSION_IDLE_TIMEOUT = SETTINGS.session_idle_timeout_s
 FFT_POOL_IDLE_TIMEOUT = LORA_POOL_IDLE_TIMEOUT = SETTINGS.pool_idle_timeout_s
 FFT_POOL_TOUCH_INTERVAL = 60.0
@@ -185,16 +204,62 @@ async def deployed_pools():
     ]
 
 
-model_assets = modal.Volume.from_name(
-    PLATFORM["storage"]["assets"],
-    create_if_missing=True,
-)
+model_assets = assets_volume(PLATFORM)
+ASSETS_READ_ONLY = assets_are_read_only(PLATFORM)
 API_SECRET_NAME = PLATFORM["secrets"]["api"]
 HF_SECRET_NAME = PLATFORM["secrets"]["huggingface"]
 proxy_secret = modal.Secret.from_name(
     PLATFORM["secrets"]["sampler_proxy"],
     required_keys=["MODAL_PROXY_TOKEN_ID", "MODAL_PROXY_TOKEN_SECRET"],
 )
+
+
+def _indexed_shards(index: Path) -> set[str]:
+    try:
+        shards = set(
+            json.loads(index.read_text(encoding="utf-8"))["weight_map"].values()
+        )
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"invalid weight index: {index}") from exc
+    if not shards:
+        raise ValueError(f"weight index lists no files: {index}")
+    return shards
+
+
+def _verify_weight_files(checkpoint: str) -> None:
+    """Raise unless a pre-staged checkpoint directory holds all of its weight files."""
+    root = Path(checkpoint)
+    names = {path.name for path in root.glob("*") if path.is_file()}
+    indexes = sorted(name for name in names if name.endswith(".index.json"))
+    for index in indexes:
+        missing = sorted(
+            shard
+            for shard in _indexed_shards(root / index)
+            if not (root / shard).is_file()
+        )
+        if missing:
+            raise FileNotFoundError(
+                "pre-staged model assets incomplete on read-only volume: "
+                f"{checkpoint} is missing {', '.join(missing)}, listed in {index}"
+            )
+    if indexes:
+        return
+    weights = {name for name in names if name.endswith(WEIGHT_SUFFIXES)}
+    weights -= NON_WEIGHT_FILES
+    if not weights:
+        raise FileNotFoundError(
+            "pre-staged model assets missing on read-only volume: "
+            f"{checkpoint} has no weight files"
+        )
+    shards = Counter(
+        match.groups() for name in weights if (match := SHARD_NAME.fullmatch(name))
+    )
+    for (prefix, total, suffix), count in shards.items():
+        if count < int(total):
+            raise FileNotFoundError(
+                "pre-staged model assets incomplete on read-only volume: "
+                f"{checkpoint} has {count} of {total} {prefix}*{suffix} shards"
+            )
 
 
 @app.function(
@@ -223,6 +288,8 @@ async def prepare_model_assets(definition_id: str) -> None:
                 definition.draft_asset_path,
             )
         )
+    if ASSETS_READ_ONLY:
+        await model_assets.reload.aio()
     for repo_id, revision, checkpoint in assets:
         checkpoint = os.path.normpath(checkpoint)  # noqa: ASYNC240 - lexical normalization, no I/O
         if (
@@ -230,13 +297,17 @@ async def prepare_model_assets(definition_id: str) -> None:
             or checkpoint == MODEL_ASSET_ROOT
         ):
             raise ValueError(f"invalid model asset path: {checkpoint}")
+        if ASSETS_READ_ONLY:
+            await asyncio.to_thread(_verify_weight_files, checkpoint)
+            continue
         await asyncio.to_thread(
             snapshot_download,
             repo_id=repo_id,
             revision=revision or None,
             local_dir=checkpoint,
         )
-    await model_assets.commit.aio()
+    if not ASSETS_READ_ONLY:
+        await model_assets.commit.aio()
     StartupTimeline(
         "model-assets", origin=started, labels={"path": definition.asset_path}
     ).mark("assets_ready")
@@ -320,11 +391,22 @@ class WeightsDownloadFailed(ValueError):
     pass
 
 
+def _assets_scope() -> str:
+    """The volume that holds the weights, or "" for the default writable one."""
+    storage = PLATFORM["storage"]
+    environment = storage.get("assets_environment") or ""
+    default = BaseConfig.platform["storage"]["assets"]  # ty: ignore[invalid-argument-type]
+    if ASSETS_READ_ONLY or environment or storage["assets"] != default:
+        return f"|vol:{environment}/{storage['assets']}"
+    return ""
+
+
 def _weights_of(definition) -> str:
     draft = definition.draft_asset_path
     draft_revision = definition.recipe.inference_draft_model_revision
     suffix = f"|draft:{draft}@{draft_revision}" if draft else ""
-    return f"{definition.asset_path}@{definition.recipe.weights_revision}{suffix}"
+    revision = definition.recipe.weights_revision
+    return f"{definition.asset_path}@{revision}{suffix}{_assets_scope()}"
 
 
 async def _weights_id(definition_id: str) -> str:
@@ -343,6 +425,9 @@ async def _weights_call_key(definition_id: str) -> str:
 
 
 async def _legacy_weights_ready(store, weights: str) -> bool:
+    # Legacy keys don't say which volume holds the weights.
+    if _assets_scope():
+        return False
     for d in await DEPLOYMENTS.definitions():
         revision = d.recipe.weights_revision
         key = f"model_assets_ready:{d.definition_id}:{d.weights_repo}@{revision}"
@@ -1121,6 +1206,8 @@ def _deploy_app(deployment, role: str) -> None:
         WORKER_CONFIG_ENV: deployment.model_dump_json(),
         WORKER_ROLE_ENV: role,
     }
+    if role == "trainer" and runs_on_gb200(deployment.recipe.trainer_gpu):
+        env["MODAL_FUNCTION_RUNTIME"] = "runc"
     result = subprocess.run(command, env=env, capture_output=True, text=True)
     if result.returncode:
         raise RuntimeError(

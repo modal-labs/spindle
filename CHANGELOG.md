@@ -11,6 +11,8 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 - Add `qwen38-27b-vision-lora-16k`, the same image support on Qwen3.8-27B.
 - Add `qwen4-35b-a3b-vision-lora-16k`, the same image support on Qwen4-35B-A3B.
 - `ergo-lora-256k`: experimental Amazon Ergo LoRA with 256K context on B300. Adapters train attention and the shared expert, and routed experts stay frozen. The BF16 trainer runs on four 8xB300 nodes, and each sampler replica runs on 8xB300 with routed experts quantized to MXFP8 at load. The recipe allows sampling mask and probability capture for [score centering](docs/sampler-replay.md).
+- Model weights can come from a read-only volume, including one in another Modal environment. Set `platform.storage.assets_read_only` to `True`, and `platform.storage.assets_environment` if the volume is in another environment. Spindle then checks that every weight file is present instead of downloading them. A volume in another environment must be read-only.
+- Multi-host GB200 NVL72 Modal trainer cluster support: `experimental_options={"fabric_size": N}` without AWS EFA on GB200, isolated `MODAL_FUNCTION_RUNTIME=runc` subprocess deployment, non-Ray `torchrun` head/follower process launch, libc `getifaddrs()` IPv6 Gloo interface discovery, and fail-closed `get_fabric_peers()`.
 
 ### Changed
 

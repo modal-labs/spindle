@@ -38,10 +38,14 @@ from spindle.providers.modal.deployment_apps import (
     build_rollout_app,
     build_sampler_image,
     build_trainer_app,
+    runs_on_gb200,
 )
 from spindle.control_plane.deployments import FRONTEND_FIELDS, FrontendSettings
 from spindle.providers.modal.deployment_configs import (
     FRONTEND_SETTINGS_ENV,
+    PLATFORM_ENV,
+    WORKER_CONFIG_ENV,
+    WORKER_ROLE_ENV,
     delete_registry,
     deployed_configs,
     deployed_platform,
@@ -199,6 +203,29 @@ def deploy(configs, *, refresh_trainers=(), refresh_inference=(), run_steps=None
     pools = deployed_pools(platform["frontend"], environment) if inference else []
 
     def deploy_trainer(deployment):
+        if runs_on_gb200(deployment.recipe.trainer_gpu):
+            command = [
+                sys.executable,
+                "-m",
+                "modal",
+                "deploy",
+                "--tag",
+                deployment_tag(),
+            ]
+            if environment:
+                command += ["--env", environment]
+            command += ["-m", "spindle.providers.modal.deployment_worker_app"]
+            env = {
+                **os.environ,
+                PLATFORM_ENV: json.dumps(platform),
+                WORKER_CONFIG_ENV: deployment.model_dump_json(),
+                WORKER_ROLE_ENV: "trainer",
+                "MODAL_FUNCTION_RUNTIME": "runc",
+            }
+            env.pop(FRONTEND_SETTINGS_ENV, None)
+            captured = {"capture_output": True, "text": True} if run_steps else {}
+            subprocess.run(command, env=env, check=True, **captured)
+            return
         build_trainer_app(deployment, platform)[0].deploy(
             environment_name=environment, tag=deployment_tag()
         )
