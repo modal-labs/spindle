@@ -48,6 +48,7 @@ from .capture_store import ModalDictCaptureStore
 from . import (
     deepseek_v41_image,
     glm53_image,
+    loom_image,
     miles_v011_image,
     miles_v012_image,
     miles_v020_image,
@@ -89,6 +90,7 @@ from .usage import USAGE_ROOT, sample_meter, start_usage_meter, usage_volume
 # Named images are frozen: add a new name instead of editing one. See docs/deployment-configs.md#images.
 # Each entry notes the fork PR that last changed its commit.
 TRAINER_IMAGES = {
+    "loom-v0.1.0": loom_image.image,
     # https://github.com/modal-projects/miles/pull/61 Qwen4 text LoRA and matched K/V quantization.
     "miles-v0.2.0-f700fd1-qwen4": miles_qwen4_image.image_01_f700fd1,
     # https://github.com/modal-projects/miles/pull/63 Mini context parallelism
@@ -157,6 +159,7 @@ SAMPLER_IMAGES = {
 }
 # Used only by configs that leave trainer_image or inference_image empty.
 DEFAULT_IMAGES = {
+    "loom": "loom-v0.1.0",
     "miles": "miles-v0.1.1-52a7a99",
     "megatron": "megatron-2d1fa8d",
     "sglang": "sglang-v0.5.23-c4182b2",
@@ -428,11 +431,11 @@ def run_trainer(
     }
     if ray_address is not None:
         env["SPINDLE_RAY_ADDRESS"] = ray_address
-    executor = (
-        "spindle.backends.miles_lora:build_executor"
-        if recipe.backend == "miles"
-        else "spindle.backends.megatron_fft:build_executor"
-    )
+    executor, supported_captures = {
+        "loom": ("spindle.backends.loom_lora:build_executor", frozenset()),
+        "miles": ("spindle.backends.miles_lora:build_executor", ALL_CAPTURES),
+        "megatron": ("spindle.backends.megatron_fft:build_executor", MEGATRON_CAPTURES),
+    }[recipe.backend]
 
     async def failed(error: Exception) -> None:
         await shared_kv().put(
@@ -448,11 +451,8 @@ def run_trainer(
             environment_name=platform["modal"]["environment"],
             ttl_seconds=stability_cfg.ttl_seconds,
         )
-        if frontend_app_id
+        if frontend_app_id and supported_captures
         else None
-    )
-    supported_captures = (
-        ALL_CAPTURES if recipe.backend == "miles" else MEGATRON_CAPTURES
     )
 
     run_engine_with_backend(

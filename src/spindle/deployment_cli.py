@@ -63,7 +63,7 @@ OVERHEAD_LINES = ("idle", "cold_start", "unattributed")
 NO_CONFIGS = (
     "No configs given. Run `spindle deploy` in a terminal to pick models interactively, "
     "pass config files or bundled config names (e.g. `spindle deploy qwen35-9b-lora-16k`), "
-    "or pass --all to deploy every bundled config."
+    "or pass --all to deploy the standard bundled configs."
 )
 
 
@@ -524,7 +524,11 @@ def parser():
         nargs="*",
         help="Python config files or bundled config names (none: pick interactively)",
     )
-    apply.add_argument("--all", action="store_true", help="Deploy every bundled config")
+    apply.add_argument(
+        "--all",
+        action="store_true",
+        help="Deploy bundled configs except opt-in Loom recipes",
+    )
     apply.add_argument("--app")
     apply.add_argument("--env")
     apply.add_argument("--region")
@@ -832,6 +836,8 @@ def main(argv=None):
             else:
                 raise ValueError(NO_CONFIGS)
             configs = compile_configs(paths)
+            if args.all and not args.files:
+                configs = [d for d in configs if d.recipe.backend != "loom"]
             for deployment in configs:
                 platform = deployment.recipe.platform
                 if args.app is not None:

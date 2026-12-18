@@ -81,6 +81,7 @@ def builders(monkeypatch):
     "preset,backend,clients,nproc,gpu",
     [
         ("qwen35-9b-lora-16k", "miles_lora", 6, 1, "H100:4"),
+        ("gpt-oss-20b-lora-32k-loom", "loom_lora", 2, 2, "B300:2"),
         ("qwen35-4b-fft-64k", "megatron_fft", 1, 4, ["B300:4", "B200:4"]),
     ],
 )
@@ -130,6 +131,10 @@ def test_trainer_declaration_and_executor_configuration(
     assert kwargs["revision"] == row.trainer_revision()
     assert kwargs["max_models"] == clients
     assert kwargs["nproc"] == nproc
+    if backend == "loom_lora":
+        assert not kwargs["supported_captures"]
+        assert not kwargs["auto_apply_mask"]
+        assert kwargs["capture_store"] is None
     assert (
         kwargs["backend_env"]["SPINDLE_CHECKPOINT_VOLUME"] == "test-custom-checkpoints"
     )
@@ -723,7 +728,6 @@ UNUSED_IMAGE_WHITELIST = {
     "sglang-v0.5.23-3db151a",
     # Text-only Qwen3.5 checkpoints, configured by users (docs/deployment-configs.md).
     "miles-v0.2.0-9231c96",
-    "sglang-v0.5.23-6ce41f3",
 }
 
 
@@ -847,7 +851,7 @@ def test_pinned_fork_commits_are_on_the_branch_their_module_names(
     [
         name
         for name in (*deployment_apps.TRAINER_IMAGES, *deployment_apps.SAMPLER_IMAGES)
-        if not name.startswith("megatron-")
+        if not name.startswith(("megatron-", "loom-"))
     ],
 )
 def test_image_names_match_the_fork_commit_they_install(name):

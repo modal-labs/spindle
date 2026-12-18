@@ -10,12 +10,12 @@ import torch
 from tinker import ForwardBackwardOutput, TensorData
 
 from spindle.backends.candidate_logprobs import CandidateLogProbs
+from spindle.backends.losses import RL_LOSSES, loss_config as _loss_config, policy_terms
 from spindle.backends.score_centering import (
     REPLAY_LOSSES,
     is_head_tail,
     policy_objective,
     replay_logprobs,
-    validate_loss_config,
     validate_support,
 )
 from spindle.stability.codec import REPLAY_FIELDS
@@ -90,62 +90,7 @@ def _packed_seq_idx(
     )
 
 
-def _loss_config(loss_name: str, config: dict[str, float]) -> dict[str, float]:
-    if loss_name in REPLAY_LOSSES:
-        values = {key: float(value) for key, value in config.items()}
-        validate_loss_config(loss_name, values)
-        return values
-    allowed = {
-        "cross_entropy": frozenset(),
-        "importance_sampling": frozenset(),
-        "ppo": frozenset({"clip_low_threshold", "clip_high_threshold"}),
-        "cispo": frozenset({"clip_low_threshold", "clip_high_threshold"}),
-        "dro": frozenset({"beta"}),
-        "dppo": frozenset({"tv_threshold"}),
-    }
-    if loss_name not in allowed:
-        raise ValueError(f"unsupported loss_fn: {loss_name}")
-    unexpected = set(config) - allowed[loss_name]
-    if unexpected:
-        raise ValueError(
-            f"unsupported {loss_name} loss_fn_config: {sorted(unexpected)}"
-        )
-    values = {key: float(value) for key, value in config.items()}
-    if any(not math.isfinite(value) for value in values.values()):
-        raise ValueError("loss_fn_config values must be finite")
-    if loss_name in {"ppo", "cispo"}:
-        low = values.get(
-            "clip_low_threshold",
-            0.8 if loss_name == "ppo" else 0.0,
-        )
-        high = values.get(
-            "clip_high_threshold",
-            1.2 if loss_name == "ppo" else 4.0,
-        )
-        if low < 0 or high < low:
-            raise ValueError("clip thresholds must satisfy 0 <= low <= high")
-    if loss_name == "dro" and values.get("beta", 0.05) < 0:
-        raise ValueError("beta must be non-negative")
-    if loss_name == "dppo" and values.get("tv_threshold", 0.1) < 0:
-        raise ValueError("tv_threshold must be non-negative")
-    return values
-
-
 DUMMY_TOKENS = 128
-
-RL_LOSSES = frozenset(
-    {
-        "importance_sampling",
-        "ppo",
-        "cispo",
-        "dro",
-        "dppo",
-        "mis",
-        "score_centered",
-        "score_centered_tis",
-        "score_centered_mis",
-    }
-)
 
 
 def build_sequence_batches(
@@ -589,7 +534,6 @@ def _loss(
     elif loss_name in RL_LOSSES:
         sampling_logprobs = batch["sampling_logprobs"].to(logprobs.device).reshape(-1)
         advantages = batch["advantages"].to(logprobs.device).reshape(-1)
-        probability_ratio = torch.exp(logprobs - sampling_logprobs)
         if loss_name in REPLAY_LOSSES:
             objective = (
                 policy_objective(
@@ -601,40 +545,9 @@ def _loss(
                 )
                 * advantages
             )
-        elif loss_name == "importance_sampling":
-            objective = probability_ratio * advantages
-        elif loss_name == "dppo":
-            threshold = batch["loss_config"].get("tv_threshold", 0.1)
-            ratio = probability_ratio.detach()
-            divergence = (
-                ratio * sampling_logprobs.exp() - sampling_logprobs.exp()
-            ).abs()
-            leaving = ((advantages > 0) & (ratio > 1)) | (
-                (advantages < 0) & (ratio < 1)
-            )
-            blocked = leaving & (divergence > threshold)
-            objective = probability_ratio * advantages * (~blocked).to(logprobs.dtype)
-        elif loss_name == "ppo":
-            low = batch["loss_config"].get("clip_low_threshold", 0.8)
-            high = batch["loss_config"].get("clip_high_threshold", 1.2)
-            clipped = torch.clamp(probability_ratio, low, high)
-            objective = torch.minimum(
-                probability_ratio * advantages,
-                clipped * advantages,
-            )
-        elif loss_name == "cispo":
-            low = batch["loss_config"].get("clip_low_threshold", 0.0)
-            high = batch["loss_config"].get("clip_high_threshold", 4.0)
-            objective = (
-                torch.clamp(probability_ratio, low, high).detach()
-                * logprobs
-                * advantages
-            )
         else:
-            beta = batch["loss_config"].get("beta", 0.05)
-            objective = (
-                logprobs * advantages
-                - 0.5 * beta * (logprobs - sampling_logprobs).square()
+            objective = policy_terms(
+                logprobs, sampling_logprobs, advantages, loss_name, batch["loss_config"]
             )
         loss = -(objective * mask).sum()
     return loss, (mask != 0).reshape(mask.shape[0], -1).any(dim=-1).count_nonzero()

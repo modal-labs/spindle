@@ -1,15 +1,17 @@
 from concurrent.futures import Future
+from types import SimpleNamespace
 
 import modal
 import pytest
+import questionary
 from rich.console import Console
 
 from spindle import deploy_wizard
 
 
-def test_bundled_presets_keep_one_config_per_model_mode_and_context():
+def test_bundled_presets_keep_one_config_per_model_mode_context_and_backend() -> None:
     presets = deploy_wizard.bundled_presets()
-    keys = [(p.model, p.mode, p.context) for p in presets]
+    keys = [(p.model, p.mode, p.context, p.backend) for p in presets]
     names = {p.name for p in presets}
     assert len(keys) == len(set(keys))
     assert "qwen35-9b-lora-16k" in names
@@ -28,6 +30,66 @@ def test_pick_uses_the_shortest_context_that_fits():
     assert (
         deploy_wizard.pick(presets, model, "lora", 262_144).name == "qwen35-9b-lora-64k"
     )
+
+
+@pytest.mark.parametrize(
+    ("model", "context", "backend", "expected"),
+    [
+        ("openai/gpt-oss-20b", 32_768, "loom", "gpt-oss-20b-lora-32k-loom"),
+        ("Qwen/Qwen3.5-9B", 16_384, "loom", "qwen35-9b-instruct-lora-32k-loom"),
+        ("Qwen/Qwen3.5-4B", 32_768, None, "qwen35-4b-lora-32k"),
+        ("openai/gpt-oss-20b", 65_536, None, "gpt-oss-20b-lora-64k"),
+        ("Qwen/Qwen3.5-35B-A3B", 32_768, None, "qwen35-35b-a3b-fft-64k"),
+    ],
+)
+def test_interactive_backend_selection(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    context: int,
+    backend: str | None,
+    expected: str,
+) -> None:
+    def checkbox(
+        message: str, choices: list[questionary.Choice], **kwargs: object
+    ) -> SimpleNamespace:
+        if "models" in message:
+            return SimpleNamespace(ask=lambda: [model])
+        return SimpleNamespace(ask=lambda: [c.value for c in choices if c.checked])
+
+    def select(
+        message: str,
+        choices: list[questionary.Choice],
+        default: str | int,
+        **kwargs: object,
+    ) -> SimpleNamespace:
+        if isinstance(default, int):
+            return SimpleNamespace(ask=lambda: context)
+        assert default == "miles"
+        assert {choice.value for choice in choices} == {"miles", "loom"}
+        assert context <= 32_768
+        return SimpleNamespace(ask=lambda: backend or default)
+
+    served = Future()
+    served.set_result([])
+    monkeypatch.setattr(deploy_wizard, "check_served", lambda *args: served)
+    monkeypatch.setattr(deploy_wizard, "check_setup", lambda *args: None)
+    monkeypatch.setattr(questionary, "checkbox", checkbox)
+    monkeypatch.setattr(questionary, "select", select)
+    monkeypatch.setattr(
+        questionary,
+        "confirm",
+        lambda *args, **kwargs: SimpleNamespace(ask=lambda: True),
+    )
+    chosen = deploy_wizard.choose(Console(width=160), "spindle", None)
+    assert deploy_wizard.deploy_command(chosen) == f"spindle deploy {expected}"
+
+
+def test_default_backend_survives_a_tighter_loom_context() -> None:
+    presets = [
+        p for p in deploy_wizard.bundled_presets() if p.name != "gpt-oss-20b-lora-32k"
+    ]
+    chosen = deploy_wizard.pick(presets, "openai/gpt-oss-20b", "lora", 32_768)
+    assert chosen.name == "gpt-oss-20b-lora-64k"
 
 
 def test_models_are_grouped_by_provider_smallest_trainer_first():

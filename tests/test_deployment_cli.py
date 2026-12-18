@@ -144,9 +144,11 @@ def deployed(monkeypatch):
     return state
 
 
-def test_deploy_all_deploys_bundled_configs(tmp_path, monkeypatch, deployed):
+def test_deploy_all_excludes_opt_in_loom_configs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deployed: SimpleNamespace
+) -> None:
     bundled = config_path("qwen35-9b-lora-16k").parent.glob("[!_]*.py")
-    expected = {load(path).name for path in bundled}
+    expected = {load(path).name for path in bundled if not path.stem.endswith("_loom")}
     monkeypatch.chdir(tmp_path)
     cli.main(["deploy", "--all"])
     assert len(expected) > 1

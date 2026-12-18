@@ -13,6 +13,7 @@ from spindle.engine import DistributedExecutor, OperationKind
 from spindle.engine.api import Command
 from spindle.engine.operations import parse_model_spec, parse_operation_payload
 from spindle.engine.spmd import initialize_distributed_runtime
+from spindle.errors import BackendFailed
 
 
 class RecordingBackend:
@@ -455,7 +456,11 @@ def test_initializes_single_process_runtime_without_launcher_env(
     assert os.environ["MASTER_PORT"] == "29541"
 
 
-def test_distributed_dispatch_reports_remote_rank_errors(monkeypatch) -> None:
+@pytest.mark.parametrize("fatal", [False, True])
+def test_distributed_dispatch_reports_remote_rank_errors(
+    monkeypatch: pytest.MonkeyPatch, fatal: bool
+) -> None:
+    name = "BackendFailed" if fatal else "ValueError"
     calls = []
     rank = [0]
     distributed = ModuleType("torch.distributed")
@@ -467,7 +472,7 @@ def test_distributed_dispatch_reports_remote_rank_errors(monkeypatch) -> None:
 
     def gather(errors, local_error, **kwargs):
         calls.append(("gather", local_error, kwargs))
-        errors[:] = [local_error, "ValueError: remote boom"]
+        errors[:] = [local_error, (fatal, f"{name}: remote boom")]
 
     distributed.all_gather_object = gather
     torch = ModuleType("torch")
@@ -476,7 +481,9 @@ def test_distributed_dispatch_reports_remote_rank_errors(monkeypatch) -> None:
     monkeypatch.setitem(sys.modules, "torch.distributed", distributed)
     executor = DistributedExecutor(RecordingBackend(), command_group="commands")
 
-    with pytest.raises(RuntimeError, match="rank 1: ValueError: remote boom"):
+    with pytest.raises(
+        BackendFailed if fatal else RuntimeError, match=f"rank 1: {name}: remote boom"
+    ):
         executor._dispatch("commands", "unload_model", ("model-a",))
 
     assert calls[0] == (

@@ -13,6 +13,7 @@ from typing import Any
 from tinker import AdamParams, ForwardBackwardOutput
 from tinker.types.forward_backward_input import ForwardBackwardInput
 
+from spindle.errors import BackendFailed
 from spindle.backends.contract import (
     Backend,
     ForwardBatch,
@@ -419,13 +420,21 @@ class DistributedExecutor:
                 raise error
             return result
 
-        local_error = f"{type(error).__name__}: {error}" if error else None
-        errors = [None] * dist.get_world_size(group=group)
-        dist.all_gather_object(errors, local_error, group=group)
-        failed_rank = next(
-            (rank for rank, rank_error in enumerate(errors) if rank_error is not None),
-            None,
+        local_error = (
+            (isinstance(error, BackendFailed), f"{type(error).__name__}: {error}")
+            if error
+            else None
         )
-        if failed_rank is not None and current_rank == 0:
-            raise RuntimeError(f"rank {failed_rank}: {errors[failed_rank]}")
+        errors: list[tuple[bool, str] | None] = [None] * dist.get_world_size(
+            group=group
+        )
+        dist.all_gather_object(errors, local_error, group=group)
+        if current_rank == 0:
+            failures = [(rank, detail) for rank, detail in enumerate(errors) if detail]
+            for rank, (fatal, message) in failures:
+                if fatal:
+                    raise BackendFailed(f"rank {rank}: {message}")
+            if failures:
+                rank, (_, message) = failures[0]
+                raise RuntimeError(f"rank {rank}: {message}")
         return result
