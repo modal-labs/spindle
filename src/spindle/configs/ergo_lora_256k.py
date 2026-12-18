@@ -1,14 +1,13 @@
-"""Experimental Amazon Ergo LoRA with 256K context; routed experts stay frozen.
-
-Adapters train attention and the shared expert. The BF16 trainer spans four
-eight-B300 nodes. Each sampler replica is one more eight-B300 node that serves
-routed experts quantized to MXFP8 at load.
-"""
-
 from spindle.configuration import BaseConfig
 
 
 class Config(BaseConfig):
+    """Experimental Amazon Ergo LoRA with 256K context.
+
+    Adapters train attention and the shared expert. Routed experts stay frozen:
+    BF16 on the trainer, quantized to MXFP8 at load on the sampler.
+    """
+
     name = "ergo-lora-256k"
     model = "Amazon-FMR/Ergo-bf16"
     weights_revision = "173c7520f36aca27fd694aeb5835c42b1a182827"
@@ -17,7 +16,7 @@ class Config(BaseConfig):
     inference_image = "sglang-ergo-497f5cb-admin"
     trainer_gpu = "B300"
     trainer_gpus_per_node = 8
-    # Thirty-two B300s leave each room for a 256K row beside its share of the 2.2 TB base.
+    # On two nodes the 2.2 TB base leaves too little memory for a 256K row.
     trainer_nodes = 4
     trainer_cpu = 64
     trainer_memory_mib = 1_200_000
@@ -44,7 +43,6 @@ class Config(BaseConfig):
         ],
         "cli_options": {
             "model_name": "ergo",
-            # Three of every four layers attend over a 512-token window.
             "attention_backend": "auto",
             "recompute_granularity": "full",
             "recompute_method": "uniform",
@@ -64,7 +62,7 @@ class Config(BaseConfig):
     inference_cpu = 32
     # A load peaks near 2,900 GiB of host memory and holds 40 GiB once it ends.
     inference_memory_mib = 2_500_000
-    # A sampler takes half an hour to load from a warm volume, so one stays up for the whole run.
+    # A sampler takes half an hour to load, so one stays up for the whole run.
     inference_min_replicas = 1
     inference_max_replicas = 1
     # Every rank reads all 2.2 TB, which takes hours from a cold volume.
