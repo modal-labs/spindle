@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -234,69 +235,89 @@ def stage_hf_peft_snapshot(
 
     include_optimizer = optimizer is not None
 
-    def write(staging_dir: Path) -> None:
-        staging_dir.mkdir(parents=True, exist_ok=True)
-        resolved_qk, resolved_v = qk_dim, v_dim
-        if resolved_qk is None or resolved_v is None:
-            for key, tensor in weights_cpu.items():
-                if ".linear_attn.in_proj_qkv.lora_B.weight" in key:
-                    z_key = key.replace(".in_proj_qkv.", ".in_proj_z.")
-                    if z_key in weights_cpu:
-                        resolved_v = int(weights_cpu[z_key].size(0))
-                        resolved_qk = (int(tensor.size(0)) - resolved_v) // 2
-                    break
-        hf_weights = _loom_to_hf_tensors(
-            weights_cpu, qk_dim=resolved_qk, v_dim=resolved_v
-        )
-        target_modules = sorted(
-            {
-                _strip_peft_prefix(k)
-                .removesuffix(".lora_A.weight")
-                .removesuffix(".lora_B.weight")
-                .rsplit(".", 1)[-1]
-                for k in hf_weights
-            }
-        )
-        adapter_config = {
-            "base_model_name_or_path": base_model,
-            "bias": "none",
-            "fan_in_fan_out": False,
-            "inference_mode": False,
-            "lora_alpha": rank,
-            "lora_dropout": 0.0,
-            "peft_type": "LORA",
-            "r": rank,
-            "target_modules": target_modules,
-            "task_type": "CAUSAL_LM",
+    return partial(
+        _write_hf_peft_snapshot,
+        weights_cpu=weights_cpu,
+        moments_cpu=moments_cpu,
+        base_model=base_model,
+        rank=rank,
+        qk_dim=qk_dim,
+        v_dim=v_dim,
+        include_optimizer=include_optimizer,
+        step_val=step_val,
+    )
+
+
+def _write_hf_peft_snapshot(
+    staging_dir: Path,
+    *,
+    weights_cpu: dict[str, torch.Tensor],
+    moments_cpu: dict[str, dict[str, torch.Tensor]],
+    base_model: str,
+    rank: int,
+    qk_dim: int | None,
+    v_dim: int | None,
+    include_optimizer: bool,
+    step_val: int,
+) -> None:
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    resolved_qk, resolved_v = qk_dim, v_dim
+    if resolved_qk is None or resolved_v is None:
+        for key, tensor in weights_cpu.items():
+            if ".linear_attn.in_proj_qkv.lora_B.weight" in key:
+                z_key = key.replace(".in_proj_qkv.", ".in_proj_z.")
+                if z_key in weights_cpu:
+                    resolved_v = int(weights_cpu[z_key].size(0))
+                    resolved_qk = (int(tensor.size(0)) - resolved_v) // 2
+                break
+    hf_weights = _loom_to_hf_tensors(weights_cpu, qk_dim=resolved_qk, v_dim=resolved_v)
+    target_modules = sorted(
+        {
+            _strip_peft_prefix(k)
+            .removesuffix(".lora_A.weight")
+            .removesuffix(".lora_B.weight")
+            .rsplit(".", 1)[-1]
+            for k in hf_weights
         }
-        (staging_dir / HF_CONFIG_FILENAME).write_text(
-            json.dumps(adapter_config, sort_keys=True, indent=2) + "\n",
-            encoding="utf-8",
-        )
+    )
+    adapter_config = {
+        "base_model_name_or_path": base_model,
+        "bias": "none",
+        "fan_in_fan_out": False,
+        "inference_mode": False,
+        "lora_alpha": rank,
+        "lora_dropout": 0.0,
+        "peft_type": "LORA",
+        "r": rank,
+        "target_modules": target_modules,
+        "task_type": "CAUSAL_LM",
+    }
+    (staging_dir / HF_CONFIG_FILENAME).write_text(
+        json.dumps(adapter_config, sort_keys=True, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    save_file(
+        {k: v.contiguous() for k, v in hf_weights.items()},
+        str(staging_dir / HF_WEIGHTS_FILENAME),
+        metadata={"format": "pt"},
+    )
+    if include_optimizer:
+        flat_opt: dict[str, torch.Tensor] = {
+            "step": torch.tensor(step_val, dtype=torch.int64)
+        }
+        for field in _MOMENT_FIELDS:
+            if not moments_cpu[field]:
+                continue
+            hf_field = _loom_to_hf_tensors(
+                moments_cpu[field], qk_dim=resolved_qk, v_dim=resolved_v
+            )
+            for key, tensor in hf_field.items():
+                flat_opt[f"{key}.{field}"] = tensor.contiguous()
         save_file(
-            {k: v.contiguous() for k, v in hf_weights.items()},
-            str(staging_dir / HF_WEIGHTS_FILENAME),
+            flat_opt,
+            str(staging_dir / HF_OPTIMIZER_FILENAME),
             metadata={"format": "pt"},
         )
-        if include_optimizer:
-            flat_opt: dict[str, torch.Tensor] = {
-                "step": torch.tensor(step_val, dtype=torch.int64)
-            }
-            for field in _MOMENT_FIELDS:
-                if not moments_cpu[field]:
-                    continue
-                hf_field = _loom_to_hf_tensors(
-                    moments_cpu[field], qk_dim=resolved_qk, v_dim=resolved_v
-                )
-                for key, tensor in hf_field.items():
-                    flat_opt[f"{key}.{field}"] = tensor.contiguous()
-            save_file(
-                flat_opt,
-                str(staging_dir / HF_OPTIMIZER_FILENAME),
-                metadata={"format": "pt"},
-            )
-
-    return write
 
 
 def _resolve_miles_dir(path: Path) -> Path | None:
@@ -463,8 +484,16 @@ def _stage_universal_checkpoint(
                     f"Checkpoint {path} does not contain optimizer state ({HF_OPTIMIZER_FILENAME})"
                 )
             flat_opt = load_file(str(opt_file))
-            if "step" in flat_opt:
-                step = int(flat_opt.pop("step").item())
+            if "step" not in flat_opt:
+                raise ValueError("Checkpoint is missing optimizer step")
+            step_tensor = flat_opt.pop("step")
+            if (
+                step_tensor.ndim
+                or step_tensor.dtype != torch.int64
+                or step_tensor.item() < 0
+            ):
+                raise ValueError("Invalid checkpoint optimizer step")
+            step = int(step_tensor.item())
             for full_key, tensor in flat_opt.items():
                 base_key, field = full_key.rsplit(".", 1)
                 if field in hf_moments:
@@ -563,33 +592,32 @@ def _stage_universal_checkpoint(
                         f"Incompatible or nonfinite optimizer tensor {name}.{field}: {tuple(src.shape)}"
                     )
                 raw_entry[field] = src
-            if raw_entry:
-                if "exp_avg" not in raw_entry or "exp_avg_sq" not in raw_entry:
-                    raise ValueError(
-                        f"Incomplete Adam optimizer state for {name}: requires both exp_avg and exp_avg_sq"
-                    )
-                # Pre-allocate all GPU optimizer buffers before agreement so OOM aborts cleanly.
-                restored: dict[str, Any] = {
-                    "step": torch.tensor(
-                        float(step),
-                        dtype=torch.float32,
-                        device=_step_device(optimizer, param.device),
-                    )
-                }
-                for field in ("exp_avg", "exp_avg_sq"):
-                    buf = torch.zeros_like(param, dtype=torch.float32)
-                    _slice_to_rank(name, buf, rank).copy_(
-                        raw_entry[field].to(device=param.device, dtype=torch.float32)
-                    )
-                    restored[field] = buf
-                if is_master_adam:
-                    master_buf = torch.zeros_like(param, dtype=torch.float32)
-                    master_src = raw_entry.get("master", val_dev)
-                    _slice_to_rank(name, master_buf, rank).copy_(
-                        master_src.to(device=param.device, dtype=torch.float32)
-                    )
-                    restored["master"] = master_buf
-                staged_opt[param] = restored
+            if "exp_avg" not in raw_entry or "exp_avg_sq" not in raw_entry:
+                raise ValueError(
+                    f"Incomplete Adam optimizer state for {name}: requires both exp_avg and exp_avg_sq"
+                )
+            # Pre-allocate all GPU optimizer buffers before agreement so OOM aborts cleanly.
+            restored: dict[str, Any] = {
+                "step": torch.tensor(
+                    float(step),
+                    dtype=torch.float32,
+                    device=_step_device(optimizer, param.device),
+                )
+            }
+            for field in ("exp_avg", "exp_avg_sq"):
+                buf = torch.zeros_like(param, dtype=torch.float32)
+                _slice_to_rank(name, buf, rank).copy_(
+                    raw_entry[field].to(device=param.device, dtype=torch.float32)
+                )
+                restored[field] = buf
+            if is_master_adam:
+                master_buf = torch.zeros_like(param, dtype=torch.float32)
+                master_src = raw_entry.get("master", val_dev)
+                _slice_to_rank(name, master_buf, rank).copy_(
+                    master_src.to(device=param.device, dtype=torch.float32)
+                )
+                restored["master"] = master_buf
+            staged_opt[param] = restored
     return staged_weights, staged_opt, step
 
 
@@ -607,6 +635,7 @@ def load_universal_checkpoint(
     train_unembed: bool,
     restore_optimizer: bool,
     command_group: dist.ProcessGroup | None = None,
+    expected_step: int | None = None,
 ) -> int:
     """Atomically stage and agree across all ranks, then commit HF PEFT or Miles v0.2.0 DCP."""
     staged_weights: list[tuple[str, nn.Parameter, torch.Tensor]] = []
@@ -622,6 +651,10 @@ def load_universal_checkpoint(
             rank=rank,
             restore_optimizer=restore_optimizer,
         )
+        if restore_optimizer and expected_step is not None and step != expected_step:
+            raise ValueError(
+                f"Optimizer step {step} does not match checkpoint metadata ({expected_step})"
+            )
     except Exception as exc:
         local_error = f"{type(exc).__name__}: {exc}"
 

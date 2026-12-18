@@ -414,3 +414,80 @@ def test_load_universal_checkpoint_reads_miles_dcp_and_cross_max_rank(
     assert miles_step == 7
     assert torch.equal(gdn_model.q_a[:4], src_model.q_a)
     assert torch.equal(gdn_model.gdn_b, torch.zeros_like(gdn_model.gdn_b))
+
+
+@pytest.mark.parametrize(
+    "damage, message",
+    [
+        ("step", "missing optimizer step"),
+        ("negative", "Invalid checkpoint optimizer step"),
+        ("metadata", "does not match checkpoint metadata"),
+        ("all", "Incomplete Adam optimizer state"),
+        ("one", "Incomplete Adam optimizer state"),
+        ("pair", "Incomplete Adam optimizer state"),
+    ],
+)
+def test_invalid_optimizer_restore_preserves_live_state(
+    tmp_path: Path, damage: str, message: str
+) -> None:
+    torch = pytest.importorskip("torch")
+    from safetensors.torch import load_file, save_file
+
+    from spindle.backends.loom_hf_checkpoint import (
+        load_universal_checkpoint,
+        stage_hf_peft_snapshot,
+    )
+
+    model = torch.nn.Linear(2, 2, bias=False)
+    opt = torch.optim.AdamW(model.parameters())
+    model(torch.ones(1, 2)).sum().backward()
+    opt.step()
+    named = {"q_proj.lora_A.weight": model.weight}
+    writer = stage_hf_peft_snapshot(
+        model,
+        opt,
+        named_params=named,
+        base_model="tiny",
+        rank=2,
+        qk_dim=None,
+        v_dim=None,
+    )
+    assert writer is not None
+    writer(tmp_path)
+    path = tmp_path / "optimizer.safetensors"
+    state = load_file(path)
+    if damage == "step":
+        del state["step"]
+    elif damage == "negative":
+        state["step"] = torch.tensor(-1)
+    elif damage == "metadata":
+        state["step"] = torch.tensor(0)
+    elif damage == "all":
+        state = {"step": state["step"]}
+    elif damage == "one":
+        del state["base_model.model.q_proj.lora_A.weight.exp_avg"]
+    elif damage == "pair":
+        state = {
+            "step": state["step"],
+            "base_model.model.q_proj.lora_A.weight.master": model.weight.detach(),
+        }
+    save_file(state, path)
+    with torch.no_grad():
+        model.weight.fill_(123)
+    before = opt.state[model.weight]
+    with pytest.raises(ValueError, match=message):
+        load_universal_checkpoint(
+            model,
+            opt,
+            named_params=named,
+            path=tmp_path,
+            slot=0,
+            rank=2,
+            train_attn=True,
+            train_mlp=False,
+            train_unembed=False,
+            restore_optimizer=True,
+            expected_step=1,
+        )
+    assert torch.all(model.weight == 123)
+    assert opt.state[model.weight] is before

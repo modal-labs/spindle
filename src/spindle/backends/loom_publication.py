@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import multiprocessing as mp
 import os
 import shutil
 import tempfile
 import threading
 from collections.abc import Callable, Mapping
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, Protocol, cast
@@ -251,6 +253,11 @@ class LoomSnapshots:
         self._capture_lock = threading.Lock()
         self.checkpoints: dict[str, tuple[Callable[[Path], None], Path]] = {}
         self.samplers: dict[str, CapturedLoomSamplerSnapshot] = {}
+        self._checkpoint_pool = (
+            ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn"))
+            if self.writer
+            else None
+        )
         self._sampler_publisher = SubprocessSamplerPublisher(
             max_workers=max(1, min(4, int(sampler_persistence_concurrency))),
             commit_fn=bulletin_volume.commit if bulletin_volume is not None else None,
@@ -337,7 +344,8 @@ class LoomSnapshots:
             return
 
         def write_all(staged: Path) -> None:
-            write_peft(staged)
+            assert self._checkpoint_pool is not None
+            self._checkpoint_pool.submit(write_peft, staged).result()
             (staged / "metadata.json").write_text(
                 json.dumps(metadata, sort_keys=True, indent=2) + "\n",
                 encoding="utf-8",
@@ -367,14 +375,14 @@ class LoomSnapshots:
         lora_config: LoraConfig,
         restore_optimizer: bool = False,
     ) -> int:
-        def prepare_load() -> tuple[bool, int]:
+        def prepare_load() -> tuple[bool, int | None]:
             path = Path(uri)
             _refresh_checkpoint(self.checkpoint_dir, path, self.volume)
             meta_file = path / "metadata.json"
-            step = 0
+            step = None
             if meta_file.is_file():
                 metadata = json.loads(meta_file.read_text(encoding="utf-8"))
-                step = validate_checkpoint_metadata(
+                validated_step = validate_checkpoint_metadata(
                     metadata,
                     base_model=self.base_model,
                     revision=self.revision,
@@ -385,6 +393,8 @@ class LoomSnapshots:
                     uses_shared_outer_expert_loras=self.uses_shared_outer_expert_loras,
                     is_writer=self.writer,
                 )
+                if "optimizer_step" in metadata:
+                    step = validated_step
             elif restore_optimizer:
                 raise ValueError(
                     "restoring optimizer state requires checkpoint metadata.json"
@@ -398,7 +408,7 @@ class LoomSnapshots:
             self.volume.reload()
         if is_legacy_native:
             self.trainer.load_adapter(uri, slot=slot, optimizer_state=restore_optimizer)
-            return meta_step
+            return meta_step or 0
 
         restored_step = load_universal_checkpoint(
             self.trainer.model,
@@ -412,8 +422,9 @@ class LoomSnapshots:
             train_unembed=lora_config.train_unembed,
             restore_optimizer=restore_optimizer,
             command_group=self.group,
+            expected_step=meta_step,
         )
-        return restored_step if restore_optimizer and restored_step else meta_step
+        return restored_step if restore_optimizer else 0
 
     def capture_sampler_snapshot(
         self,
@@ -456,6 +467,8 @@ class LoomSnapshots:
 
     def close(self) -> None:
         self._sampler_publisher.close()
+        if self._checkpoint_pool is not None:
+            self._checkpoint_pool.shutdown(wait=True, cancel_futures=True)
         with self._capture_lock:
             self.checkpoints.clear()
             self.samplers.clear()
