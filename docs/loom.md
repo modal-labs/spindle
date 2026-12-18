@@ -80,7 +80,7 @@ Set `backend = "loom"` and `parameterization = "lora"` in a [deployment config](
 - All trainer GPUs on one node form a context-parallel group. Spindle sets the slot count from `trainer_max_clients_per_instance`.
 - Set `loom_cfg.max_lora_rank` for adapter capacity. Each Tinker client can select attention, MLP and output head training independently. At least one must be enabled.
 - `loom_cfg.microbatch_tokens` counts tokens across the group, including padding. It must fit the longest document. With multiple GPUs it must be a multiple of twice the GPU count. `loom_cfg.head_chunk_size` limits how many positions the output head scores at once.
-- `loom_cfg.ep` and `loom_cfg.fsdp` control expert and parameter sharding. Both divide the trainer GPU count. GPT-OSS uses MXFP4 experts.
+- `loom_cfg.ep` and `loom_cfg.fsdp` control expert and parameter sharding. Both must divide the trainer GPU count. FSDP defaults to 1. The two-GPU Qwen recipes set it to 2. GPT-OSS uses MXFP4 experts.
 - Keep checkpoint and sampler persistence concurrency at one. Capture gathers a detached copy on the trainer before storage and publication proceed in the background.
 
 Loom accepts cross-entropy and the importance sampling, PPO, CISPO, DRO and DPPO policy losses. [Multiple targets per position](multi-lora.md#multiple-target-tokens-per-position) are supported. Stability capture and replay, multi-node training and full fine-tuning are unavailable on this backend.

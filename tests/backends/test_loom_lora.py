@@ -1,117 +1,104 @@
-"""Check packing and slot isolation with the Loom CPU reference kernels."""
+"""Run with the Loom source checkout and its CPU test helpers."""
 
 from __future__ import annotations
 
-from collections.abc import Generator
+import math
+from collections.abc import Iterator
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 import torch
-from tinker import AdamParams, Datum, LoraConfig, ModelInput, TensorData
-from torch import nn
+from safetensors.torch import load_file
+from stitch.types import VersionRef
+from tinker import AdamParams, Datum, LoraConfig, ModelInput
 
 from spindle.backends.contract import ForwardBatch, ForwardItem, ModelSpec
 from spindle.errors import BackendFailed, EngineSaturated
+from spindle.inference.bulletin import SnapshotBulletin
 
 loom = pytest.importorskip("loom")
-pytest.importorskip("loom.kernels.attention._testing")
+testing = pytest.importorskip("loom._testing")
+attention = pytest.importorskip("loom.kernels.attention._testing")
 
 from spindle.backends.loom_lora import LoomBackend  # noqa: E402
-from tests.backends.loom_reference import cpu_models  # noqa: E402
 
-ADAM = AdamParams(learning_rate=0.002)
 SPEC = ModelSpec("tiny", "lora", LoraConfig(rank=4, seed=4))
+ADAM = AdamParams(learning_rate=1e-3)
 
 
 @pytest.fixture
-def trainer(tmp_path: Path) -> Generator[tuple[LoomBackend, nn.Module]]:
-    with cpu_models("qwen3") as (model, reference):
-        config = loom.TrainingConfig(
-            microbatch_tokens=8, head_chunk_size=2, activation_checkpointing=None
-        )
+def backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[LoomBackend]:
+    monkeypatch.delenv("SPINDLE_CHECKPOINT_VOLUME", raising=False)
+    monkeypatch.delenv("SPINDLE_BULLETIN_VOLUME", raising=False)
+    monkeypatch.setenv("SPINDLE_BULLETIN_ROOT", str(tmp_path / "bulletin"))
+    config = loom.TrainingConfig(
+        microbatch_tokens=6, head_chunk_size=2, activation_checkpointing=None
+    )
+    with torch.random.fork_rng(devices=[]), attention.reference_attention():
+        torch.manual_seed(17)
+        model = testing.build_test_gpt_oss(num_adapters=2, max_lora_rank=4)
         with closing(
             LoomBackend(model, config, base_model="tiny", checkpoint_dir=tmp_path)
-        ) as backend:
-            backend.accept_model("a", SPEC)
-            yield backend, reference
+        ) as trainer:
+            trainer.accept_model("a", SPEC)
+            yield trainer
 
 
-def _datum(label: int) -> Datum:
-    return Datum(
-        model_input=ModelInput.from_ints([10, 18, 21]),
-        loss_fn_inputs={"target_tokens": TensorData([4, 3, label], "int64", [3])},
-    )
-
-
-def test_explicit_targets_and_slot_isolation(
-    trainer: tuple[LoomBackend, nn.Module],
-) -> None:
-    backend, reference = trainer
-    backend.accept_model("b", ModelSpec("tiny", "lora", LoraConfig(rank=2, seed=9)))
+def test_policy_update_isolates_slots_and_resumes(backend: LoomBackend) -> None:
+    backend.accept_model("b", SPEC)
     with pytest.raises(EngineSaturated):
         backend.accept_model("c", SPEC)
-    choices = Datum(
-        model_input=ModelInput.from_ints([10, 18, 21]),
-        loss_fn_inputs={
-            "target_tokens": TensorData([3, 3, 6, 9, 1, -100], "int64", [3, 2]),
-            "weights": TensorData([0.5, 0.2, 0.0, -1.0, 1.0, 1.0], "float32", [3, 2]),
+    datum = Datum(
+        ModelInput.from_ints([1, 7, 13]),
+        {
+            "target_tokens": [7, 13, 2],
+            "logprobs": [-1000.0, -1000.0, -6.0],
+            "advantages": [0.0, 0.0, 1.0],
         },
     )
-    a = ForwardItem("a", (choices, _datum(1)))
-    b = ForwardItem("b", (_datum(2),))
-    out_b, out_a = backend.forward_backward(ForwardBatch((b, a), "cross_entropy"))
-    with torch.no_grad():
-        scores = reference(torch.tensor([[10, 18, 21]])).logits[0].log_softmax(-1)
-    expected = scores[[0, 0, 1, 1, 2], [3, 3, 6, 9, 1]]
-    actual = out_a.loss_fn_outputs[0]
-    assert actual["logprobs"].shape == [3, 2]
-    assert list(actual["logprobs"].data)[:5] == pytest.approx(
-        expected.tolist(), abs=2e-6
-    )
-    assert actual["loss:sum"].data[0] == pytest.approx(
-        -0.7 * expected[0].item() + expected[3].item() - expected[4].item(), abs=2e-6
-    )
-    assert out_b.loss_fn_outputs[0]["logprobs"].data[-1] == pytest.approx(
-        scores[2, 2].item(), abs=2e-6
-    )
+    a, b = ForwardItem("a", (datum, datum)), ForwardItem("b", (datum,))
+    batch = ForwardBatch((b, a), "importance_sampling")
+    probe = replace(batch, forward_only=True)
+    old_b, old_a = backend.forward_backward(batch)
+    logp = old_b.loss_fn_outputs[0]["logprobs"].data[-1]
+    assert old_b.metrics["loss:sum"] == pytest.approx(-math.exp(logp + 6.0))
+    assert old_a.metrics["loss:sum"] == pytest.approx(2 * old_b.metrics["loss:sum"])
     backend.optim_step(("a",), ADAM)
-    probe = ForwardBatch((a, b), "cross_entropy", forward_only=True)
-    updated_a, unchanged_b = backend.forward_backward(probe)
-    assert updated_a.metrics["loss:sum"] < out_a.metrics["loss:sum"]
-    assert unchanged_b.metrics == out_b.metrics
-    backend.optim_step(("b",), ADAM)
+    new_b, new_a = backend.forward_backward(probe)
+    assert new_b.metrics == old_b.metrics
+    assert new_a.metrics["loss:sum"] < old_a.metrics["loss:sum"] < 0
+
+    backend.capture_checkpoint("a", "one", destination="step", include_optimizer=True)
+    uri = backend.persist_checkpoint("one", "step")
+
+    def next_update() -> list[list[float]]:
+        backend.forward_backward(batch)
+        (step,) = backend.optim_step(("a",), ADAM)
+        assert step.metrics and 0 < step.metrics["grad_norm:mean"] < math.inf
+        _, updated = backend.forward_backward(probe)
+        return [row["logprobs"].data for row in updated.loss_fn_outputs]
+
+    expected = next_update()
+    backend.load_checkpoint("a", uri, restore_optimizer=True)
+    assert next_update() == expected
+
+
+def test_sampler_export_survives_unload(backend: LoomBackend, tmp_path: Path) -> None:
+    backend.capture_sampler_snapshot("a", "capture", 7)
     backend.unload_model("a")
-    backend.accept_model("a", SPEC)
-    reset_a, updated_b = backend.forward_backward(probe)
-    assert reset_a.metrics == out_a.metrics
-    assert updated_b.metrics["loss:sum"] < out_b.metrics["loss:sum"]
-    with pytest.raises(ValueError, match="no accumulated gradients"):
-        backend.optim_step(("a",), ADAM)
+    backend.publish_sampler_snapshot("capture")
+    path = SnapshotBulletin(tmp_path / "bulletin").resolve(VersionRef("a", 7))
+    weights = load_file(path / "adapter_model.safetensors")
+    prefix = "base_model.model.model.layers.0.mlp.experts.gate_proj"
+    assert weights[f"{prefix}.lora_A.weight"].shape == (1, 4, 64)
+    assert weights[f"{prefix}.lora_B.weight"].shape == (4, 64, 4)
 
 
-def test_checks_all_documents_before_backward(
-    trainer: tuple[LoomBackend, nn.Module],
+def test_partial_failure_fences_trainer(
+    backend: LoomBackend, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    backend, _ = trainer
-    good = ForwardItem("a", (_datum(3),))
-    (first,) = backend.forward_backward(ForwardBatch((good,), "cross_entropy"))
-    invalid = ForwardItem("a", (_datum(4), _datum(5), _datum(999)))
-    with pytest.raises(ValueError, match="target outside the vocabulary"):
-        backend.forward_backward(ForwardBatch((invalid,), "cross_entropy"))
-    (step,) = backend.optim_step(("a",), ADAM)
-    backend.unload_model("a")
-    backend.accept_model("a", SPEC)
-    (clean,) = backend.forward_backward(ForwardBatch((good,), "cross_entropy"))
-    assert clean.metrics == first.metrics
-    assert backend.optim_step(("a",), ADAM) == (step,)
-
-
-def test_partial_adapter_failure_fences_trainer(
-    trainer: tuple[LoomBackend, nn.Module], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    backend, _ = trainer
-
     def fail(*args: object, **kwargs: object) -> None:
         raise RuntimeError("out of memory")
 

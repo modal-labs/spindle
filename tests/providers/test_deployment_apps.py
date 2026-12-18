@@ -19,6 +19,7 @@ import pytest
 import spindle
 import spindle.backends.deployment as backend
 from spindle.deployments import DeploymentConfig, config_path, load
+from spindle.engines import qwen3_5_4b_full_64k
 from spindle.providers.local import InMemoryKeyValueStore
 from tests.support import RoutedTestStore
 from spindle.providers.modal import (
@@ -37,9 +38,11 @@ from spindle.providers.modal import (
     miles_qwen4_image,
     qwen4_image,
     rollout_image,
+    scoped,
 )
 from spindle.providers.modal.fft_pool import FFTPoolSpec
 from spindle.providers.modal.lora_pool import LoraPoolSpec
+from spindle.run import Pool as ScopedPool
 
 LINUX_ENV_VALUE_LIMIT = 131_072
 
@@ -75,6 +78,29 @@ def builders(monkeypatch):
     monkeypatch.setattr(modal, "App", App)
     monkeypatch.setattr(modal, "enter", lambda: lambda fn: fn)
     monkeypatch.setattr(modal, "exit", lambda: lambda fn: fn)
+
+
+@pytest.mark.usefixtures("builders")
+def test_scoped_gpu_workers_import_from_their_images() -> None:
+    app, *_ = scoped.build_app(
+        qwen3_5_4b_full_64k(),
+        "test",
+        "registry",
+        "key",
+        1,
+        ScopedPool(),
+        ScopedPool(),
+        "checkpoints",
+        modal.Secret.from_dict({}),
+    )
+    for settings, worker in (app.functions["trainer"], *app.servers.values()):
+        assert not settings.get("serialized")
+        module = importlib.import_module(worker.__module__)
+        assert getattr(module, worker.__qualname__) is worker
+    for name, slot, version in [("base_sampler", None, 0), ("latest_sampler", 0, None)]:
+        env = app.servers[name][0]["env"]
+        sampler = json.loads(env["SPINDLE_SCOPED_SAMPLER"])
+        assert (sampler["slot"], sampler["version"]) == (slot, version)
 
 
 @pytest.mark.parametrize(

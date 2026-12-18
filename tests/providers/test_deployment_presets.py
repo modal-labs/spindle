@@ -28,10 +28,17 @@ def test_all_packaged_recipes_validate_offline(path):
             assert resolved.inference_settings["max_running_requests"] > 0
             assert resolved.inference_settings["max_queued_requests"] > 0
         if spec.backend == "loom":
+            trainer = resolved.trainer_settings["loom"]
+            assert trainer["weights_revision"] in resolved.asset_path
+            assert (
+                trainer["max_lora_rank"] == resolved.inference_settings["max_lora_rank"]
+            )
             expected = {"q_proj", "k_proj", "v_proj", "o_proj", "down_proj", "lm_head"}
             if spec.model.startswith("openai/gpt-oss-"):
+                assert (trainer["cp"], trainer["ep"], trainer["fsdp"]) == (2, 2, 1)
                 expected.add("gate_up_proj")
             else:
+                assert trainer["fsdp"] == (1 if spec.model == "Qwen/Qwen3-4B" else 2)
                 expected.update(("gate_proj", "up_proj"))
             if spec.model.startswith("Qwen/Qwen3.5-"):
                 expected.update(("in_proj_qkvz", "in_proj_ba", "out_proj"))

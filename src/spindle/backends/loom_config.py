@@ -127,7 +127,6 @@ class LoomBackendConfig(BaseModel):
             },
         )
         settings.setdefault("ep", cp if _MODELS[repo].experts else 1)
-        settings.setdefault("fsdp", cp)
         settings.setdefault("microbatch_tokens", max(2, recipe.max_context_length))
         return cls(
             preset=repo.split("/")[1].lower(),

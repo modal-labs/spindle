@@ -11,8 +11,3 @@ class LoomLora32k(BaseConfig):
     trainer_max_clients_per_instance = 2
     inference_gpu = "B200"
     inference_memory_mib = 65536
-
-
-class GptOssLora32k(LoomLora32k):
-    loom_cfg = {"fsdp": 1}
-    inference_gpu = "H200"

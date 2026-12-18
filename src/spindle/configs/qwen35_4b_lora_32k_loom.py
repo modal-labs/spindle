@@ -6,6 +6,7 @@ class Config(LoomLora32k):
     trainer_image = "loom-v0.1.0"
     inference_image = "sglang-v0.5.23-6ce41f3"
     model = "Qwen/Qwen3.5-4B"
+    loom_cfg = {"fsdp": 2}
 
 
 config = Config()
