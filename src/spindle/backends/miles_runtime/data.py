@@ -324,6 +324,8 @@ def _tensor_values(tensor) -> np.ndarray:
     if crow is None:
         return np.asarray(tensor.to_numpy()).reshape(-1)
     values = np.asarray(raw_values(tensor))
+    if values.dtype.kind in "iu":
+        values = values.astype(np.int64, copy=False)
     shape = list(tensor.shape or [])
     columns = tensor.sparse_col_indices
     rows, width = (1, shape[0]) if len(shape) == 1 else (shape + [None, None])[:2]

@@ -6,7 +6,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ### Changed
 
-- Training requests and their logprob results stay as arrays between the API server and the trainer instead of being converted to Python lists, so requests with large tensors spend less time outside the GPU.
+- Training requests with large tensors, such as distillation targets with many candidates per token, reach the trainer and return their logprobs faster.
 
 ## 0.1.16 - 2026-12-17
 

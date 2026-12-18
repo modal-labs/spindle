@@ -4,6 +4,7 @@ import struct
 
 import numpy as np
 import pytest
+import tinker
 from tinker import types
 from tinker.types._pydantic_types.datum import Datum as DatumModel
 
@@ -16,6 +17,7 @@ from tinker.proto.request_conv import forward_backward_request_to_proto
 from spindle.engine import Engine
 from spindle.engine.api import Command, OperationKind
 from spindle.engine.ingress import decode_forward_backward
+from spindle.engine.spmd import _serialize_forward_output
 from spindle.engine.operations import (
     parse_operation_payload,
     serialize_operation_payload,
@@ -322,19 +324,24 @@ def test_compact_integer_transport_uses_int16_for_routes_without_list_materializ
     assert re_decoded.data[0].loss_fn_inputs["routed_experts"].data[0] == 77
 
 
-def test_json_fallback_results_keep_array_values():
-    result = {
-        "loss_fn_output_type": "ArrayRecord",
-        "loss_fn_outputs": [
+def test_results_with_integer_metrics_keep_array_values():
+    output = tinker.ForwardBackwardOutput(
+        loss_fn_output_type="ArrayRecord",
+        loss_fn_outputs=[
             {
-                "logprobs": {
-                    "data": np.array([-1.5, -0.25], dtype=np.float32),
-                    "dtype": "float32",
-                    "shape": [2],
-                }
+                "logprobs": tinker.TensorData(
+                    data=np.array([[-1.5, -0.25]], dtype=np.float32),
+                    dtype="float32",
+                    shape=[1, 2],
+                )
             }
         ],
-        "metrics": {"tokens:sum": 2},
+        metrics={"tokens:sum": 2},
+    )
+    body = encode_results((_serialize_forward_output(output),))
+    (decoded,), _ = decode_results(body)
+    assert decoded["loss_fn_outputs"][0]["logprobs"] == {
+        "data": [-1.5, -0.25],
+        "dtype": "float32",
+        "shape": [1, 2],
     }
-    (decoded,), _ = decode_results(encode_results((result,)))
-    assert decoded["loss_fn_outputs"][0]["logprobs"]["data"] == [-1.5, -0.25]

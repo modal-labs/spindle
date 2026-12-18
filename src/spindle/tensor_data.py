@@ -56,6 +56,10 @@ class ArrayTensorData(TensorData):
             arr = self.__dict__.get("_array")
             self.__dict__["data"] = arr.tolist() if arr is not None else []
             object.__setattr__(self, "_array", None)
+        for indices in ("sparse_crow_indices", "sparse_col_indices"):
+            value = self.__dict__.get(indices)
+            if isinstance(value, np.ndarray):
+                self.__dict__[indices] = value.tolist()
         return handler(self)
 
     def to_numpy_compact(self) -> np.ndarray:

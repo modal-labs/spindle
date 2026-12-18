@@ -86,7 +86,13 @@ def create_backend_app(
                 content["telemetry"] = measurements.as_dict()
             encode_started = time.perf_counter()
             response = Response(
-                json.dumps(content, allow_nan=False, default=json_default),
+                json.dumps(
+                    content,
+                    allow_nan=False,
+                    default=json_default,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ).encode(),
                 status_code=status,
                 media_type="application/json",
             )
