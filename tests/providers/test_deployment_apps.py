@@ -703,7 +703,7 @@ UNUSED_IMAGE_WHITELIST = {
     # DeepSeek-V4.1-Flash DSPARK sampler image before the draft metadata fix.
     "sglang-v0.5.23-3db151a",
     # Text-only Qwen3.5 checkpoints, configured by users (docs/deployment-configs.md).
-    "miles-v0.2.0-1a893af",
+    "miles-v0.2.0-9231c96",
     "sglang-v0.5.23-6ce41f3",
 }
 

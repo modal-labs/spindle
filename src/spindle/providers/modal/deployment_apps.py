@@ -119,7 +119,7 @@ TRAINER_IMAGES = {
     # https://github.com/modal-projects/miles/pull/59 Skip multi-LoRA slots without tokens (on top of #50 and #53)
     "miles-v0.2.0-9e5c16c": miles_v020_image.image_04_9e5c16c,
     # https://github.com/modal-projects/miles/pull/75 Train text-only Qwen3.5 checkpoints, and Bridge models in bf16 when the checkpoint was saved in fp32
-    "miles-v0.2.0-1a893af": miles_v020_image.image_05_1a893af,
+    "miles-v0.2.0-9231c96": miles_v020_image.image_05_9231c96,
     # Upstream NVIDIA/Megatron-LM commit; no Spindle fork
     "megatron-2d1fa8d": megatron_image,
     "megatron-2d1fa8d-fla06": megatron_fla_image,
