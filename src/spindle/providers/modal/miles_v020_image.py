@@ -49,3 +49,6 @@ image_03_e814245 = image_at("e8142459617f8220825ddbacf054b8b17cabdd82")
 
 # Skips multi-LoRA slots without tokens (#59), after GLM/Nemotron Omni adapters (#50) and shared prefixes (#53).
 image_04_9e5c16c = image_at("9e5c16cc0a978982a0ff369b3ffcce51cdaa8f63")
+
+# Text-only Qwen3.5 checkpoints and Bridge models trained in the args precision (#75).
+image_05_1a893af = image_at("1a893af6e96fc9a2bb0190a3c2c9e10fe8c10e48")
