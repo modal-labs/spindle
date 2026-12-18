@@ -4,6 +4,7 @@ import logging
 from collections.abc import Mapping
 from typing import Any
 
+import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from tinker import AdamParams, LoraConfig
 from tinker.types._pydantic_types.datum import Datum as DatumModel
@@ -263,6 +264,10 @@ def _reject_non_adam_params(raw: Mapping[str, Any]) -> None:
             )
 
 
+def _as_list(values: list[int] | np.ndarray | None) -> list[int] | None:
+    return values.tolist() if isinstance(values, np.ndarray) else values
+
+
 def serialize_operation_payload(payload: OperationPayload) -> dict[str, Any]:
     if isinstance(payload, ForwardBackwardInput):
         dumped = ForwardBackwardInputModel.model_construct(
@@ -274,8 +279,8 @@ def serialize_operation_payload(payload: OperationPayload) -> dict[str, Any]:
                             data=tensor.data,
                             dtype=tensor.dtype,
                             shape=tensor.shape,
-                            sparse_crow_indices=tensor.sparse_crow_indices,
-                            sparse_col_indices=tensor.sparse_col_indices,
+                            sparse_crow_indices=_as_list(tensor.sparse_crow_indices),
+                            sparse_col_indices=_as_list(tensor.sparse_col_indices),
                         )
                         for key, tensor in datum.loss_fn_inputs.items()
                     },

@@ -10,6 +10,7 @@ from tinker.types.forward_backward_input import ForwardBackwardInput
 from tinker.types.provenance_spans import PromptProvenanceSpan, SampledProvenanceSpan
 
 from spindle.proto import tinker_public_pb2
+from spindle.tensor_data import ArrayTensorData
 
 from .api import OperationKind
 from .operations import DatumWithProvenance, OperationPayload, parse_operation_payload
@@ -188,22 +189,24 @@ def _decode_proto_tensor(value) -> TensorData:
     shape = list(value.shape) or None
     if value.WhichOneof("encoding") == "sparse_csr":
         sparse = value.sparse_csr
-        return TensorData(
-            data=_decode_values(sparse.values, item_format),
-            dtype=dtype,  # ty: ignore[invalid-argument-type]
+        return ArrayTensorData.from_array(
+            _decode_array(sparse.values, item_format),
+            dtype=dtype,
             shape=shape,
-            sparse_crow_indices=_decode_values(sparse.crow_indices, "q"),
-            sparse_col_indices=_decode_values(sparse.col_indices, "q"),
+            sparse_crow_indices=_decode_array(sparse.crow_indices, "q"),
+            sparse_col_indices=_decode_array(sparse.col_indices, "q"),
         )
-    return TensorData(
-        data=_decode_values(value.dense, item_format),
-        dtype=dtype,  # ty: ignore[invalid-argument-type]
-        shape=shape,
+    return ArrayTensorData.from_array(
+        _decode_array(value.dense, item_format), dtype=dtype, shape=shape
     )
 
 
-def _decode_values(raw: bytes, item_format: str) -> list[int | float]:
+def _decode_array(raw: bytes, item_format: str) -> np.ndarray:
     dtype = np.dtype(f"<{item_format}")
     if len(raw) % dtype.itemsize:
         raise ValueError("protobuf tensor data has invalid byte length")
-    return np.frombuffer(raw, dtype=dtype).tolist()
+    return np.frombuffer(raw, dtype=dtype).copy()
+
+
+def _decode_values(raw: bytes, item_format: str) -> list[int | float]:
+    return _decode_array(raw, item_format).tolist()

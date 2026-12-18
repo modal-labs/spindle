@@ -4,6 +4,10 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ## Unreleased
 
+### Changed
+
+- Training requests and their logprob results stay as arrays between the API server and the trainer instead of being converted to Python lists, so requests with large tensors spend less time outside the GPU.
+
 ## 0.1.16 - 2026-12-17
 
 This release adds images for text-only Qwen3.5 checkpoints.

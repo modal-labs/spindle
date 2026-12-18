@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+import tinker
 from pydantic import SerializerFunctionWrapHandler, model_serializer
 from tinker.types._pydantic_types.tensor_data import TensorData
 
@@ -24,8 +25,8 @@ class ArrayTensorData(TensorData):
         *,
         dtype: str,
         shape: list[int] | None = None,
-        sparse_crow_indices: list[int] | None = None,
-        sparse_col_indices: list[int] | None = None,
+        sparse_crow_indices: list[int] | np.ndarray | None = None,
+        sparse_col_indices: list[int] | np.ndarray | None = None,
     ) -> ArrayTensorData:
         flat = np.ascontiguousarray(values).reshape(-1)
         instance = cls.model_construct(
@@ -83,3 +84,21 @@ class ArrayTensorData(TensorData):
         import torch
 
         return torch.from_numpy(np.ascontiguousarray(self.to_numpy()))
+
+
+def raw_values(
+    tensor: TensorData | tinker.TensorData,
+) -> np.ndarray | list[int] | list[float]:
+    """Return a tensor's flat values without building a Python list when it holds an array."""
+    state = getattr(tensor, "__dict__", {})
+    if "data" not in state and state.get("_array") is not None:
+        return state["_array"]
+    if state.get("_numpy") is not None:
+        return state["_numpy"].reshape(-1)
+    return tensor.data
+
+
+def json_default(value: object) -> object:
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    raise TypeError(f"{type(value).__name__} is not JSON serializable")

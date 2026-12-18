@@ -19,7 +19,7 @@ from tinker.types.forward_backward_input import ForwardBackwardInput
 
 from spindle.encoding import canonical_json
 from spindle.proto.responses import EncodedResult, encode_forward_backward_exact
-from spindle.tensor_data import ArrayTensorData
+from spindle.tensor_data import ArrayTensorData, json_default, raw_values
 
 from .api import BATCHED_OPERATIONS, Command, OperationKind
 
@@ -30,15 +30,6 @@ _SIZE = struct.Struct("<Q")
 _SUPPORTED_ARRAY_DTYPES = frozenset({"<i2", "<i4", "<i8", "<f8"})
 _INT16_MIN, _INT16_MAX = -32768, 32767
 _INT32_MIN, _INT32_MAX = -(2**31), 2**31 - 1
-
-
-def _tensor_raw_values(tensor) -> object:
-    state = getattr(tensor, "__dict__", {})
-    if "data" not in state and state.get("_array") is not None:
-        return state["_array"]
-    if state.get("_numpy") is not None:
-        return state["_numpy"]
-    return tensor.data
 
 
 def _compact_int_dtype(packed: np.ndarray) -> str:
@@ -130,7 +121,7 @@ def encode_payload(payload: ForwardBackwardInput) -> bytes:
             if tensor.dtype not in {"int64", "float32"}:
                 raise ValueError(f"unsupported training dtype: {tensor.dtype}")
             inputs[name] = {
-                "data": array(_tensor_raw_values(tensor)),
+                "data": array(raw_values(tensor)),
                 "dtype": tensor.dtype,
                 "shape": tensor.shape,
                 "sparse_crow_indices": None
@@ -195,8 +186,8 @@ def decode_payload(body: bytes | memoryview) -> ForwardBackwardInput:
                 raw,
                 dtype=tensor["dtype"],
                 shape=tensor["shape"],
-                sparse_crow_indices=array(tensor["sparse_crow_indices"]),
-                sparse_col_indices=array(tensor["sparse_col_indices"]),
+                sparse_crow_indices=raw_array(tensor["sparse_crow_indices"]),
+                sparse_col_indices=raw_array(tensor["sparse_col_indices"]),
             )
         data.append(
             Datum.model_construct(model_input=model_input, loss_fn_inputs=inputs)
@@ -251,7 +242,9 @@ def encode_results(results: tuple[object, ...], telemetry: dict | None = None) -
         encoded = encode_forward_backward_exact(result)
         if encoded is None:
             kinds.append("json")
-            bodies.append(json.dumps(result, allow_nan=False).encode())
+            bodies.append(
+                json.dumps(result, allow_nan=False, default=json_default).encode()
+            )
         else:
             kinds.append("protobuf")
             bodies.append(encoded.body)

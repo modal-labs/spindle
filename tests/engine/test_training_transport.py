@@ -24,8 +24,10 @@ from spindle.engine.training_transport import (
     ArrayTensorData,
     decode_batch,
     decode_payload,
+    decode_results,
     encode_batch,
     encode_payload,
+    encode_results,
 )
 from spindle.errors import SequenceConflict
 from tests.support import EchoExecutor
@@ -256,8 +258,10 @@ def test_binary_matches_previous_json_backend_path(seed):
             result = after.loss_fn_inputs[name]
             assert tensor.dtype == result.dtype
             assert tensor.shape == result.shape
-            assert tensor.sparse_crow_indices == result.sparse_crow_indices
-            assert tensor.sparse_col_indices == result.sparse_col_indices
+            for indices in ("sparse_crow_indices", "sparse_col_indices"):
+                expected, decoded = getattr(tensor, indices), getattr(result, indices)
+                assert (decoded is None) == (expected is None)
+                assert decoded is None or decoded.tolist() == expected
             assert len(tensor.data) == len(result.data)
             for x, y in zip(tensor.data, result.data, strict=True):
                 assert type(x) is type(y)
@@ -316,3 +320,21 @@ def test_compact_integer_transport_uses_int16_for_routes_without_list_materializ
     assert int(tensor.to_numpy().reshape(-1)[0]) == 77
     re_decoded = decode_payload(encode_payload(decoded))
     assert re_decoded.data[0].loss_fn_inputs["routed_experts"].data[0] == 77
+
+
+def test_json_fallback_results_keep_array_values():
+    result = {
+        "loss_fn_output_type": "ArrayRecord",
+        "loss_fn_outputs": [
+            {
+                "logprobs": {
+                    "data": np.array([-1.5, -0.25], dtype=np.float32),
+                    "dtype": "float32",
+                    "shape": [2],
+                }
+            }
+        ],
+        "metrics": {"tokens:sum": 2},
+    }
+    (decoded,), _ = decode_results(encode_results((result,)))
+    assert decoded["loss_fn_outputs"][0]["logprobs"]["data"] == [-1.5, -0.25]

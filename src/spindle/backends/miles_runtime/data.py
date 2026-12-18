@@ -14,6 +14,8 @@ from spindle.backends.score_centering import (
     validate_loss_config,
     validate_support,
 )
+from spindle.tensor_data import raw_values
+
 from .replay_data import replay_row
 
 SUPPORTED_LOSSES = (
@@ -321,7 +323,7 @@ def _tensor_values(tensor) -> np.ndarray:
     crow = tensor.sparse_crow_indices
     if crow is None:
         return np.asarray(tensor.to_numpy()).reshape(-1)
-    values = np.asarray(tensor.data)
+    values = np.asarray(raw_values(tensor))
     shape = list(tensor.shape or [])
     columns = tensor.sparse_col_indices
     rows, width = (1, shape[0]) if len(shape) == 1 else (shape + [None, None])[:2]
