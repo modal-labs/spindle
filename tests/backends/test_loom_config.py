@@ -101,7 +101,7 @@ def test_qwen35_08b_loom_deployment() -> None:
     trainer = deployment.trainer_settings["loom"]
     assert trainer["preset"] == "qwen3.5-0.8b"
     assert deployment.recipe.trainer_gpu == "B300"
-    assert trainer["cp"] == 4
+    assert trainer["cp"] == 2
     assert trainer["ep"] == trainer["fsdp"] == 1
     assert trainer["num_adapters"] == 8
     assert trainer["microbatch_tokens"] == 65536
