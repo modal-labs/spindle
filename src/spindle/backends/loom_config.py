@@ -13,8 +13,14 @@ from spindle.configuration import BaseConfig
 
 DEEPSEEK = "deepseek-v4.1-flash-1214"
 INKLING = "inkling-2-small"
+INKLING_REPO = "thinkingmachines/Inkling-2-Small"
 DEEPSEEK_ATTENTION = ("attn.wq_a", "attn.wkv", "attn.wq_b", "attn.wo_b")
 DEEPSEEK_SHARED = tuple(f"ffn.shared_experts.w{i}" for i in (1, 2, 3))
+
+
+def inkling_sampler_target(name: str) -> str:
+    # SGLang recognizes the fused projections by their parent attention path.
+    return "lm_head" if name == "unembed" else f"model.llm.layers.*.attn.{name}"
 
 
 def check_lora_request(config: LoraConfig, max_rank: int, preset: str | None) -> None:
@@ -44,9 +50,7 @@ _MODELS = {
     "deepseek-ai/DeepSeek-V4.1-Flash-1214": _Preset(
         "1589ebaad349c28fa53ee02584ff0b48c1728522", 1048576, 384
     ),
-    "thinkingmachines/Inkling-2-Small": _Preset(
-        "1df2d97d45210d94f781f42a6521392e5a539e46", 1048576, 384
-    ),
+    INKLING_REPO: _Preset("1df2d97d45210d94f781f42a6521392e5a539e46", 1048576, 384),
     "Qwen/Qwen4-35B-A3B": _Preset(
         "c93e56b88723044caa5fb44d752795e41f7a0cc8", 1048576, 256
     ),
@@ -197,20 +201,17 @@ class LoomBackendConfig(BaseModel):
         if self.preset == DEEPSEEK:
             return (*DEEPSEEK_ATTENTION, *DEEPSEEK_SHARED)
         if self.preset == INKLING:
-            # The sampler uses the parent path to recognize fused attention projections.
-            return (
-                *(
-                    f"model.llm.layers.*.attn.{name}"
-                    for name in (
-                        "wq_du",
-                        "wr_du",
-                        "gate_attn",
-                        "wk_dv",
-                        "wv_dv",
-                        "wo_ud",
-                    )
-                ),
-                "lm_head",
+            return tuple(
+                inkling_sampler_target(name)
+                for name in (
+                    "wq_du",
+                    "wr_du",
+                    "gate_attn",
+                    "wk_dv",
+                    "wv_dv",
+                    "wo_ud",
+                    "unembed",
+                )
             )
         attention = ("q_proj", "k_proj", "v_proj", "o_proj")
         if self.expert_weights == "mxfp4":

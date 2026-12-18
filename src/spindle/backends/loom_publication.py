@@ -22,6 +22,7 @@ from spindle.inference.bulletin import SnapshotBulletin
 from spindle.providers.modal.checkpoint_storage import RETIRING_PREFIX, STAGING_PREFIX
 
 from .contract import SamplerPublication
+from .loom_config import INKLING_REPO, inkling_sampler_target
 
 
 class _AdapterIO(Protocol):
@@ -34,8 +35,16 @@ class _AdapterIO(Protocol):
     ) -> None: ...
 
 
-def _prepare_sampler_files(directory: Path) -> None:
+def _prepare_sampler_files(directory: Path, base_model: str) -> None:
     """Loom already exports PEFT for dense adapters. Repackage routed factors for SGLang."""
+    if base_model == INKLING_REPO:
+        path = directory / "adapter_config.json"
+        config = json.loads(path.read_text())
+        config["target_modules"] = [
+            inkling_sampler_target(name) for name in config["target_modules"]
+        ]
+        path.write_text(json.dumps(config))
+        return
     config_file = directory / "loom_adapter_config.json"
     if not config_file.is_file():
         return
@@ -280,7 +289,7 @@ class LoomSnapshots:
             return
         path, ref = self.samplers.pop(capture_id)
         try:
-            _prepare_sampler_files(path)
+            _prepare_sampler_files(path, self.base_model)
             volume = _volume("SPINDLE_BULLETIN_VOLUME")
             bulletin = SnapshotBulletin(
                 os.environ["SPINDLE_BULLETIN_ROOT"],
