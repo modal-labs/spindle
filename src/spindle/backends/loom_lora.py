@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -56,6 +56,10 @@ class LoomBackend(Backend):
         command_group: dist.ProcessGroup | None = None,
         max_context_length: int | None = None,
         preset: str | None = None,
+        hf_checkpoint: str | None = None,
+        topology: Mapping[str, int] | None = None,
+        peft_target_modules: tuple[str, ...] = (),
+        uses_shared_outer_expert_loras: bool | None = None,
         sampler_persistence_concurrency: int = 1,
     ) -> None:
         if config.parallelism.dp != 1:
@@ -90,6 +94,11 @@ class LoomBackend(Backend):
                 base_model=base_model,
                 revision=revision,
                 command_group=command_group,
+                preset=preset,
+                hf_checkpoint=hf_checkpoint,
+                topology=topology,
+                peft_target_modules=peft_target_modules,
+                uses_shared_outer_expert_loras=uses_shared_outer_expert_loras,
                 sampler_persistence_concurrency=sampler_persistence_concurrency,
             )
             stack.callback(self.snapshots.close)
@@ -338,6 +347,19 @@ def build_executor() -> DistributedExecutor:
             command_group=command,
             max_context_length=spec.max_context_length,
             preset=spec.preset,
+            hf_checkpoint=spec.hf_checkpoint,
+            topology={
+                "world_size": world_size,
+                "data_parallel_size": layout.dp,
+                "tensor_model_parallel_size": 1,
+                "context_parallel_size": spec.cp,
+                "expert_model_parallel_size": spec.ep,
+                "expert_tensor_parallel_size": 1,
+                "pipeline_model_parallel_size": 1,
+                "fsdp_size": spec.fsdp,
+            },
+            peft_target_modules=spec.peft_target_modules,
+            uses_shared_outer_expert_loras=spec.uses_shared_outer_expert_loras,
             sampler_persistence_concurrency=sampler_concurrency,
         )
         resources.enter_context(backend.resources)

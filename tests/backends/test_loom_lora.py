@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Iterator
 from contextlib import closing
@@ -231,3 +232,56 @@ def test_score_centering_and_replay_losses_update_loom(
     (step,) = backend.optim_step(("a",), ADAM)
     assert step.metrics["update_successful:mean"] == 1.0
     assert step.metrics["grad_norm:mean"] > 0.0
+
+
+def test_universal_peft_checkpoint_restores_across_max_lora_rank(
+    backend: LoomBackend, tmp_path: Path
+) -> None:
+    testing = pytest.importorskip("loom._testing")
+    datum = Datum(
+        ModelInput.from_ints([1, 7, 13]),
+        {"target_tokens": [7, 13, 2], "weights": [1.0, 1.0, 1.0]},
+    )
+    batch = ForwardBatch((ForwardItem("a", (datum,)),), "cross_entropy")
+    backend.forward_backward(batch)
+    backend.optim_step(("a",), ADAM)
+    backend.capture_checkpoint("a", "snap", destination="step1", include_optimizer=True)
+    uri = backend.persist_checkpoint("snap", "step1")
+    assert (Path(uri) / "adapter_model.safetensors").is_file()
+    assert (Path(uri) / "optimizer.safetensors").is_file()
+    meta = json.loads((Path(uri) / "metadata.json").read_text())
+    assert meta["checkpoint_format"] == "hf_peft_lora_v1"
+
+    probe = replace(batch, forward_only=True)
+    (expected_before,) = backend.forward_backward(probe)
+    backend.forward_backward(batch)
+    backend.optim_step(("a",), ADAM)
+    (expected_after,) = backend.forward_backward(probe)
+
+    # Restore rank-4 checkpoint into a fresh trainer with larger max_lora_rank=8.
+    config = loom.TrainingConfig(
+        microbatch_tokens=6, head_chunk_size=2, activation_checkpointing=None
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(17)
+        larger = testing.build_test_gpt_oss(num_adapters=2, max_lora_rank=8)
+        with closing(
+            LoomBackend(
+                larger,
+                config,
+                base_model="tiny",
+                checkpoint_dir=tmp_path / "checkpoints",
+            )
+        ) as restored:
+            restored.accept_model("a", SPEC)
+            restored.load_checkpoint("a", uri, restore_optimizer=True)
+            (actual_before,) = restored.forward_backward(probe)
+            assert actual_before.loss_fn_outputs[0]["logprobs"].data == pytest.approx(
+                expected_before.loss_fn_outputs[0]["logprobs"].data
+            )
+            restored.forward_backward(batch)
+            restored.optim_step(("a",), ADAM)
+            (actual_after,) = restored.forward_backward(probe)
+            assert actual_after.loss_fn_outputs[0]["logprobs"].data == pytest.approx(
+                expected_after.loss_fn_outputs[0]["logprobs"].data
+            )

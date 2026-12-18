@@ -9,6 +9,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 - [Loom 0.2.0](docs/loom.md) is an opt-in LoRA backend for GPT-OSS, Qwen3, Qwen3.5, Qwen4, DeepSeek-V4.1-Flash-1214 and Inkling-2-Small. Select Loom in the deployment picker or deploy a recipe ending in `-loom`. Existing recipes and `spindle deploy --all` keep their current backends.
 - Loom supports score centering and replay losses with sampling masks and probabilities.
 - Loom can publish sampler snapshots in parallel.
+- Loom saves Hugging Face PEFT checkpoints and restores compatible Miles v0.2.0 DCP checkpoints.
 - You can install Spindle, deploy models and use scoped runs with Python 3.13. Python 3.12 remains supported. GPU workers import the Spindle source under the Python version bundled in their image.
 
 ## 0.1.16 - 2026-12-17
