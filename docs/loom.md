@@ -10,7 +10,7 @@ Follow the [server setup](../README.md#set-up-the-server), then select Loom in t
 uv run spindle deploy gpt-oss-20b-lora-32k-loom qwen35-9b-instruct-lora-32k-loom
 ```
 
-Each bundled recipe supports 32,768 tokens per document, two concurrent adapters per trainer and LoRA ranks from 1 through 32.
+The 32K recipes support 32,768 tokens per document, two concurrent adapters per trainer and LoRA ranks from 1 through 32.
 
 | Recipe | Base model | Trainer | Per sampler |
 | --- | --- | --- | --- |
@@ -21,6 +21,18 @@ Each bundled recipe supports 32,768 tokens per document, two concurrent adapters
 | `qwen35-4b-lora-32k-loom` | Qwen/Qwen3.5-4B | 2 × B300 | B200 |
 | `qwen35-9b-instruct-lora-32k-loom` | Qwen/Qwen3.5-9B | 2 × B300 | B200 |
 | `qwen35-35b-a3b-lora-32k-loom` | Qwen/Qwen3.5-35B-A3B | 2 × B300 | 2 × B200 |
+
+The long-context recipes support four concurrent adapters per trainer. They allow sampling mask and probability capture for score centering.
+
+| Recipe | Trainer | Per sampler | Max rank | Tinker LoRA settings |
+| --- | --- | --- | --- | --- |
+| `qwen4-35b-a3b-lora-64k-loom` | 2 × B300 | B300 | 64 | Defaults |
+| `qwen4-35b-a3b-lora-256k-loom` | 2 × B300 | B300 | 64 | Defaults |
+| `deepseek-v41-flash-1214-lora-128k-loom` | 4 × B300 | 4 × B300 | 32 | `train_unembed=False` |
+| `deepseek-v41-flash-1214-lora-256k-loom` | 8 × B300 | 4 × B300 | 32 | `train_unembed=False` |
+| `inkling2-small-lora-128k-loom` | 8 × B300 | 4 × B300 | 32 | `train_mlp=False` |
+
+Pass the settings in the last column to `service.create_lora_training_client`. DeepSeek trains attention and shared experts. Inkling trains attention and the output head. Both leave routed experts frozen.
 
 If Loom is the only LoRA deployment for a model, you can keep using its Hugging Face ID as `base_model`. Adding a Loom recipe to an existing frontend leaves earlier recipes in place. In that case use the exact recipe name to select Loom. A Hugging Face ID selects the longest context for that training mode.
 
@@ -80,9 +92,10 @@ See the [Qwen3.5-9B MATH comparison](lora_validation.md#qwen35-9b-on-math-with-l
 Set `backend = "loom"` and `parameterization = "lora"` in a [deployment config](deployment-configs.md), or subclass a bundled recipe. Spindle pins both workers to the same [checkpoint revision](../src/spindle/backends/loom_config.py). That file also lists the additional checkpoints available for custom recipes. Size the trainer and sampler for the chosen model.
 
 - All trainer GPUs on one node form a context-parallel group. Spindle sets the slot count from `trainer_max_clients_per_instance`.
-- Set `loom_cfg.max_lora_rank` for adapter capacity. Each Tinker client can select attention, MLP and output head training independently. At least one must be enabled.
+- Set `loom_cfg.max_lora_rank` for adapter capacity. Each Tinker client must enable at least one supported training target.
 - `loom_cfg.microbatch_tokens` counts tokens across the group, including padding. It must fit the longest document. With multiple GPUs it must be a multiple of twice the GPU count. `loom_cfg.head_chunk_size` limits how many positions the output head scores at once.
-- `loom_cfg.ep` and `loom_cfg.fsdp` control expert and parameter sharding. Both must divide the trainer GPU count. FSDP defaults to 1. The two-GPU Qwen recipes set it to 2. GPT-OSS uses MXFP4 experts.
+- `loom_cfg.ep` and `loom_cfg.fsdp` control expert and parameter sharding. Both must divide the trainer GPU count. FSDP defaults to 1. The two-GPU 32K Qwen recipes set it to 2. GPT-OSS uses MXFP4 experts.
+- `loom_cfg.activation_checkpointing` defaults to `preact_mxfp8`. The DeepSeek recipes and Qwen4 at 256K use `layer` to recompute whole layers and reduce activation memory.
 - Keep checkpoint and sampler persistence concurrency at one. Capture gathers a detached copy on the trainer before storage and publication proceed in the background.
 
-Loom accepts cross-entropy and the importance sampling, PPO, CISPO, DRO and DPPO policy losses. [Multiple targets per position](multi-lora.md#multiple-target-tokens-per-position) are supported. Stability capture and replay, multi-node training and full fine-tuning are unavailable on this backend.
+Loom accepts cross-entropy, importance sampling, PPO, CISPO, DRO and DPPO. It also supports [score centering and replay](sampler-replay.md) (`mis`, `score_centered`, `score_centered_tis`, `score_centered_mis`) with `sampling_mask` and `sampling_probabilities` stability capture. [Multiple targets per position](multi-lora.md#multiple-target-tokens-per-position) are supported. `routed_experts` capture, multi-node training and full fine-tuning are unavailable on this backend.

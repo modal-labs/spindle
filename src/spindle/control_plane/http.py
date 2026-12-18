@@ -696,7 +696,9 @@ def create_control_plane_app(
         miles = settings.get("miles")
         lora = parse_model_spec(spec).lora_config
         if "loom" in settings and lora is not None:
-            check_loom_request(lora, settings["loom"]["max_lora_rank"])
+            check_loom_request(
+                lora, settings["loom"]["max_lora_rank"], settings["loom"]["preset"]
+            )
         if miles is not None and lora is not None:
             check_lora_request(
                 tuple(miles["target_modules"]),
@@ -792,8 +794,6 @@ def create_control_plane_app(
                 if recipe is not None
                 else getattr(definition, "backend", None)
             )
-            if backend_name == "loom":
-                raise ValueError("Loom does not support record_stability_info")
             plan = resolve_capture_plan(
                 record_stability,
                 recipe_stability,

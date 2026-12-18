@@ -12,7 +12,12 @@ from pathlib import Path
 import loom
 import torch
 import torch.distributed as dist
+from loom.adapters import set_adapter_layout
+from loom.layers.linear import attach_configured_lora
 from loom.models import Model, build_model
+from loom.models.deepseek_v41.checkpoint import PRESETS as DEEPSEEK_PRESETS
+from loom.models.deepseek_v41.loader import build_deepseek
+from loom.train import ActivationCheckpointing
 from tinker import AdamParams, ForwardBackwardOutput, LoraConfig, OptimStepResponse
 
 from spindle.engine.spmd import DistributedExecutor, initialize_distributed_runtime
@@ -20,8 +25,15 @@ from spindle.errors import BackendFailed, EngineSaturated
 
 from . import loom_batch
 from .contract import Backend, ForwardBatch, ModelSpec, SamplerPublication
-from .loom_config import LoomBackendConfig, check_lora_request
+from .loom_config import (
+    DEEPSEEK,
+    DEEPSEEK_ATTENTION,
+    DEEPSEEK_SHARED,
+    LoomBackendConfig,
+    check_lora_request,
+)
 from .loom_publication import LoomSnapshots
+from .loom_replay import bind_replay_forward
 
 
 @dataclass
@@ -43,10 +55,12 @@ class LoomBackend(Backend):
         revision: str | None = None,
         command_group: dist.ProcessGroup | None = None,
         max_context_length: int | None = None,
+        preset: str | None = None,
     ) -> None:
         if config.parallelism.dp != 1:
             raise ValueError("Loom requires one context-parallel group")
         self.base_model = base_model
+        self.preset = preset
         budget = config.microbatch_tokens
         if budget is None or not config.head_chunk_size:
             raise ValueError("Loom needs a token budget and a chunked output head")
@@ -68,6 +82,7 @@ class LoomBackend(Backend):
                     model, config, forward_fn=loom_batch.score, loss_reduction="sum"
                 )
             )
+            bind_replay_forward(self.trainer.model)
             self.snapshots = LoomSnapshots(
                 self.trainer,
                 checkpoint_dir=checkpoint_dir,
@@ -100,7 +115,7 @@ class LoomBackend(Backend):
             if self.adapters[model_id].config != lora:
                 raise ValueError(f"model {model_id} already has a different LoRA")
             return
-        check_lora_request(lora, self.max_rank)
+        check_lora_request(lora, self.max_rank, self.preset)
         free = set(range(self.capacity)) - {a.slot for a in self.adapters.values()}
         if not free:
             raise EngineSaturated("no free Loom adapter slots")
@@ -251,33 +266,63 @@ class LoomBackend(Backend):
         self.resources.close()
 
 
+def _build_model(
+    spec: LoomBackendConfig, layout: loom.Parallelism, device: torch.device
+) -> Model:
+    if spec.preset == DEEPSEEK:
+        # Loom's default attachment also trains routed experts and wo_a, which the sampler cannot load.
+        model = build_deepseek(
+            DEEPSEEK_PRESETS[spec.preset],
+            device,
+            torch.bfloat16,
+            "pretrained",
+            layout,
+            directory=Path(spec.hf_checkpoint),
+        )
+        model.lora_attention_targets = DEEPSEEK_ATTENTION
+        model.lora_mlp_targets = DEEPSEEK_SHARED
+        adapter = loom.LoRAConfig(spec.max_lora_rank, train_unembed=False)
+        attach_configured_lora(model, (adapter,) * spec.num_adapters)
+        model.max_lora_rank = spec.max_lora_rank
+        set_adapter_layout(model, (None,) * spec.num_adapters)
+        return model.train()
+    model = build_model(
+        spec.preset,
+        device=device,
+        weights="pretrained",
+        directory=spec.hf_checkpoint,
+        max_lora_rank=spec.max_lora_rank,
+        num_adapters=spec.num_adapters,
+        parallelism=layout,
+        expert_weights=spec.expert_weights,
+    )
+    if not isinstance(model, Model):
+        raise TypeError("Loom presets must return a Model")
+    return model
+
+
 def build_executor() -> DistributedExecutor:
     settings = json.loads(os.environ["SPINDLE_BACKEND_CONFIG"])
     spec = LoomBackendConfig.model_validate(settings["loom"])
     command, checkpoints, samplers = initialize_distributed_runtime()
     with ExitStack() as resources:
         resources.callback(dist.destroy_process_group)
+        world_size = dist.get_world_size()
         layout = loom.Parallelism(
-            num_gpus=dist.get_world_size(), cp=spec.cp, ep=spec.ep, fsdp=spec.fsdp
+            num_gpus=world_size, cp=spec.cp, ep=spec.ep, fsdp=spec.fsdp
         )
-        layout.validate_runtime(dist.get_world_size())
+        layout.validate_runtime(world_size)
         config = loom.TrainingConfig(
             parallelism=layout,
             microbatch_tokens=spec.microbatch_tokens,
             head_chunk_size=spec.head_chunk_size,
+            activation_checkpointing=ActivationCheckpointing(
+                spec.activation_checkpointing
+            ),
         )
-        model = build_model(
-            spec.preset,
-            device=torch.device("cuda", torch.cuda.current_device()),
-            weights="pretrained",
-            directory=spec.hf_checkpoint,
-            max_lora_rank=spec.max_lora_rank,
-            num_adapters=spec.num_adapters,
-            parallelism=layout,
-            expert_weights=spec.expert_weights,
+        model = _build_model(
+            spec, layout, torch.device("cuda", torch.cuda.current_device())
         )
-        if not isinstance(model, Model):
-            raise TypeError("Loom presets must return a Model")
         backend = LoomBackend(
             model,
             config,
@@ -286,6 +331,7 @@ def build_executor() -> DistributedExecutor:
             revision=spec.weights_revision,
             command_group=command,
             max_context_length=spec.max_context_length,
+            preset=spec.preset,
         )
         resources.enter_context(backend.resources)
         backend.resources = resources.pop_all()

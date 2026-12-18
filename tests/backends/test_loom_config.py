@@ -1,7 +1,41 @@
 import pytest
 
 from spindle.configs.qwen35_4b_lora_32k_loom import Config as Qwen35Loom
-from spindle.deployments import DeploymentConfig
+from spindle.deployments import DeploymentConfig, config_path, load
+
+
+@pytest.mark.parametrize(
+    "name,context,cp,tp,rank,checkpointing",
+    [
+        ("qwen4-35b-a3b-lora-64k-loom", 65536, 2, 1, 64, "preact_mxfp8"),
+        ("qwen4-35b-a3b-lora-256k-loom", 262144, 2, 1, 64, "layer"),
+        ("deepseek-v41-flash-1214-lora-128k-loom", 131072, 4, 4, 32, "layer"),
+        ("deepseek-v41-flash-1214-lora-256k-loom", 262144, 8, 4, 32, "layer"),
+        ("inkling2-small-lora-128k-loom", 131072, 8, 4, 32, "preact_mxfp8"),
+    ],
+)
+def test_long_context_loom_deployments(
+    name: str, context: int, cp: int, tp: int, rank: int, checkpointing: str
+) -> None:
+    deployment = DeploymentConfig.create(load(config_path(name)))
+    trainer = deployment.trainer_settings["loom"]
+    sampler = deployment.inference_settings
+    assert trainer["cp"] == trainer["ep"] == cp
+    assert trainer["fsdp"] == 1
+    assert trainer["microbatch_tokens"] == sampler["context_length"] == context
+    assert trainer["max_lora_rank"] == sampler["max_lora_rank"] == rank
+    assert trainer["activation_checkpointing"] == checkpointing
+    assert sampler["tp_size"] == tp
+    assert trainer["num_adapters"] == 4
+    assert deployment.recipe.stability_info["sampling_probabilities"] == "allowed"
+    if name.startswith("qwen4"):
+        assert sampler["experts_shared_outer_loras"]
+        assert "in_proj_qkvz" in sampler["lora_target_modules"]
+    else:
+        assert not sampler.get("experts_shared_outer_loras")
+        assert "moe_runner_backend" not in sampler
+        assert sampler["ep_size"] == tp
+        assert sampler["enable_hierarchical_cache"]
 
 
 def test_fsdp_is_opt_in_and_only_changes_the_trainer() -> None:
@@ -21,8 +55,12 @@ def test_fsdp_is_opt_in_and_only_changes_the_trainer() -> None:
         ({"weights_revision": "main"}, "weights_revision"),
         ({"trainer_nodes": 2}, "single-node"),
         ({"parameterization": "full"}, "lora parameterization"),
+        (
+            {"checkpoint_persistence_concurrency": 2},
+            "checkpoint_persistence_concurrency",
+        ),
         ({"sampler_persistence_concurrency": 2}, "sampler_persistence_concurrency"),
-        ({"stability_info.sampling_mask": "default"}, "stability capture"),
+        ({"stability_info.routed_experts": "allowed"}, "routed_experts"),
         ({"loom_cfg.cp": 1}, "managed"),
         ({"loom_cfg.ep": 2}, "experts"),
         ({"loom_cfg.fsdp": 3}, "must divide"),

@@ -432,7 +432,7 @@ def run_trainer(
     if ray_address is not None:
         env["SPINDLE_RAY_ADDRESS"] = ray_address
     executor, supported_captures = {
-        "loom": ("spindle.backends.loom_lora:build_executor", frozenset()),
+        "loom": ("spindle.backends.loom_lora:build_executor", MEGATRON_CAPTURES),
         "miles": ("spindle.backends.miles_lora:build_executor", ALL_CAPTURES),
         "megatron": ("spindle.backends.megatron_fft:build_executor", MEGATRON_CAPTURES),
     }[recipe.backend]

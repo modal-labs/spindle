@@ -9,12 +9,21 @@ from tinker import LoraConfig
 
 from spindle.config_validation import reject_managed_options
 from spindle.configuration import BaseConfig
-from spindle.stability import STABILITY_FIELDS
 
 
-def check_lora_request(config: LoraConfig, max_rank: int) -> None:
+DEEPSEEK = "deepseek-v4.1-flash-1214"
+INKLING = "inkling-2-small"
+DEEPSEEK_ATTENTION = ("attn.wq_a", "attn.wkv", "attn.wq_b", "attn.wo_b")
+DEEPSEEK_SHARED = tuple(f"ffn.shared_experts.w{i}" for i in (1, 2, 3))
+
+
+def check_lora_request(config: LoraConfig, max_rank: int, preset: str | None) -> None:
     if not 1 <= config.rank <= max_rank:
         raise ValueError(f"LoRA rank must be between 1 and {max_rank}")
+    if preset == INKLING and config.train_mlp:
+        raise ValueError("Inkling 2 Small requires train_mlp=False")
+    if preset == DEEPSEEK and config.train_unembed:
+        raise ValueError("DeepSeek V4.1 Flash requires train_unembed=False")
     if not (config.train_attn or config.train_mlp or config.train_unembed):
         raise ValueError(
             "Loom requires at least one of train_attn, train_mlp or train_unembed"
@@ -32,6 +41,15 @@ class _Preset(NamedTuple):
 
 # Loom's local snapshot loader relies on the selected preset matching the files.
 _MODELS = {
+    "deepseek-ai/DeepSeek-V4.1-Flash-1214": _Preset(
+        "1589ebaad349c28fa53ee02584ff0b48c1728522", 1048576, 384
+    ),
+    "thinkingmachines/Inkling-2-Small": _Preset(
+        "1df2d97d45210d94f781f42a6521392e5a539e46", 1048576, 384
+    ),
+    "Qwen/Qwen4-35B-A3B": _Preset(
+        "c93e56b88723044caa5fb44d752795e41f7a0cc8", 1048576, 256
+    ),
     "openai/gpt-oss-20b": _Preset(
         "6cee5e81ee83917806bbde320786a8fb61efebee", 131072, 32
     ),
@@ -92,6 +110,7 @@ class LoomBackendConfig(BaseModel):
     cp: PositiveInt
     ep: PositiveInt = 1
     fsdp: PositiveInt = 1
+    activation_checkpointing: Literal["layer", "preact_mxfp8"] = "preact_mxfp8"
 
     @classmethod
     def from_recipe(cls, recipe: BaseConfig, asset_path: str) -> Self:
@@ -106,11 +125,10 @@ class LoomBackendConfig(BaseModel):
             raise ValueError(
                 "Loom requires checkpoint_persistence_concurrency and sampler_persistence_concurrency set to 1"
             )
-        if any(
-            recipe.stability_info.get(field, "off") != "off"
-            for field in STABILITY_FIELDS
-        ):
-            raise ValueError("Loom does not support stability capture or replay")
+        if recipe.stability_info.get("routed_experts", "off") != "off":
+            raise ValueError(
+                "Loom does not support routed_experts stability capture or replay"
+            )
         revision = loom_revision(recipe)
         repo = recipe.model_weights or recipe.model
         cp = recipe.trainer_gpus_per_node
@@ -171,11 +189,33 @@ class LoomBackendConfig(BaseModel):
         return bool(_PRESETS[self.preset].experts)
 
     @property
+    def uses_shared_outer_expert_loras(self) -> bool:
+        return self.has_experts and self.preset not in {DEEPSEEK, INKLING}
+
+    @property
     def peft_target_modules(self) -> tuple[str, ...]:
+        if self.preset == DEEPSEEK:
+            return (*DEEPSEEK_ATTENTION, *DEEPSEEK_SHARED)
+        if self.preset == INKLING:
+            # The sampler uses the parent path to recognize fused attention projections.
+            return (
+                *(
+                    f"model.llm.layers.*.attn.{name}"
+                    for name in (
+                        "wq_du",
+                        "wr_du",
+                        "gate_attn",
+                        "wk_dv",
+                        "wv_dv",
+                        "wo_ud",
+                    )
+                ),
+                "lm_head",
+            )
         attention = ("q_proj", "k_proj", "v_proj", "o_proj")
         if self.expert_weights == "mxfp4":
             return (*attention, "gate_up_proj", "down_proj", "lm_head")
         targets = (*attention, "gate_proj", "up_proj", "down_proj", "lm_head")
-        if self.preset.startswith("qwen3."):
+        if self.preset.startswith(("qwen3.", "qwen4-")):
             return (*targets, "in_proj_qkvz", "in_proj_ba", "out_proj")
         return targets

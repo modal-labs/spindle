@@ -243,10 +243,11 @@ def resolve_backend_settings(spec, asset_path):
             mxfp4 = lora.expert_weights == "mxfp4"
             inference.setdefault("lora_backend", "triton" if mxfp4 else "triton_v2")
             if lora.has_experts:
+                reject_managed_options(spec.sglang_cfg, {"experts_shared_outer_loras"})
+            if lora.uses_shared_outer_expert_loras:
                 inference.setdefault(
                     "moe_runner_backend", "marlin" if mxfp4 else "lora_triton"
                 )
-                reject_managed_options(spec.sglang_cfg, {"experts_shared_outer_loras"})
                 inference["experts_shared_outer_loras"] = True
         else:
             lora = MilesBackendConfig(**trainer["miles"])
