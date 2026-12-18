@@ -118,11 +118,15 @@ TRAINER_IMAGES = {
     "miles-v0.2.0-e814245": miles_v020_image.image_03_e814245,
     # https://github.com/modal-projects/miles/pull/59 Skip multi-LoRA slots without tokens (on top of #50 and #53)
     "miles-v0.2.0-9e5c16c": miles_v020_image.image_04_9e5c16c,
+    # https://github.com/modal-projects/miles/pull/75 Train text-only Qwen3.5 checkpoints, and Bridge models in bf16 when the checkpoint was saved in fp32
+    "miles-v0.2.0-9231c96": miles_v020_image.image_05_9231c96,
     # Upstream NVIDIA/Megatron-LM commit; no Spindle fork
     "megatron-2d1fa8d": megatron_image,
     "megatron-2d1fa8d-fla06": megatron_fla_image,
 }
 SAMPLER_IMAGES = {
+    # https://github.com/modal-projects/sglang/pull/133 Serve LoRA adapters on text-only Qwen3.5 checkpoints
+    "sglang-v0.5.23-6ce41f3": rollout_image.image_10_6ce41f3,
     # https://github.com/modal-projects/sglang/pull/129 Release adapter file mappings when loading without an expert range
     "sglang-v0.5.23-8426953": rollout_image.image_09_8426953,
     # https://github.com/modal-projects/sglang/pull/127 + #120 SM100 multi-LoRA decode and Qwen4 serving.
