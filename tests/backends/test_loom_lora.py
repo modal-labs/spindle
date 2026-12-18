@@ -105,6 +105,75 @@ def backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[LoomBac
             yield trainer
 
 
+def _replica_worker(rank: int, root: Path) -> None:
+    testing = pytest.importorskip("loom._testing")
+    attention = pytest.importorskip("loom.kernels.attention._testing")
+
+    def item(model: str, lengths: tuple[int, ...]) -> ForwardItem:
+        return ForwardItem(
+            model,
+            tuple(
+                Datum(
+                    ModelInput.from_ints(list(range(1, n + 1))),
+                    {"target_tokens": list(range(2, n + 2)), "weights": [1.0] * n},
+                )
+                for n in lengths
+            ),
+        )
+
+    def run(world: int) -> list[float]:
+        torch.manual_seed(17)
+        model = testing.build_test_gpt_oss(num_adapters=2, max_lora_rank=4)
+        config = loom.TrainingConfig(
+            parallelism=loom.Parallelism(num_gpus=world),
+            microbatch_tokens=6,
+            head_chunk_size=2,
+            activation_checkpointing=None,
+        )
+        with closing(
+            LoomBackend(
+                model,
+                config,
+                base_model="tiny",
+                checkpoint_dir=root,
+                command_group=torch.distributed.group.WORLD if world > 1 else None,
+            )
+        ) as backend:
+            backend.accept_model("a", SPEC)
+            backend.accept_model("b", SPEC)
+            scores = []
+            for items in ((item("b", (3,)), item("a", (6, 2, 4))), (item("a", (5,)),)):
+                batch = ForwardBatch(items, "cross_entropy")
+                for output in backend.forward_backward(batch):
+                    for row in output.loss_fn_outputs:
+                        scores.extend(row["logprobs"].data)
+                for update in backend.optim_step(
+                    tuple(i.model_id for i in items), ADAM
+                ):
+                    scores.append(update.metrics["grad_norm:mean"])
+                for output in backend.forward_backward(
+                    replace(batch, forward_only=True)
+                ):
+                    scores.append(output.metrics["loss:sum"])
+            return scores
+
+    with attention.reference_attention():
+        serial = run(1)
+        torch.distributed.init_process_group(
+            "gloo", init_method=(root / "store").as_uri(), rank=rank, world_size=2
+        )
+        try:
+            assert run(2) == pytest.approx(serial, rel=1e-4, abs=1e-5)
+        finally:
+            torch.distributed.destroy_process_group()
+
+
+def test_two_replicas_match_serial_for_mixed_slots_and_idle_rank(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("loom._testing").run_cpu_workers(_replica_worker, tmp_path)
+
+
 def test_policy_update_isolates_slots_and_resumes(
     backend: LoomBackend, tmp_path: Path
 ) -> None:

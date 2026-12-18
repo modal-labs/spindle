@@ -83,6 +83,8 @@ def test_loom_allows_parallel_sampler_persistence_and_sampling_stability() -> No
         ),
         ({"stability_info.routed_experts": "allowed"}, "routed_experts"),
         ({"loom_cfg.cp": 1}, "managed"),
+        ({"loom_cfg.dp": 3}, "dp must be"),
+        ({"loom_cfg.dp": 2}, "requires cp=ep=fsdp=1"),
         ({"loom_cfg.ep": 2}, "experts"),
         ({"loom_cfg.fsdp": 3}, "must divide"),
         ({"loom_cfg.microbatch_tokens": 16384}, "microbatch_tokens"),
@@ -101,10 +103,10 @@ def test_qwen35_08b_loom_deployment() -> None:
     trainer = deployment.trainer_settings["loom"]
     assert trainer["preset"] == "qwen3.5-0.8b"
     assert deployment.recipe.trainer_gpu == "B300"
-    assert trainer["cp"] == 2
-    assert trainer["ep"] == trainer["fsdp"] == 1
+    assert trainer["dp"] == 2
+    assert trainer["cp"] == trainer["ep"] == trainer["fsdp"] == 1
     assert trainer["num_adapters"] == 8
-    assert trainer["microbatch_tokens"] == 65536
+    assert trainer["microbatch_tokens"] == 32768
     assert (
         trainer["max_context_length"]
         == deployment.inference_settings["context_length"]

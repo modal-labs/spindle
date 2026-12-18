@@ -8,7 +8,7 @@ class Config(LoomLora32k):
     model = "Qwen/Qwen3.5-0.8B"
     trainer_max_clients_per_instance = 8
     sampler_persistence_concurrency = 4
-    loom_cfg = {"microbatch_tokens": 65536, "head_chunk_size": 8192}
+    loom_cfg = {"dp": 2, "head_chunk_size": 8192}
 
 
 config = Config()
