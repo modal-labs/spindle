@@ -19,6 +19,7 @@ from spindle.backends.contract import (
     ForwardItem,
     ModelSpec,
 )
+from spindle.tensor_data import raw_values
 
 from .api import BATCHED_OPERATIONS, Command, OperationKind
 from .operations import (
@@ -40,7 +41,7 @@ def _serialize_forward_output(output: ForwardBackwardOutput) -> dict[str, Any]:
         serialized = {}
         for key, tensor in record.items():
             value = {
-                "data": tensor.data,
+                "data": raw_values(tensor),
                 "dtype": tensor.dtype,
                 "shape": tensor.shape,
             }

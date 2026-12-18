@@ -4,6 +4,10 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ## Unreleased
 
+### Changed
+
+- Training requests with large tensors, such as distillation targets with many candidates per token, reach the trainer and return their logprobs faster.
+
 ## 0.1.16 - 2026-12-17
 
 This release adds images for text-only Qwen3.5 checkpoints.

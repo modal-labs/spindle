@@ -21,6 +21,7 @@ from spindle.request_timing import mark
 from spindle.startup_timing import BACKEND_COMPONENT, StartupTimeline, timeline
 from spindle.telemetry import backend as telemetry
 from spindle.telemetry.otlp import provider
+from spindle.tensor_data import json_default
 
 from .api import Command, Executor, OperationKind
 from .operations import (
@@ -84,7 +85,17 @@ def create_backend_app(
             if measurements is not None:
                 content["telemetry"] = measurements.as_dict()
             encode_started = time.perf_counter()
-            response = JSONResponse(status_code=status, content=content)
+            response = Response(
+                json.dumps(
+                    content,
+                    allow_nan=False,
+                    default=json_default,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ).encode(),
+                status_code=status,
+                media_type="application/json",
+            )
             if path is not None:
                 mark(
                     "backend.request.responded",
