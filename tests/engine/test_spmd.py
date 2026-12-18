@@ -585,3 +585,50 @@ def test_parse_forward_backward_accepts_spindle_loss_fns() -> None:
             OperationKind.FORWARD_BACKWARD,
             {"data": [datum], "loss_fn": "nope"},
         )
+
+
+def test_rank0_sampler_persistence_runs_concurrently_without_group(
+    monkeypatch,
+) -> None:
+    entered = threading.Barrier(2, timeout=2.0)
+    published: list[str] = []
+
+    class ParallelSamplerBackend(RecordingBackend):
+        def publish_sampler_snapshot(self, capture_id: str) -> None:
+            entered.wait()
+            published.append(capture_id)
+
+    executor = DistributedExecutor(
+        ParallelSamplerBackend(),
+        sampler_persistence_group="samplers",
+        rank0_sampler_persistence=True,
+    )
+
+    def fail_dispatch(*_args, **_kwargs):
+        raise AssertionError("rank0_sampler_persistence must bypass _dispatch")
+
+    monkeypatch.setattr(executor, "_dispatch", fail_dispatch)
+
+    async def run() -> None:
+        payload = parse_operation_payload(
+            OperationKind.SAVE_WEIGHTS_FOR_SAMPLER, {"publish_version": 1}
+        )
+        r1, r2 = await asyncio.gather(
+            executor.persist_snapshot(
+                "model-a",
+                OperationKind.SAVE_WEIGHTS_FOR_SAMPLER,
+                payload,
+                {"capture_id": "cap-1", "publication": {"version": 1}},
+            ),
+            executor.persist_snapshot(
+                "model-b",
+                OperationKind.SAVE_WEIGHTS_FOR_SAMPLER,
+                payload,
+                {"capture_id": "cap-2", "publication": {"version": 2}},
+            ),
+        )
+        assert r1 == {"version": 1}
+        assert r2 == {"version": 2}
+        assert set(published) == {"cap-1", "cap-2"}
+
+    asyncio.run(run())

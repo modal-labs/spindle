@@ -122,12 +122,9 @@ class LoomBackendConfig(BaseModel):
             raise ValueError("Loom requires lora parameterization")
         if recipe.trainer_nodes != 1:
             raise ValueError("Loom supports only single-node trainers")
-        if (
-            recipe.checkpoint_persistence_concurrency != 1
-            or recipe.sampler_persistence_concurrency != 1
-        ):
+        if recipe.checkpoint_persistence_concurrency != 1:
             raise ValueError(
-                "Loom requires checkpoint_persistence_concurrency and sampler_persistence_concurrency set to 1"
+                "Loom requires checkpoint_persistence_concurrency set to 1"
             )
         if recipe.stability_info.get("routed_experts", "off") != "off":
             raise ValueError(

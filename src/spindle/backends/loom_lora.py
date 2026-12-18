@@ -56,6 +56,7 @@ class LoomBackend(Backend):
         command_group: dist.ProcessGroup | None = None,
         max_context_length: int | None = None,
         preset: str | None = None,
+        sampler_persistence_concurrency: int = 1,
     ) -> None:
         if config.parallelism.dp != 1:
             raise ValueError("Loom requires one context-parallel group")
@@ -89,6 +90,7 @@ class LoomBackend(Backend):
                 base_model=base_model,
                 revision=revision,
                 command_group=command_group,
+                sampler_persistence_concurrency=sampler_persistence_concurrency,
             )
             stack.callback(self.snapshots.close)
             self.resources = stack.pop_all()
@@ -249,6 +251,7 @@ class LoomBackend(Backend):
             capture_id,
             requested_version,
             slot=adapter.slot,
+            rank=adapter.config.rank,
             optimizer_step=adapter.step,
         )
 
@@ -305,6 +308,9 @@ def build_executor() -> DistributedExecutor:
     settings = json.loads(os.environ["SPINDLE_BACKEND_CONFIG"])
     spec = LoomBackendConfig.model_validate(settings["loom"])
     command, checkpoints, samplers = initialize_distributed_runtime()
+    sampler_concurrency = int(
+        os.environ.get("SPINDLE_SAMPLER_PERSISTENCE_CONCURRENCY", "1")
+    )
     with ExitStack() as resources:
         resources.callback(dist.destroy_process_group)
         world_size = dist.get_world_size()
@@ -332,6 +338,7 @@ def build_executor() -> DistributedExecutor:
             command_group=command,
             max_context_length=spec.max_context_length,
             preset=spec.preset,
+            sampler_persistence_concurrency=sampler_concurrency,
         )
         resources.enter_context(backend.resources)
         backend.resources = resources.pop_all()
@@ -340,4 +347,5 @@ def build_executor() -> DistributedExecutor:
         command_group=command,
         checkpoint_persistence_group=checkpoints,
         sampler_persistence_group=samplers,
+        rank0_sampler_persistence=True,
     )

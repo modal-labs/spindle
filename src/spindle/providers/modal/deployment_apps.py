@@ -427,6 +427,9 @@ def run_trainer(
         "SPINDLE_CHECKPOINT_VOLUME": platform["storage"]["checkpoints"],
         "SPINDLE_BULLETIN_ROOT": "/bulletin",
         "SPINDLE_BULLETIN_VOLUME": platform["storage"]["bulletin"],
+        "SPINDLE_SAMPLER_PERSISTENCE_CONCURRENCY": str(
+            recipe.sampler_persistence_concurrency
+        ),
         "SPINDLE_DEFINITION_REVISION": deployment.definition_id,
     }
     if ray_address is not None:
@@ -466,6 +469,7 @@ def run_trainer(
         max_models=recipe.trainer_max_clients_per_instance,
         checkpoint_persistence_concurrency=recipe.checkpoint_persistence_concurrency,
         sampler_persistence_concurrency=recipe.sampler_persistence_concurrency,
+        allow_parallel_sampler_persistence=recipe.backend == "loom",
         max_forward_backward_models=recipe.trainer_max_clients_per_batch,
         on_startup_error=failed,
         on_ready=trainer_ready.set,

@@ -161,8 +161,12 @@ def test_trainer_declaration_and_executor_configuration(
         assert kwargs["supported_captures"] == frozenset(
             {"sampling_mask", "sampling_probabilities"}
         )
+        assert kwargs["allow_parallel_sampler_persistence"] is True
         assert not kwargs["auto_apply_mask"]
         assert kwargs["capture_store"] is not None
+        assert kwargs["backend_env"]["SPINDLE_SAMPLER_PERSISTENCE_CONCURRENCY"] == str(
+            row.recipe.sampler_persistence_concurrency
+        )
     assert (
         kwargs["backend_env"]["SPINDLE_CHECKPOINT_VOLUME"] == "test-custom-checkpoints"
     )

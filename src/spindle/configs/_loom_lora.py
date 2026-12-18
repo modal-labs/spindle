@@ -22,6 +22,7 @@ class LongContextLoom(BaseConfig):
     trainer_gpu = "B300"
     trainer_cpu = 32
     trainer_max_clients_per_instance = 4
+    sampler_persistence_concurrency = 4
     trainer_env = {
         "HF_MODULES_CACHE": "/tmp/huggingface/modules",
         "TORCHINDUCTOR_COMPILE_THREADS": "2",

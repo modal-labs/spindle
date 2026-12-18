@@ -22,7 +22,7 @@ The 32K recipes support 32,768 tokens per document, two concurrent adapters per 
 | `qwen35-9b-instruct-lora-32k-loom` | Qwen/Qwen3.5-9B | 2 × B300 | B200 |
 | `qwen35-35b-a3b-lora-32k-loom` | Qwen/Qwen3.5-35B-A3B | 2 × B300 | 2 × B200 |
 
-The long-context recipes support four concurrent adapters per trainer. They allow sampling mask and probability capture for score centering. For unfiltered probability capture use `temperature=1`. The sampler returns the 32 most likely tokens and the sampled token without changing the distribution. For other temperatures use greedy sampling or set `top_k` between 1 and 4096.
+The long-context recipes support four concurrent adapters per trainer and four parallel sampler exports. They allow sampling mask and probability capture for score centering. For unfiltered probability capture use `temperature=1`. The sampler returns the 32 most likely tokens and the sampled token without changing the distribution. For other temperatures use greedy sampling or set `top_k` between 1 and 4096.
 
 | Recipe | Trainer | Per sampler | Max rank | Tinker LoRA settings |
 | --- | --- | --- | --- | --- |
@@ -96,6 +96,6 @@ Set `backend = "loom"` and `parameterization = "lora"` in a [deployment config](
 - `loom_cfg.microbatch_tokens` counts tokens across the group, including padding. It must fit the longest document. With multiple GPUs it must be a multiple of twice the GPU count. `loom_cfg.head_chunk_size` limits how many positions the output head scores at once.
 - `loom_cfg.ep` and `loom_cfg.fsdp` control expert and parameter sharding. Both must divide the trainer GPU count. FSDP defaults to 1. The two-GPU 32K Qwen recipes set it to 2. GPT-OSS uses MXFP4 experts.
 - `loom_cfg.activation_checkpointing` defaults to `preact_mxfp8`. The DeepSeek recipes and Qwen4 at 256K use `layer` to recompute whole layers and reduce activation memory.
-- Keep checkpoint and sampler persistence concurrency at one. Capture gathers a detached copy on the trainer before storage and publication proceed in the background.
+- Keep checkpoint persistence concurrency at one. Increase `sampler_persistence_concurrency` to publish multiple adapters in parallel. After all ranks capture a snapshot, rank zero sends the CPU copy to background workers and batches storage commits.
 
 Loom accepts cross-entropy, importance sampling, PPO, CISPO, DRO and DPPO. It also supports [score centering and replay](sampler-replay.md) (`mis`, `score_centered`, `score_centered_tis`, `score_centered_mis`) with `sampling_mask` and `sampling_probabilities` stability capture. [Multiple targets per position](multi-lora.md#multiple-target-tokens-per-position) are supported. `routed_experts` capture, multi-node training and full fine-tuning are unavailable on this backend.

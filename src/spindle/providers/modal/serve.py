@@ -148,6 +148,7 @@ def run_engine_with_backend(
     max_models: int = 8,
     checkpoint_persistence_concurrency: int = 1,
     sampler_persistence_concurrency: int = 1,
+    allow_parallel_sampler_persistence: bool = False,
     max_forward_backward_batch: int | None = None,
     max_forward_backward_models: int | None = None,
     startup_timeout: float = BACKEND_STARTUP_TIMEOUT,
@@ -164,7 +165,11 @@ def run_engine_with_backend(
         raise ValueError(
             "parallel checkpoint persistence requires a single-process executor"
         )
-    if sampler_persistence_concurrency > 1 and nproc != 1:
+    if (
+        sampler_persistence_concurrency > 1
+        and nproc != 1
+        and not allow_parallel_sampler_persistence
+    ):
         raise ValueError(
             "parallel sampler persistence requires a single-process executor"
         )

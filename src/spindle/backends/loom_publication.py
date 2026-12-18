@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import tempfile
+import threading
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
@@ -13,19 +14,23 @@ from typing import Protocol, cast
 
 import modal
 import torch.distributed as dist
-from safetensors.torch import load_file, save_file
-from stitch.types import VersionRef
+from torch import nn
 from tinker import LoraConfig
 
 from spindle.control_plane.service import path_component
-from spindle.inference.bulletin import SnapshotBulletin
 from spindle.providers.modal.checkpoint_storage import RETIRING_PREFIX, STAGING_PREFIX
 
 from .contract import SamplerPublication
-from .loom_config import INKLING_REPO, inkling_sampler_target
+from .loom_sampler_publisher import (
+    CapturedLoomSamplerSnapshot,
+    SubprocessSamplerPublisher,
+    capture_sampler_snapshot,
+)
 
 
 class _AdapterIO(Protocol):
+    model: nn.Module
+
     def save_adapter(
         self, directory: Path, /, *, slot: int, optimizer_state: bool
     ) -> None: ...
@@ -33,48 +38,6 @@ class _AdapterIO(Protocol):
     def load_adapter(
         self, directory: str, /, *, slot: int, optimizer_state: bool
     ) -> None: ...
-
-
-def _prepare_sampler_files(directory: Path, base_model: str) -> None:
-    """Loom already exports PEFT for dense adapters. Repackage routed factors for SGLang."""
-    if base_model == INKLING_REPO:
-        path = directory / "adapter_config.json"
-        config = json.loads(path.read_text())
-        config["target_modules"] = [
-            inkling_sampler_target(name) for name in config["target_modules"]
-        ]
-        path.write_text(json.dumps(config))
-        return
-    config_file = directory / "loom_adapter_config.json"
-    if not config_file.is_file():
-        return
-    config = json.loads(config_file.read_text())
-    axes = config.pop("expert_axis")
-    config.pop("format")
-    weights = {}
-    for key, tensor in load_file(directory / "loom_adapter.safetensors").items():
-        if ".experts." in key:
-            _, projection, factor, _ = key.rsplit(".", 3)
-            # SGLang represents a shared outer factor with one expert row.
-            if axes[projection][factor] is None:
-                tensor = tensor.unsqueeze(0)
-            if tensor.ndim != 3:
-                raise ValueError(f"invalid Loom expert factor: {key}")
-        weights[f"base_model.model.{key}"] = tensor
-    config.update(
-        peft_type="LORA",
-        task_type="CAUSAL_LM",
-        inference_mode=True,
-        bias="none",
-        lora_dropout=0.0,
-        target_modules=sorted(
-            {name.removeprefix("experts.") for name in config["target_modules"]}
-        ),
-    )
-    save_file(
-        weights, directory / "adapter_model.safetensors", metadata={"format": "pt"}
-    )
-    (directory / "adapter_config.json").write_text(json.dumps(config))
 
 
 def _volume(variable: str) -> modal.Volume | None:
@@ -140,6 +103,7 @@ class LoomSnapshots:
         base_model: str,
         revision: str | None,
         command_group: dist.ProcessGroup | None = None,
+        sampler_persistence_concurrency: int = 1,
     ) -> None:
         self.trainer = trainer
         # The control plane expects the mount path even when the volume is a symlink.
@@ -150,7 +114,14 @@ class LoomSnapshots:
         self.writer = self.group is None or dist.get_rank(self.group) == 0
         self.volume = _volume("SPINDLE_CHECKPOINT_VOLUME")
         self.checkpoints: dict[str, tuple[Path, Path]] = {}
-        self.samplers: dict[str, tuple[Path, VersionRef]] = {}
+        self.bulletin_volume_name = os.environ.get("SPINDLE_BULLETIN_VOLUME", "")
+        bulletin_volume = _volume("SPINDLE_BULLETIN_VOLUME")
+        self._capture_lock = threading.Lock()
+        self.samplers: dict[str, CapturedLoomSamplerSnapshot] = {}
+        self._sampler_publisher = SubprocessSamplerPublisher(
+            max_workers=max(1, min(4, int(sampler_persistence_concurrency))),
+            commit_fn=bulletin_volume.commit if bulletin_volume is not None else None,
+        )
 
     def _on_writer[T](self, prepare: Callable[[], T]) -> T:
         """Agree on the path or failure before any rank enters a Loom collective."""
@@ -276,31 +247,42 @@ class LoomSnapshots:
         requested_version: int,
         *,
         slot: int,
+        rank: int,
         optimizer_step: int,
     ) -> SamplerPublication:
-        ref = VersionRef(model_id, requested_version)
-        path = self._capture(capture_id, slot, False)
-        if self.writer:
-            self.samplers[capture_id] = path, ref
+        def check_unique() -> bool:
+            with self._capture_lock:
+                if capture_id in self.checkpoints or capture_id in self.samplers:
+                    raise ValueError(f"snapshot already exists: {capture_id}")
+            return True
+
+        self._on_writer(check_unique)
+        snapshot = capture_sampler_snapshot(
+            self.trainer.model,
+            base_model=self.base_model,
+            slot=slot,
+            model_id=model_id,
+            publish_version=requested_version,
+            rank=rank,
+            bulletin_root=os.environ["SPINDLE_BULLETIN_ROOT"],
+            bulletin_volume=self.bulletin_volume_name,
+        )
+        if self.writer and snapshot.writer:
+            with self._capture_lock:
+                self.samplers[capture_id] = snapshot
         return SamplerPublication(requested_version, self.base_model, optimizer_step)
 
     def publish_sampler_snapshot(self, capture_id: str) -> None:
         if not self.writer:
             return
-        path, ref = self.samplers.pop(capture_id)
-        try:
-            _prepare_sampler_files(path, self.base_model)
-            volume = _volume("SPINDLE_BULLETIN_VOLUME")
-            bulletin = SnapshotBulletin(
-                os.environ["SPINDLE_BULLETIN_ROOT"],
-                commit=volume.commit if volume is not None else None,
-            )
-            bulletin.publish(ref, path)
-        finally:
-            shutil.rmtree(path, ignore_errors=True)
+        with self._capture_lock:
+            snapshot = self.samplers.pop(capture_id)
+        self._sampler_publisher.publish(snapshot)
 
     def close(self) -> None:
-        for path, _ in (*self.checkpoints.values(), *self.samplers.values()):
-            shutil.rmtree(path, ignore_errors=True)
-        self.checkpoints.clear()
-        self.samplers.clear()
+        self._sampler_publisher.close()
+        with self._capture_lock:
+            for path, _ in self.checkpoints.values():
+                shutil.rmtree(path, ignore_errors=True)
+            self.checkpoints.clear()
+            self.samplers.clear()
