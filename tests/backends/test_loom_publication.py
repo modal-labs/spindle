@@ -117,6 +117,8 @@ def test_subprocess_sampler_publisher_splits_gdn_and_unsqueezes_experts(
     def on_commit() -> None:
         nonlocal commits
         commits += 1
+        if commits == 1:
+            raise RuntimeError("volume commit failed")
 
     publisher = SubprocessSamplerPublisher(max_workers=1, commit_fn=on_commit)
     try:
@@ -137,11 +139,13 @@ def test_subprocess_sampler_publisher_splits_gdn_and_unsqueezes_experts(
                 gdn_v_dim=8,
             ),
         )
-        assert publisher.publish(snapshot) is True
+        with pytest.raises(RuntimeError, match="volume commit failed"):
+            publisher.publish(snapshot)
+        assert publisher.publish(snapshot) is False
     finally:
         publisher.close()
 
-    assert commits == 1
+    assert commits == 2
     path = SnapshotBulletin(tmp_path).resolve(VersionRef("run-1", 3))
     weights = load_file(path / "adapter_model.safetensors")
     assert weights[

@@ -532,7 +532,8 @@ class SubprocessSamplerPublisher:
                         shm.unlink()
                     except FileNotFoundError:
                         pass
-        if changed and self._committer is not None:
+        # A retry can find the first attempt's local files after a failed volume commit.
+        if self._committer is not None:
             self._committer.commit()
         return changed
 
