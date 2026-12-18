@@ -1,4 +1,4 @@
-"""Run with the Loom source checkout and its CPU test helpers."""
+"""The tiny GPT-OSS fixture requires a Loom source checkout."""
 
 from __future__ import annotations
 
@@ -19,17 +19,24 @@ from spindle.errors import BackendFailed, EngineSaturated
 from spindle.inference.bulletin import SnapshotBulletin
 
 loom = pytest.importorskip("loom")
-testing = pytest.importorskip("loom._testing")
-attention = pytest.importorskip("loom.kernels.attention._testing")
 
+from spindle.backends.loom_batch import _columns  # noqa: E402
 from spindle.backends.loom_lora import LoomBackend  # noqa: E402
 
 SPEC = ModelSpec("tiny", "lora", LoraConfig(rank=4, seed=4))
 ADAM = AdamParams(learning_rate=1e-3)
 
 
+def test_context_parallel_targets_follow_each_document() -> None:
+    widths = (8, 4)
+    assert _columns(widths, cp=2, rank=0).tolist() == [0, 1, 6, 7, 8, 11]
+    assert _columns(widths, cp=2, rank=1).tolist() == [2, 3, 4, 5, 9, 10]
+
+
 @pytest.fixture
 def backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[LoomBackend]:
+    testing = pytest.importorskip("loom._testing")
+    attention = pytest.importorskip("loom.kernels.attention._testing")
     monkeypatch.delenv("SPINDLE_CHECKPOINT_VOLUME", raising=False)
     monkeypatch.delenv("SPINDLE_BULLETIN_VOLUME", raising=False)
     monkeypatch.setenv("SPINDLE_BULLETIN_ROOT", str(tmp_path / "bulletin"))

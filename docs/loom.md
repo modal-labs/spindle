@@ -1,6 +1,6 @@
 # LoRA training with Loom
 
-Loom 0.1.0 runs the trainer in its own Python 3.13 image. SGLang serves the adapters. Clients use the stock Tinker SDK and need no Loom installation.
+[Loom 0.2.0](https://github.com/modal-labs/loom/tree/v0.2.0) runs the trainer in its own Python 3.13 image. SGLang serves the adapters. Clients use the stock Tinker SDK and need no Loom installation.
 
 ## Choose a recipe
 

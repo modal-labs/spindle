@@ -9,8 +9,8 @@ from .image_dependencies import (
     ignore_config_source,
 )
 
-# Loom v0.1.0
-LOOM_PACKAGE = "loom @ git+https://github.com/modal-labs/loom.git@5abcd4f24b4016cc61b77a908947ef8428bd751f"
+# Loom v0.2.0
+LOOM_PACKAGE = "loom @ git+https://github.com/modal-labs/loom.git@886af9e102d11e2e98704346499349dadd9bb59b"
 base_image = (
     modal.Image.from_registry("nvidia/cuda:13.2.0-base-ubuntu24.04", add_python="3.13")
     .apt_install("build-essential", "git")

@@ -11,7 +11,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 from loom.engine import PackedDocuments, prepare_microbatch
-from loom.kernels.attention.cp_layout import (
+from loom.kernels.attention.cp.layout import (
     aligned_document_lengths,
     document_zigzag_spans,
 )

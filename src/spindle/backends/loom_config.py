@@ -1,4 +1,4 @@
-"""Resolve Loom 0.1.0 presets without importing GPU dependencies on the client."""
+"""Resolve Loom 0.2.0 presets without importing GPU dependencies on the client."""
 
 from __future__ import annotations
 
