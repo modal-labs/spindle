@@ -4,6 +4,10 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ## Unreleased
 
+## 0.1.17 - 2026-12-18
+
+This release adds Loom 0.2.0 as an opt-in LoRA backend, supports Python 3.13, and speeds up large-K multi-target cross-entropy training and CSR tensor transport.
+
 ### Added
 
 - [Loom 0.2.0](docs/loom.md) is an opt-in LoRA backend for GPT-OSS, Qwen3 and Qwen3.5. Select Loom in the deployment picker or deploy a recipe ending in `-loom`. Existing recipes and `spindle deploy --all` keep their current backends.
