@@ -22,7 +22,7 @@ The 32K recipes support 32,768 tokens per document, two concurrent adapters per 
 | `qwen35-9b-instruct-lora-32k-loom` | Qwen/Qwen3.5-9B | 2 × B300 | B200 |
 | `qwen35-35b-a3b-lora-32k-loom` | Qwen/Qwen3.5-35B-A3B | 2 × B300 | 2 × B200 |
 
-The long-context recipes support four concurrent adapters per trainer. They allow sampling mask and probability capture for score centering.
+The long-context recipes support four concurrent adapters per trainer. They allow sampling mask and probability capture for score centering. For unfiltered probability capture use `temperature=1`. The sampler returns the 32 most likely tokens and the sampled token without changing the distribution. For other temperatures use greedy sampling or set `top_k` between 1 and 4096.
 
 | Recipe | Trainer | Per sampler | Max rank | Tinker LoRA settings |
 | --- | --- | --- | --- | --- |

@@ -91,17 +91,23 @@ def backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[LoomBac
     config = loom.TrainingConfig(
         microbatch_tokens=6, head_chunk_size=2, activation_checkpointing=None
     )
+    mount = tmp_path / "checkpoints"
+    volume = tmp_path / "volume"
+    volume.mkdir()
+    mount.symlink_to(volume, target_is_directory=True)
     with torch.random.fork_rng(devices=[]), attention.reference_attention():
         torch.manual_seed(17)
         model = testing.build_test_gpt_oss(num_adapters=2, max_lora_rank=4)
         with closing(
-            LoomBackend(model, config, base_model="tiny", checkpoint_dir=tmp_path)
+            LoomBackend(model, config, base_model="tiny", checkpoint_dir=mount)
         ) as trainer:
             trainer.accept_model("a", SPEC)
             yield trainer
 
 
-def test_policy_update_isolates_slots_and_resumes(backend: LoomBackend) -> None:
+def test_policy_update_isolates_slots_and_resumes(
+    backend: LoomBackend, tmp_path: Path
+) -> None:
     backend.accept_model("b", SPEC)
     with pytest.raises(EngineSaturated):
         backend.accept_model("c", SPEC)
@@ -127,6 +133,7 @@ def test_policy_update_isolates_slots_and_resumes(backend: LoomBackend) -> None:
 
     backend.capture_checkpoint("a", "one", destination="step", include_optimizer=True)
     uri = backend.persist_checkpoint("one", "step")
+    assert Path(uri) == tmp_path / "checkpoints/step/a"
 
     def next_update() -> list[list[float]]:
         backend.forward_backward(batch)

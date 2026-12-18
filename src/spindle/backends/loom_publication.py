@@ -76,7 +76,7 @@ def _volume(variable: str) -> modal.Volume | None:
 def _refresh_checkpoint(root: Path, target: Path, volume: modal.Volume | None) -> Path:
     if volume is not None:
         volume.reload()
-    if target.resolve().parent.parent != root:
+    if target.resolve().parent.parent != root.resolve():
         raise ValueError("checkpoint path is outside configured storage")
 
     backup = target.with_name(f"{RETIRING_PREFIX}{target.name}")
@@ -133,7 +133,8 @@ class LoomSnapshots:
         command_group: dist.ProcessGroup | None = None,
     ) -> None:
         self.trainer = trainer
-        self.checkpoint_dir = Path(checkpoint_dir).resolve()
+        # The control plane expects the mount path even when the volume is a symlink.
+        self.checkpoint_dir = Path(checkpoint_dir).absolute()
         self.base_model = base_model
         self.revision = revision
         self.group = command_group

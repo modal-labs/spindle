@@ -802,6 +802,18 @@ def create_control_plane_app(
             )
             if plan is not None:
                 capture_plan = plan.to_wire_dict()
+                if (
+                    backend_name == "loom"
+                    and plan.sampling_probabilities_mode == "top_k"
+                ):
+                    # The pinned samplers return pre-temperature logprobs.
+                    params = request.get("sampling_params") or {}
+                    if params.get("temperature") not in (None, 1.0):
+                        raise ValueError(
+                            "Unfiltered Loom probability capture requires temperature=1. "
+                            "For other temperatures use bounded top_k sampling."
+                        )
+                    capture_plan["use_output_top_logprobs"] = True
         request_id = (
             await control_plane.submit_sample(request, capture_plan=capture_plan)
             if capture_plan is not None
