@@ -15,11 +15,11 @@ from types import SimpleNamespace
 import httpx
 import modal
 import pytest
-from modal._serialization import serialize
 
 import spindle
 import spindle.backends.deployment as backend
 from spindle.deployments import DeploymentConfig, config_path, load
+from spindle.engines import qwen3_5_4b_full_64k
 from spindle.providers.local import InMemoryKeyValueStore
 from tests.support import RoutedTestStore
 from spindle.providers.modal import (
@@ -38,9 +38,11 @@ from spindle.providers.modal import (
     miles_qwen4_image,
     qwen4_image,
     rollout_image,
+    scoped,
 )
 from spindle.providers.modal.fft_pool import FFTPoolSpec
 from spindle.providers.modal.lora_pool import LoraPoolSpec
+from spindle.run import Pool as ScopedPool
 
 LINUX_ENV_VALUE_LIMIT = 131_072
 
@@ -78,10 +80,34 @@ def builders(monkeypatch):
     monkeypatch.setattr(modal, "exit", lambda: lambda fn: fn)
 
 
+@pytest.mark.usefixtures("builders")
+def test_scoped_gpu_workers_import_from_their_images() -> None:
+    app, *_ = scoped.build_app(
+        qwen3_5_4b_full_64k(),
+        "test",
+        "registry",
+        "key",
+        1,
+        ScopedPool(),
+        ScopedPool(),
+        "checkpoints",
+        modal.Secret.from_dict({}),
+    )
+    for settings, worker in (app.functions["trainer"], *app.servers.values()):
+        assert not settings.get("serialized")
+        module = importlib.import_module(worker.__module__)
+        assert getattr(module, worker.__qualname__) is worker
+    for name, slot, version in [("base_sampler", None, 0), ("latest_sampler", 0, None)]:
+        env = app.servers[name][0]["env"]
+        sampler = json.loads(env["SPINDLE_SCOPED_SAMPLER"])
+        assert (sampler["slot"], sampler["version"]) == (slot, version)
+
+
 @pytest.mark.parametrize(
     "preset,backend,clients,nproc,gpu",
     [
         ("qwen35-9b-lora-16k", "miles_lora", 6, 1, "H100:4"),
+        ("gpt-oss-20b-lora-32k-loom", "loom_lora", 2, 2, "B300:2"),
         ("qwen35-4b-fft-64k", "megatron_fft", 1, 4, ["B300:4", "B200:4"]),
     ],
 )
@@ -96,6 +122,8 @@ def test_trainer_declaration_and_executor_configuration(
     app, trainer = deployment_apps.build_trainer_app(row, platform, image=image)
     assert app.tags["spindle_role"] == "trainer"
     declaration, _ = app.functions["trainer"]
+    for key, value in declaration["env"].items():
+        monkeypatch.setenv(key, value)
     assert declaration["gpu"] == gpu
     assert declaration["ephemeral_disk"] is None
     assert declaration["region"] is None
@@ -129,6 +157,10 @@ def test_trainer_declaration_and_executor_configuration(
     assert kwargs["revision"] == row.trainer_revision()
     assert kwargs["max_models"] == clients
     assert kwargs["nproc"] == nproc
+    if backend == "loom_lora":
+        assert not kwargs["supported_captures"]
+        assert not kwargs["auto_apply_mask"]
+        assert kwargs["capture_store"] is None
     assert (
         kwargs["backend_env"]["SPINDLE_CHECKPOINT_VOLUME"] == "test-custom-checkpoints"
     )
@@ -155,7 +187,9 @@ def test_trainer_live_registry_check(
     row = deployment()
     live = row.model_copy(deep=True)
     live.recipe.trainer_env = {**live.recipe.trainer_env, "BUMP": "1"}
-    _, trainer = deployment_apps.build_trainer_app(row, image="test")
+    app, trainer = deployment_apps.build_trainer_app(row, image="test")
+    for key, value in app.functions["trainer"][0]["env"].items():
+        monkeypatch.setenv(key, value)
     reads = []
     runs = []
 
@@ -186,7 +220,9 @@ def test_multinode_trainer_checks_live_registry_only_on_rank_zero(
     live = row.model_copy(deep=True)
     live.recipe.trainer_env = {**live.recipe.trainer_env, "BUMP": "1"}
     monkeypatch.setattr(modal, "clustered", lambda **_: lambda fn: fn)
-    _, trainer = deployment_apps.build_trainer_app(row, image="test")
+    app, trainer = deployment_apps.build_trainer_app(row, image="test")
+    for key, value in app.functions["trainer"][0]["env"].items():
+        monkeypatch.setenv(key, value)
     reads = []
     runs = []
     monkeypatch.setattr(
@@ -228,7 +264,8 @@ def test_pool_starts_native_server_and_correct_sidecar(builders, monkeypatch, ki
             else FFTPoolSpec(row.definition_id, "job", kind == "latest", 7)
         )
     )
-    app, server = deployment_apps.build_rollout_app(row, pool, image="test-image")
+    row.recipe.trainer_env["TRAINER_ONLY"] = "trainer-only-value"
+    app, server = deployment_apps.build_rollout_app(row, pool)
     assert app.tags["spindle_role"] == "inference"
     assert app.tags["_modal_job_type"] == "serving"
     assert app.tags["_modal_framework"] == "sglang"
@@ -273,8 +310,17 @@ def test_pool_starts_native_server_and_correct_sidecar(builders, monkeypatch, ki
         lambda **kw: calls.append(("fft", kw)) or process,
     )
     monkeypatch.setattr(deployment_apps, "terminate", stops.append)
-    replica = server()
+    assert not settings.get("serialized")
+    assert not settings["include_source"]
+    assert "trainer-only-value" not in settings["env"]["SPINDLE_ROLLOUT_CONFIG"]
+    for key, value in settings["env"].items():
+        monkeypatch.setenv(key, value)
+    worker_class = getattr(
+        importlib.import_module(server.__module__), server.__qualname__
+    )
+    replica = worker_class()
     replica.start()
+    assert calls[0][1]["bulletin_volume"] == row.recipe.platform["storage"]["bulletin"]
     assert supervisors == [
         (
             (process, process),
@@ -321,6 +367,7 @@ def test_pool_starts_native_server_and_correct_sidecar(builders, monkeypatch, ki
     else:
         assert native["weight_update_staging"] == "cpu"
         assert native["weight_version"] == "0"
+        assert calls[0][1]["run_id"] == pool.model_id
         assert calls[0][1]["pinned_version"] == (
             None if kind == "latest" else 0 if kind == "base" else 7
         )
@@ -422,23 +469,26 @@ print(max(len(value) for value in app.TRAINER_DEPLOYMENT_ENV.values()))
     assert longest < LINUX_ENV_VALUE_LIMIT
 
 
-def test_admission_changes_preserve_serialized_trainer(builders):
+def test_trainer_import_and_deployment_identity(builders, monkeypatch):
     first = deployment()
-    old_bytes = serialize(deployment_apps.build_trainer_app(first, image="test")[1])
+    app, trainer = deployment_apps.build_trainer_app(first, image="test")
+    settings, _ = app.functions["trainer"]
+    assert not settings.get("serialized")
+    assert not settings["include_source"]
+    assert (
+        getattr(importlib.import_module(trainer.__module__), trainer.__qualname__)
+        is trainer
+    )
+    for key, value in settings["env"].items():
+        monkeypatch.setenv(key, value)
     changed = first.model_copy(deep=True)
     changed.recipe.trainer_timeout_s = 1
-    new_bytes = serialize(deployment_apps.build_trainer_app(changed, image="test")[1])
-    assert new_bytes == old_bytes
     changed.recipe.trainer_gpu = "H200"
-    assert (
-        serialize(deployment_apps.build_trainer_app(changed, image="test")[1])
-        == old_bytes
-    )
+    updated, _ = deployment_apps.build_trainer_app(changed, image="test")
+    assert updated.functions["trainer"][0]["env"] == settings["env"]
     changed.recipe.name = "other-model"
-    assert (
-        serialize(deployment_apps.build_trainer_app(changed, image="test")[1])
-        != old_bytes
-    )
+    with pytest.raises(ValueError, match="trainer settings"):
+        trainer("instance", changed.model_dump_json(), "ap-frontend")
 
 
 @pytest.mark.parametrize("kind", ["lora", "full"])
@@ -704,7 +754,6 @@ UNUSED_IMAGE_WHITELIST = {
     "sglang-v0.5.23-3db151a",
     # Text-only Qwen3.5 checkpoints, configured by users (docs/deployment-configs.md).
     "miles-v0.2.0-9231c96",
-    "sglang-v0.5.23-6ce41f3",
 }
 
 
@@ -828,7 +877,7 @@ def test_pinned_fork_commits_are_on_the_branch_their_module_names(
     [
         name
         for name in (*deployment_apps.TRAINER_IMAGES, *deployment_apps.SAMPLER_IMAGES)
-        if not name.startswith("megatron-")
+        if not name.startswith(("megatron-", "loom-"))
     ],
 )
 def test_image_names_match_the_fork_commit_they_install(name):

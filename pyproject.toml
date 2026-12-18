@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "modal-spindle"
 dynamic = ["version"]
-requires-python = ">=3.12,<3.13"
+requires-python = ">=3.12,<3.14"
 dependencies = [
     "opentelemetry-exporter-otlp-proto-http>=1.39,<2",
     "opentelemetry-sdk>=1.39,<2",
@@ -298,6 +298,7 @@ exclude = ["src/spindle/proto/*_pb2.py"]
 [tool.ty.analysis]
 # Packages that aren't installed in the dev environment.
 allowed-unresolved-imports = [
+    "loom.**",
     "megatron.**",
     "miles.**",
     "miles_plugins.**",

@@ -4,7 +4,7 @@ These rules apply to everyone who changes this repo, people and coding agents al
 
 ## Before you push
 
-- Python 3.12 with uv: `uv sync --locked --python 3.12`.
+- Use Python 3.13 with `uv sync --locked --python 3.13`. Keep worker code compatible with Python 3.12.
 - `uv run pre-commit run --all-files` (taplo lint, ruff format, ruff check and ty check).
 - `uv run --no-sync pytest -q`.
 

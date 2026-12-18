@@ -18,15 +18,15 @@ Below, we detail how to setup your own Spindle server. See [here](https://modal.
 
 ## Supported training modes
 
-- **Multi-tenant LoRA training.** Several LoRA adapters share a base model on a Miles/Megatron backend, each with its own gradients and optimizer state. This path works with the Tinker SDK out of the box via `create_lora_training_client`. See [Working with Multi-LoRA](docs/multi-lora.md).
+- **Multi-tenant LoRA training.** Several LoRA adapters share a base model on Miles/Megatron or [Loom](docs/loom.md), each with its own gradients and optimizer state. This path works with the Tinker SDK out of the box via `create_lora_training_client`. See [Working with Multi-LoRA](docs/multi-lora.md).
 - **Single-tenant full-parameter training (FFT).** Each run gets dedicated training containers in your Modal workspace. Tinker (v0.25) doesn't natively support FFT, so we added support ourselves using a few Spindle helpers. See [Working with Full Fine-Tunes](docs/full-fine-tunes.md) for more.
 
 ## Install Spindle
 
-Spindle requires Python 3.12. With [uv](https://docs.astral.sh/uv/), create a project, install the library, and install its agent skills:
+Spindle supports Python 3.12 and 3.13. With [uv](https://docs.astral.sh/uv/), create a project, install the library, and install its agent skills:
 
 ```bash
-uv init --python 3.12 my-spindle-project
+uv init --python 3.13 my-spindle-project
 cd my-spindle-project
 uv add 'modal-spindle @ git+https://github.com/modal-projects/spindle.git@v0.1.16'
 uv run spindle skills install
@@ -114,8 +114,9 @@ In a terminal, this starts an interactive deploy. It first checks that each secr
 It then asks:
 
 1. Which models to post-train. None are selected at first; press space to select one.
-2. LoRA or full fine-tuning, for models that support both. LoRA is selected by default.
-3. The longest sequence you'll train on (prompt + completion). Each model gets its smallest bundled config that fits.
+2. LoRA or full fine-tuning, for models that support both. LoRA is selected by default when a Miles recipe is available.
+3. The longest sequence you'll train on (prompt + completion). Spindle finds the smallest fitting config per backend.
+4. Which backend to use when both Miles and Loom fit. Miles stays selected unless you choose Loom.
 
 <img src="docs/assets/spindle-deploy/model-picker.png" alt="Model picker grouped by provider" width="800">
 
@@ -129,12 +130,18 @@ config files:
 
 ```bash
 uv run spindle deploy qwen36-35b-a3b-lora-32k
-uv run spindle deploy --all          # every bundled config
+uv run spindle deploy --all          # excludes opt-in Loom recipes
+```
+
+To use [Loom 0.2.0](docs/loom.md) for LoRA training, select Loom in the picker or deploy a named recipe from this checkout.
+
+```bash
+uv run spindle deploy gpt-oss-20b-lora-32k-loom qwen35-9b-instruct-lora-32k-loom
 ```
 
 Without a terminal and without arguments, `spindle deploy` exits with this guidance instead of deploying. Bundled
-configs live in [`src/spindle/configs`](src/spindle/configs). Each deploy sets the complete list of configs the
-server serves, so include every config you want to keep serving.
+configs live in [`src/spindle/configs`](src/spindle/configs). Each deploy adds or updates the listed configs.
+Other configs on that frontend keep serving.
 
 A single deployment can serve multiple concurrent independent training jobs across different base models, training parameterizations, and experiment scales.
 GPUs are allocated on demand upon the first training/inference requests, so the first step may incur longer cold start and model compilation times. See

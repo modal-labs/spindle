@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
+import sys
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -57,12 +58,8 @@ def run(
     engine.validate()
     latest = latest or Pool()
     pinned = Pool()  # Fixed zero minimum; not a user-facing pool setting.
-    import sys
-
-    if sys.version_info[:2] != (3, 12):
-        raise RuntimeError(
-            "Scoped runs require Python 3.12 to match the bundled runtime images"
-        )
+    if sys.version_info[:2] not in ((3, 12), (3, 13)):
+        raise RuntimeError("Scoped runs require Python 3.12 or 3.13")
     api_key = api_key or "tml-spindle-" + secrets.token_urlsafe(32)
     run_name = name + "-" + uuid.uuid4().hex[:12]
     registry_name = run_name + "-ownership"

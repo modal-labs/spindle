@@ -39,7 +39,6 @@ def deployment():
 
 @pytest.fixture
 def deployed(monkeypatch):
-    monkeypatch.setattr(cli.sys, "version_info", (3, 12, 0))
     state = SimpleNamespace(
         apps=set(),
         configs=[],
@@ -145,9 +144,11 @@ def deployed(monkeypatch):
     return state
 
 
-def test_deploy_all_deploys_bundled_configs(tmp_path, monkeypatch, deployed):
+def test_deploy_all_excludes_opt_in_loom_configs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deployed: SimpleNamespace
+) -> None:
     bundled = config_path("qwen35-9b-lora-16k").parent.glob("[!_]*.py")
-    expected = {load(path).name for path in bundled}
+    expected = {load(path).name for path in bundled if not path.stem.endswith("_loom")}
     monkeypatch.chdir(tmp_path)
     cli.main(["deploy", "--all"])
     assert len(expected) > 1
@@ -488,14 +489,17 @@ def test_validate_never_resolves_or_deploys(monkeypatch, capsys):
     assert "Validated 1 deployment" in capsys.readouterr().out
 
 
-def test_deploy_rejects_python_mismatch_before_remote_changes(monkeypatch):
-    monkeypatch.setattr(cli.sys, "version_info", (3, 11, 0))
+@pytest.mark.parametrize("version", [(3, 11, 0), (3, 14, 0)])
+def test_deploy_rejects_python_mismatch_before_remote_changes(
+    monkeypatch, deployed, version
+):
+    monkeypatch.setattr(cli.sys, "version_info", version)
     monkeypatch.setattr(
-        modal.Dict,
-        "from_name",
+        cli,
+        "deployed_configs",
         lambda *a, **k: pytest.fail("must reject before touching Modal"),
     )
-    with pytest.raises(ValueError, match=r"requires Python 3\.12"):
+    with pytest.raises(ValueError, match=r"requires Python 3\.12 or 3\.13"):
         cli.deploy([deployment()])
 
 

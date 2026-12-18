@@ -3,6 +3,7 @@
 from dataclasses import asdict
 from hashlib import sha256
 
+from spindle.backends.loom_config import LoomBackendConfig
 from spindle.backends.megatron_config import parse_backend_config
 from spindle.backends.miles_config import MilesBackendConfig
 from spindle.config_validation import reject_managed_options
@@ -85,6 +86,9 @@ def backend_config(spec, asset_path="/assets/pending"):
         raise ValueError("trainer_max_clients_per_batch must be positive")
     if spec.checkpoint_persistence_concurrency < 1:
         raise ValueError("checkpoint_persistence_concurrency must be positive")
+    if spec.backend == "loom":
+        loom = LoomBackendConfig.from_recipe(spec, asset_path)
+        return {"loom": loom.model_dump(), "checkpoint_dir": "/checkpoints"}
     if spec.backend == "megatron":
         if spec.trainer_nodes != 1:
             raise ValueError("multi-node training currently requires Miles")
@@ -229,11 +233,27 @@ def resolve_backend_settings(spec, asset_path):
         **serving_options(spec, draft_model_path),
     }
     if spec.parameterization == "lora":
-        miles = MilesBackendConfig(**trainer["miles"])
+        if spec.backend == "loom":
+            lora = LoomBackendConfig(**trainer["loom"])
+            inference.setdefault("dtype", "bfloat16")
+            inference.setdefault("max_queued_requests", 32)
+            inference.setdefault("max_loaded_loras", 8)
+            inference.setdefault("max_loras_per_batch", 4)
+            # The MXFP4 experts require SGLang's Marlin path with legacy Triton LoRA.
+            mxfp4 = lora.expert_weights == "mxfp4"
+            inference.setdefault("lora_backend", "triton" if mxfp4 else "triton_v2")
+            if lora.has_experts:
+                inference.setdefault(
+                    "moe_runner_backend", "marlin" if mxfp4 else "lora_triton"
+                )
+                reject_managed_options(spec.sglang_cfg, {"experts_shared_outer_loras"})
+                inference["experts_shared_outer_loras"] = True
+        else:
+            lora = MilesBackendConfig(**trainer["miles"])
         inference.update(
             enable_lora=True,
-            max_lora_rank=miles.max_lora_rank,
-            lora_target_modules=list(miles.peft_target_modules),
+            max_lora_rank=lora.max_lora_rank,
+            lora_target_modules=list(lora.peft_target_modules),
         )
         inference.setdefault("max_loaded_loras", 64)
         inference.setdefault("max_loras_per_batch", 8)
