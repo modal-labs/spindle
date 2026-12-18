@@ -4,6 +4,10 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ## Unreleased
 
+### Changed
+
+- Training calls with 2-D `target_tokens`, such as distillation over several candidate labels, collect their logprobs in one pass instead of one pass per label column.
+
 ## 0.1.16 - 2026-12-17
 
 This release adds images for text-only Qwen3.5 checkpoints.

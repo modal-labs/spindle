@@ -134,6 +134,19 @@ def _install_v012_hooks(tinker_losses) -> None:
         ]
         if not any(widths):
             return original_outputs(args, batch, log_probs, per_datum_losses)
+        if _context_parallel_size(args) == 1:
+            outputs = original_outputs(
+                args,
+                batch,
+                [log_prob.reshape(-1) for log_prob in log_probs],
+                per_datum_losses,
+            )
+            return [
+                {**output, "logprobs": output["logprobs"].reshape(-1, width)}
+                if width
+                else output
+                for output, width in zip(outputs, widths, strict=True)
+            ]
         columns = [
             original_outputs(
                 args,
