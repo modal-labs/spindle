@@ -4,6 +4,11 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ## Unreleased
 
+### Added
+
+- Read-only and cross-environment model asset volumes (`platform.storage.assets_read_only`, `platform.storage.assets_environment`). Read-only volumes mount via `Volume.read_only()`, verify existing directories on `prepare_model_assets`, and reject writable cross-environment mounts.
+- Multi-host GB200 NVL72 Modal trainer cluster support: `experimental_options={"fabric_size": N}` without AWS EFA on GB200, isolated `MODAL_FUNCTION_RUNTIME=runc` subprocess deployment, non-Ray `torchrun` head/follower process launch, libc `getifaddrs()` IPv6 Gloo interface discovery, and fail-closed `get_fabric_peers()`.
+
 ## 0.1.17 - 2026-12-18
 
 This release adds Loom 0.2.0 as an opt-in LoRA backend, supports Python 3.13, and speeds up large-K multi-target cross-entropy training and CSR tensor transport.
