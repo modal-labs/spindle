@@ -6,7 +6,7 @@
 
 ## Install
 
-`uv add 'modal-spindle @ git+https://github.com/modal-projects/spindle.git'`. Python 3.12 for scoped runs and deploys. Select the Modal workspace and `MODAL_ENVIRONMENT` before creating secrets.
+`uv add 'modal-spindle @ git+https://github.com/modal-projects/spindle.git'`. Python 3.12 or 3.13 for scoped runs and deploys. Select the Modal workspace and `MODAL_ENVIRONMENT` before creating secrets.
 
 ## Credentials
 

@@ -120,10 +120,8 @@ def deploy(configs, *, refresh_trainers=(), refresh_inference=(), run_steps=None
     The listed configs are added to or updated in the frontend's registry;
     recipes it already serves and that are not listed keep serving.
     """
-    if sys.version_info[:2] != (3, 12):
-        raise ValueError(
-            "Python deployment requires Python 3.12 to match the serialized GPU runtime images"
-        )
+    if sys.version_info[:2] not in ((3, 12), (3, 13)):
+        raise ValueError("Python deployment requires Python 3.12 or 3.13")
     trainers = set(refresh_trainers)
     inference = set(refresh_inference)
     names = {deployment.name for deployment in configs}

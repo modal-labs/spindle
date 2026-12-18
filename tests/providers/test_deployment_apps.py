@@ -15,7 +15,6 @@ from types import SimpleNamespace
 import httpx
 import modal
 import pytest
-from modal._serialization import serialize
 
 import spindle
 import spindle.backends.deployment as backend
@@ -96,6 +95,8 @@ def test_trainer_declaration_and_executor_configuration(
     app, trainer = deployment_apps.build_trainer_app(row, platform, image=image)
     assert app.tags["spindle_role"] == "trainer"
     declaration, _ = app.functions["trainer"]
+    for key, value in declaration["env"].items():
+        monkeypatch.setenv(key, value)
     assert declaration["gpu"] == gpu
     assert declaration["ephemeral_disk"] is None
     assert declaration["region"] is None
@@ -155,7 +156,9 @@ def test_trainer_live_registry_check(
     row = deployment()
     live = row.model_copy(deep=True)
     live.recipe.trainer_env = {**live.recipe.trainer_env, "BUMP": "1"}
-    _, trainer = deployment_apps.build_trainer_app(row, image="test")
+    app, trainer = deployment_apps.build_trainer_app(row, image="test")
+    for key, value in app.functions["trainer"][0]["env"].items():
+        monkeypatch.setenv(key, value)
     reads = []
     runs = []
 
@@ -186,7 +189,9 @@ def test_multinode_trainer_checks_live_registry_only_on_rank_zero(
     live = row.model_copy(deep=True)
     live.recipe.trainer_env = {**live.recipe.trainer_env, "BUMP": "1"}
     monkeypatch.setattr(modal, "clustered", lambda **_: lambda fn: fn)
-    _, trainer = deployment_apps.build_trainer_app(row, image="test")
+    app, trainer = deployment_apps.build_trainer_app(row, image="test")
+    for key, value in app.functions["trainer"][0]["env"].items():
+        monkeypatch.setenv(key, value)
     reads = []
     runs = []
     monkeypatch.setattr(
@@ -228,7 +233,8 @@ def test_pool_starts_native_server_and_correct_sidecar(builders, monkeypatch, ki
             else FFTPoolSpec(row.definition_id, "job", kind == "latest", 7)
         )
     )
-    app, server = deployment_apps.build_rollout_app(row, pool, image="test-image")
+    row.recipe.trainer_env["TRAINER_ONLY"] = "trainer-only-value"
+    app, server = deployment_apps.build_rollout_app(row, pool)
     assert app.tags["spindle_role"] == "inference"
     assert app.tags["_modal_job_type"] == "serving"
     assert app.tags["_modal_framework"] == "sglang"
@@ -273,8 +279,17 @@ def test_pool_starts_native_server_and_correct_sidecar(builders, monkeypatch, ki
         lambda **kw: calls.append(("fft", kw)) or process,
     )
     monkeypatch.setattr(deployment_apps, "terminate", stops.append)
-    replica = server()
+    assert not settings.get("serialized")
+    assert not settings["include_source"]
+    assert "trainer-only-value" not in settings["env"]["SPINDLE_ROLLOUT_CONFIG"]
+    for key, value in settings["env"].items():
+        monkeypatch.setenv(key, value)
+    worker_class = getattr(
+        importlib.import_module(server.__module__), server.__qualname__
+    )
+    replica = worker_class()
     replica.start()
+    assert calls[0][1]["bulletin_volume"] == row.recipe.platform["storage"]["bulletin"]
     assert supervisors == [
         (
             (process, process),
@@ -321,6 +336,7 @@ def test_pool_starts_native_server_and_correct_sidecar(builders, monkeypatch, ki
     else:
         assert native["weight_update_staging"] == "cpu"
         assert native["weight_version"] == "0"
+        assert calls[0][1]["run_id"] == pool.model_id
         assert calls[0][1]["pinned_version"] == (
             None if kind == "latest" else 0 if kind == "base" else 7
         )
@@ -422,23 +438,26 @@ print(max(len(value) for value in app.TRAINER_DEPLOYMENT_ENV.values()))
     assert longest < LINUX_ENV_VALUE_LIMIT
 
 
-def test_admission_changes_preserve_serialized_trainer(builders):
+def test_trainer_import_and_deployment_identity(builders, monkeypatch):
     first = deployment()
-    old_bytes = serialize(deployment_apps.build_trainer_app(first, image="test")[1])
+    app, trainer = deployment_apps.build_trainer_app(first, image="test")
+    settings, _ = app.functions["trainer"]
+    assert not settings.get("serialized")
+    assert not settings["include_source"]
+    assert (
+        getattr(importlib.import_module(trainer.__module__), trainer.__qualname__)
+        is trainer
+    )
+    for key, value in settings["env"].items():
+        monkeypatch.setenv(key, value)
     changed = first.model_copy(deep=True)
     changed.recipe.trainer_timeout_s = 1
-    new_bytes = serialize(deployment_apps.build_trainer_app(changed, image="test")[1])
-    assert new_bytes == old_bytes
     changed.recipe.trainer_gpu = "H200"
-    assert (
-        serialize(deployment_apps.build_trainer_app(changed, image="test")[1])
-        == old_bytes
-    )
+    updated, _ = deployment_apps.build_trainer_app(changed, image="test")
+    assert updated.functions["trainer"][0]["env"] == settings["env"]
     changed.recipe.name = "other-model"
-    assert (
-        serialize(deployment_apps.build_trainer_app(changed, image="test")[1])
-        != old_bytes
-    )
+    with pytest.raises(ValueError, match="trainer settings"):
+        trainer("instance", changed.model_dump_json(), "ap-frontend")
 
 
 @pytest.mark.parametrize("kind", ["lora", "full"])

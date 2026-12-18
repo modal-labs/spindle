@@ -23,10 +23,10 @@ Below, we detail how to setup your own Spindle server. See [here](https://modal.
 
 ## Install Spindle
 
-Spindle requires Python 3.12. With [uv](https://docs.astral.sh/uv/), create a project, install the library, and install its agent skills:
+Spindle supports Python 3.12 and 3.13. With [uv](https://docs.astral.sh/uv/), create a project, install the library, and install its agent skills:
 
 ```bash
-uv init --python 3.12 my-spindle-project
+uv init --python 3.13 my-spindle-project
 cd my-spindle-project
 uv add 'modal-spindle @ git+https://github.com/modal-projects/spindle.git@v0.1.16'
 uv run spindle skills install
