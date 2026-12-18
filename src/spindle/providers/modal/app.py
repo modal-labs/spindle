@@ -39,6 +39,11 @@ from .checkpoint_storage import (
     ModalCheckpointStorage,
 )
 from .deployment import image_builder_env, trainer_deployment_env
+from .deployment_apps import (
+    assets_are_read_only,
+    assets_volume,
+    runs_on_gb200,
+)
 from .deployment_configs import (
     FRONTEND_SETTINGS_ENV,
     WORKER_CONFIG_ENV,
@@ -184,16 +189,21 @@ async def deployed_pools():
     ]
 
 
-model_assets = modal.Volume.from_name(
-    PLATFORM["storage"]["assets"],
-    create_if_missing=True,
-)
+model_assets = assets_volume(PLATFORM)
+ASSETS_READ_ONLY = assets_are_read_only(PLATFORM)
 API_SECRET_NAME = PLATFORM["secrets"]["api"]
 HF_SECRET_NAME = PLATFORM["secrets"]["huggingface"]
 proxy_secret = modal.Secret.from_name(
     PLATFORM["secrets"]["sampler_proxy"],
     required_keys=["MODAL_PROXY_TOKEN_ID", "MODAL_PROXY_TOKEN_SECRET"],
 )
+
+
+def _nonempty_directory(path: str) -> bool:
+    if not os.path.isdir(path):
+        return False
+    with os.scandir(path) as entries:
+        return next(entries, None) is not None
 
 
 @app.function(
@@ -222,6 +232,8 @@ async def prepare_model_assets(definition_id: str) -> None:
                 definition.draft_asset_path,
             )
         )
+    if ASSETS_READ_ONLY:
+        await model_assets.reload.aio()
     for repo_id, revision, checkpoint in assets:
         checkpoint = os.path.normpath(checkpoint)  # noqa: ASYNC240 - lexical normalization, no I/O
         if (
@@ -229,13 +241,20 @@ async def prepare_model_assets(definition_id: str) -> None:
             or checkpoint == MODEL_ASSET_ROOT
         ):
             raise ValueError(f"invalid model asset path: {checkpoint}")
+        if ASSETS_READ_ONLY:
+            if not await asyncio.to_thread(_nonempty_directory, checkpoint):
+                raise FileNotFoundError(
+                    f"pre-staged model assets missing on read-only volume: {checkpoint}"
+                )
+            continue
         await asyncio.to_thread(
             snapshot_download,
             repo_id=repo_id,
             revision=revision or None,
             local_dir=checkpoint,
         )
-    await model_assets.commit.aio()
+    if not ASSETS_READ_ONLY:
+        await model_assets.commit.aio()
     StartupTimeline(
         "model-assets", origin=started, labels={"path": definition.asset_path}
     ).mark("assets_ready")
@@ -323,6 +342,10 @@ def _weights_of(definition) -> str:
     draft = definition.draft_asset_path
     draft_revision = definition.recipe.inference_draft_model_revision
     suffix = f"|draft:{draft}@{draft_revision}" if draft else ""
+    storage = PLATFORM["storage"]
+    assets_env = storage.get("assets_environment") or ""
+    if ASSETS_READ_ONLY or assets_env:
+        suffix += f"|vol:{assets_env}/{storage['assets']}"
     return f"{definition.asset_path}@{definition.recipe.weights_revision}{suffix}"
 
 
@@ -1120,6 +1143,8 @@ def _deploy_app(deployment, role: str) -> None:
         WORKER_CONFIG_ENV: deployment.model_dump_json(),
         WORKER_ROLE_ENV: role,
     }
+    if role == "trainer" and runs_on_gb200(deployment.recipe.trainer_gpu):
+        env["MODAL_FUNCTION_RUNTIME"] = "runc"
     result = subprocess.run(command, env=env, capture_output=True, text=True)
     if result.returncode:
         raise RuntimeError(

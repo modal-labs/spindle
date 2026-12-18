@@ -5,6 +5,7 @@ import json
 import subprocess
 import time
 from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -1785,3 +1786,61 @@ def test_deploy_apps_stops_what_it_deployed_for_a_config_removed_meanwhile(monke
     asyncio.run(modal_app.deploy_apps.local(recipe.name))
     assert stopped == [recipe.trainer_app_name]
     modal_app._start_weights_download.assert_not_awaited()
+
+
+@pytest.mark.parametrize("present", [True, False])
+def test_prepare_model_assets_read_only_verifies_without_writing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, present: bool
+) -> None:
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    registry = InMemoryKeyValueStore()
+    events: list[str] = []
+
+    async def reload_vol() -> None:
+        events.append("reload")
+
+    async def commit_vol() -> None:
+        events.append("commit")
+
+    def download(**_kwargs: object) -> None:
+        events.append("download")
+
+    monkeypatch.setattr(modal_app, "ASSETS_READ_ONLY", True)
+    monkeypatch.setattr(modal_app, "MODEL_ASSET_ROOT", str(tmp_path))
+    monkeypatch.setattr(modal_app, "shared_kv", lambda: RoutedTestStore(registry))
+    monkeypatch.setattr(modal_app, "snapshot_download", download)
+    monkeypatch.setattr(
+        modal_app,
+        "model_assets",
+        SimpleNamespace(
+            reload=SimpleNamespace(aio=reload_vol),
+            commit=SimpleNamespace(aio=commit_vol),
+        ),
+    )
+
+    definition = asyncio.run(modal_app.module_for(FULL_DEFINITION))
+    target = tmp_path / definition.weights_repo
+    if present:
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "config.json").write_text("{}")
+
+    async def fake_module_for(_definition_id: str, check: bool = False) -> object:
+        return SimpleNamespace(
+            definition_id=definition.definition_id,
+            weights_repo=definition.weights_repo,
+            asset_path=str(target),
+            draft_asset_path="",
+            recipe=definition.recipe,
+        )
+
+    monkeypatch.setattr(modal_app, "module_for", fake_module_for)
+
+    if present:
+        asyncio.run(modal_app.prepare_model_assets.local(FULL_DEFINITION))
+        assert events == ["reload"]
+        key = asyncio.run(modal_app._weights_ready_key(FULL_DEFINITION))
+        assert asyncio.run(registry.get(key))
+    else:
+        with pytest.raises(FileNotFoundError, match="read-only volume"):
+            asyncio.run(modal_app.prepare_model_assets.local(FULL_DEFINITION))
+        assert events == ["reload"]
