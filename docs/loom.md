@@ -73,6 +73,8 @@ sampler = trainer.save_weights_and_get_sampling_client()
 
 Use the new sampler for the next rollout. To resume training, save with `trainer.save_state(name)` and pass the resulting path to `service.create_training_client_from_state_with_optimizer(path)`. A Loom training checkpoint requires the same model revision and LoRA settings. A sampler export contains only the adapter weights and configuration.
 
+See the [Qwen3.5-9B MATH comparison](lora_validation.md#qwen35-9b-on-math-with-loom-and-miles) for reward curves from Loom, Miles/Megatron and Tinker over 180 training batches.
+
 ## Configure a trainer
 
 Set `backend = "loom"` and `parameterization = "lora"` in a [deployment config](deployment-configs.md), or subclass a bundled recipe. Spindle pins both workers to the same [checkpoint revision](../src/spindle/backends/loom_config.py). That file also lists the additional checkpoints available for custom recipes. Size the trainer and sampler for the chosen model.
