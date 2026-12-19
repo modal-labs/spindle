@@ -6,12 +6,37 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ### Added
 
+- [Loom](docs/loom.md) adds long-context LoRA recipes for Qwen4, DeepSeek-V4.1-Flash-1214 and Inkling-2-Small.
+- Loom supports score centering and replay losses with sampling masks and probabilities.
+- Loom can publish sampler snapshots in parallel.
+- Loom saves Hugging Face PEFT checkpoints and restores compatible Miles v0.2.0 DCP checkpoints.
 - Add `qwen35-9b-vision-lora-16k`, a Qwen3.5-9B LoRA recipe that trains on prompts with images. Send images as `ImageChunk`s in `ModelInput`; the vision tower stays frozen. Sampling does not accept images. See [Image inputs](docs/deployment-configs.md#image-inputs).
 
 ### Fixed
 
 - On Miles LoRA recipes, a training request the trainer rejects before running it, such as a datum over the context length or with mismatched target lengths, no longer fails other clients' requests that were batched with it.
 - Training usage now counts image positions for an `ImageChunk` sent without `expected_tokens`.
+
+## 0.1.17 - 2026-12-18
+
+This release adds Loom 0.2.0 as an opt-in LoRA backend, supports Python 3.13, and speeds up large-K multi-target cross-entropy training and CSR tensor transport.
+
+### Added
+
+- [Loom 0.2.0](docs/loom.md) is an opt-in LoRA backend for GPT-OSS, Qwen3 and Qwen3.5. Select Loom in the deployment picker or deploy a recipe ending in `-loom`. Existing recipes and `spindle deploy --all` keep their current backends.
+- You can install Spindle, deploy models and use scoped runs with Python 3.13. Python 3.12 remains supported. GPU workers import the Spindle source under the Python version bundled in their image.
+
+### Changed
+
+- Multi-target `cross_entropy` training (2-D `target_tokens` and `weights`, such as knowledge distillation over many candidates per position) now packs response rows into one chunked vocabulary-parallel pass on Miles, gathers per-datum logprobs in one transfer (including across context-parallel ranks), and keeps CSR tensors and protobuf logprob responses in NumPy arrays from API ingress through trainer output encoding.
+
+## 0.1.16 - 2026-12-17
+
+This release adds images for text-only Qwen3.5 checkpoints.
+
+### Added
+
+- Text-only Qwen3.5 checkpoints, saved from `Qwen3_5ForCausalLM` with a flat `qwen3_5_text` config, train with native or Megatron Bridge LoRA and serve LoRA adapters. Use the `miles-v0.2.0-9231c96` trainer image and the `sglang-v0.5.23-6ce41f3` sampler image. Bridge training now runs in BF16 even when the checkpoint was saved in FP32. See [deployment configs](docs/deployment-configs.md#text-only-qwen35-checkpoints).
 
 ## 0.1.15 - 2026-12-15
 

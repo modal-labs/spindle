@@ -150,7 +150,7 @@ async def _delete_checkpoint(uri: str) -> None:
 
 
 base_image = (
-    modal.Image.debian_slim(python_version="3.12")
+    modal.Image.debian_slim()
     .apt_install("git")
     .pip_install(*CORE_PACKAGES, TINKER_PACKAGE)
     .pip_install(STITCH_PACKAGE, "huggingface-hub")

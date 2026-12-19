@@ -2,6 +2,7 @@ import asyncio
 import base64
 import json
 import math
+from pathlib import Path
 import struct
 
 import httpx
@@ -281,11 +282,12 @@ def test_invalid_training_offsets_rejected(offsets):
         _datum_row(datum, "ppo", 0)
 
 
-def test_support_probabilities_are_requested_as_sampling_logprobs_mode(tmp_path):
+@pytest.mark.parametrize("unfiltered", [False, True])
+def test_sampling_probabilities_roundtrip(tmp_path: Path, unfiltered: bool) -> None:
     sent = []
     store = InMemoryCaptureStore()
 
-    def sglang(req):
+    def sglang(req: httpx.Request) -> httpx.Response:
         sent.append(json.loads(req.content))
         mask = [[5, 7], [6, 8, 9]]
         rows = [
@@ -293,8 +295,18 @@ def test_support_probabilities_are_requested_as_sampling_logprobs_mode(tmp_path)
             [math.log(0.2), math.log(0.5), math.log(0.3)],
         ]
         meta = captured()
-        meta["output_token_sampling_mask"] = mask
-        meta["output_token_sampling_logprobs"] = rows
+        if unfiltered:
+            meta = {
+                "finish_reason": "length",
+                "output_token_logprobs": [[math.log(0.4), 5], [math.log(0.2), 6]],
+                "output_top_logprobs": [
+                    [[math.log(0.6), 7], [math.log(0.4), 5]],
+                    [[math.log(0.5), 8], [math.log(0.3), 9]],
+                ],
+            }
+        else:
+            meta["output_token_sampling_mask"] = mask
+            meta["output_token_sampling_logprobs"] = rows
         return httpx.Response(
             200, json={"meta_info": meta, "text": "", "output_ids": [5, 6]}
         )
@@ -306,7 +318,7 @@ def test_support_probabilities_are_requested_as_sampling_logprobs_mode(tmp_path)
         capture_store=store,
     )
 
-    async def run():
+    async def run() -> types.ForwardBackwardInput:
         async with (
             sidecar.router.lifespan_context(sidecar),
             httpx.AsyncClient(
@@ -321,12 +333,19 @@ def test_support_probabilities_are_requested_as_sampling_logprobs_mode(tmp_path)
                         "routed_experts": False,
                         "sampling_mask": True,
                         "sampling_probabilities": True,
+                        "sampling_probabilities_mode": "top_k"
+                        if unfiltered
+                        else "support",
+                        "use_output_top_logprobs": unfiltered,
                     },
                     "payload": {
                         "prompt": {
                             "chunks": [{"type": "encoded_text", "tokens": [1, 2, 3]}]
                         },
-                        "sampling_params": {"max_tokens": 2, "temperature": 0.7},
+                        "sampling_params": {
+                            "max_tokens": 2,
+                            "temperature": 1.0 if unfiltered else 0.7,
+                        },
                         "num_samples": 1,
                     },
                 },
@@ -342,11 +361,20 @@ def test_support_probabilities_are_requested_as_sampling_logprobs_mode(tmp_path)
         )
 
     payload = asyncio.run(run())
-    assert sent[0]["sampling_logprobs_mode"] == "support"
-    assert sent[0]["return_sampling_mask"] is True
+    if unfiltered:
+        assert "sampling_logprobs_mode" not in sent[0]
+        assert "return_sampling_mask" not in sent[0]
+        assert sent[0]["top_logprobs_num"] == 32
+        assert sent[0]["sampling_params"].get("top_k", -1) == -1
+        assert payload.loss_fn_config and payload.loss_fn_config["head_tail"] == 1.0
+    else:
+        assert sent[0]["sampling_logprobs_mode"] == "support"
+        assert sent[0]["return_sampling_mask"] is True
     assert "return_sampling_probabilities" not in sent[0]
     inputs = payload.data[0].loss_fn_inputs
     assert inputs["sampling_mask_logprobs"].data == pytest.approx(
-        [math.log(0.4), math.log(0.6), math.log(0.2), math.log(0.5), math.log(0.3)]
+        [math.log(0.6), math.log(0.4), math.log(0.5), math.log(0.3)]
+        if unfiltered
+        else [math.log(0.4), math.log(0.6), math.log(0.2), math.log(0.5), math.log(0.3)]
     )
     assert inputs["logprobs"].data[-2:] == pytest.approx([math.log(0.4), math.log(0.2)])

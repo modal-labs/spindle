@@ -19,7 +19,12 @@ from tinker.types.forward_backward_input import ForwardBackwardInput
 
 from spindle.encoding import canonical_json
 from spindle.proto.responses import EncodedResult, encode_forward_backward_exact
-from spindle.tensor_data import ArrayTensorData
+from spindle.tensor_data import (
+    ArrayTensorData,
+    raw_sparse_col,
+    raw_sparse_crow,
+    raw_tensor_values,
+)
 
 from .api import BATCHED_OPERATIONS, Command, OperationKind
 
@@ -32,18 +37,7 @@ _INT16_MIN, _INT16_MAX = -32768, 32767
 _INT32_MIN, _INT32_MAX = -(2**31), 2**31 - 1
 
 
-def _tensor_raw_values(tensor) -> object:
-    state = getattr(tensor, "__dict__", {})
-    if "data" not in state and state.get("_array") is not None:
-        return state["_array"]
-    if state.get("_numpy") is not None:
-        return state["_numpy"]
-    return tensor.data
-
-
 def _compact_int_dtype(packed: np.ndarray) -> str:
-    if packed.size == 0:
-        return "<i8"
     low = int(packed.min())
     high = int(packed.max())
     if _INT16_MIN <= low and high <= _INT16_MAX:
@@ -87,7 +81,9 @@ def encode_payload(payload: ForwardBackwardInput) -> bytes:
         # truncate floats or round large integers during transport.
         if dtype is None:
             packed = np.asarray(values)
-            if packed.dtype.kind in "iu":
+            if packed.size == 0:
+                dtype = "<f8"
+            elif packed.dtype.kind in "iu":
                 if (
                     packed.dtype.kind == "u"
                     and packed.size
@@ -129,16 +125,14 @@ def encode_payload(payload: ForwardBackwardInput) -> bytes:
         for name, tensor in sorted(datum.loss_fn_inputs.items()):
             if tensor.dtype not in {"int64", "float32"}:
                 raise ValueError(f"unsupported training dtype: {tensor.dtype}")
+            crow = raw_sparse_crow(tensor)
+            col = raw_sparse_col(tensor)
             inputs[name] = {
-                "data": array(_tensor_raw_values(tensor)),
+                "data": array(raw_tensor_values(tensor)),
                 "dtype": tensor.dtype,
                 "shape": tensor.shape,
-                "sparse_crow_indices": None
-                if tensor.sparse_crow_indices is None
-                else array(tensor.sparse_crow_indices, "<i8"),
-                "sparse_col_indices": None
-                if tensor.sparse_col_indices is None
-                else array(tensor.sparse_col_indices, "<i8"),
+                "sparse_crow_indices": None if crow is None else array(crow, "<i8"),
+                "sparse_col_indices": None if col is None else array(col, "<i8"),
             }
         data.append({"chunks": chunks, "inputs": inputs})
     metadata = canonical_json(
@@ -195,8 +189,8 @@ def decode_payload(body: bytes | memoryview) -> ForwardBackwardInput:
                 raw,
                 dtype=tensor["dtype"],
                 shape=tensor["shape"],
-                sparse_crow_indices=array(tensor["sparse_crow_indices"]),
-                sparse_col_indices=array(tensor["sparse_col_indices"]),
+                sparse_crow_indices=raw_array(tensor["sparse_crow_indices"]),
+                sparse_col_indices=raw_array(tensor["sparse_col_indices"]),
             )
         data.append(
             Datum.model_construct(model_input=model_input, loss_fn_inputs=inputs)
@@ -248,7 +242,11 @@ def encode_results(results: tuple[object, ...], telemetry: dict | None = None) -
     """Frame forward/backward results: protobuf where it is exact, JSON otherwise."""
     kinds, bodies = [], []
     for result in results:
-        encoded = encode_forward_backward_exact(result)
+        encoded = (
+            result
+            if isinstance(result, EncodedResult)
+            else encode_forward_backward_exact(result)
+        )
         if encoded is None:
             kinds.append("json")
             bodies.append(json.dumps(result, allow_nan=False).encode())

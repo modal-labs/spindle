@@ -4,6 +4,21 @@ Our primary validation so far has been multi-lora async RL with Spindle's Miles 
 
 (Note in all the plots step 0 typically incurs cold-start/compilation times). 
 
+## Qwen3.5-9B on MATH with Loom and Miles
+
+After 180 batches of LoRA training, Loom and Miles/Megatron both reached about
+0.80 greedy probe reward, up from about 0.28. Tinker reached that range earlier.
+The final 12-batch mean training reward was about 0.70 for Loom and 0.76 for
+Miles/Megatron.
+
+![Qwen3.5-9B MATH reward and trainer–sampler log probability gap over 180 batches for LoRA and full fine-tuning](assets/lora-validation/qwen3-5-9b-loom-math.png)
+
+This comparison predates the Spindle integration. The LoRA runs merged adapters
+into BF16 weights for sampling. The mean absolute gap between trainer and sampler
+log probabilities peaked near 0.09 nats for Loom and 0.10 for Miles/Megatron.
+[Spindle's Loom recipes](loom.md) load adapters directly in SGLang and support
+LoRA only. The full fine-tuning panels show separate runs for context.
+
 ## GSM8K and DAPO Math: Qwen3.5-9B-Base
 
 ### Async RL: Spindle versus Miles
