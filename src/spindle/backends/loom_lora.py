@@ -29,10 +29,12 @@ from .loom_config import (
     DEEPSEEK,
     DEEPSEEK_ATTENTION,
     DEEPSEEK_SHARED,
+    QWEN_TEXT,
     LoomBackendConfig,
     check_lora_request,
 )
 from .loom_publication import LoomSnapshots
+from .loom_qwen_text import build_qwen_text
 from .loom_replay import bind_replay_forward
 
 
@@ -288,6 +290,16 @@ class LoomBackend(Backend):
 def _build_model(
     spec: LoomBackendConfig, layout: loom.Parallelism, device: torch.device
 ) -> Model:
+    if spec.preset == QWEN_TEXT:
+        text_model = build_qwen_text(
+            Path(spec.hf_checkpoint), device, spec.max_context_length
+        )
+        text_model.attach_adapters(
+            (loom.LoRAConfig(spec.max_lora_rank),) * spec.num_adapters
+        )
+        text_model.max_lora_rank = spec.max_lora_rank
+        set_adapter_layout(text_model, (None,) * spec.num_adapters)
+        return text_model.train()
     if spec.preset == DEEPSEEK:
         # Loom's default attachment also trains routed experts and wo_a, which the sampler cannot load.
         model = build_deepseek(

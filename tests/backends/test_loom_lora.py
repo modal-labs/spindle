@@ -354,3 +354,46 @@ def test_universal_peft_checkpoint_restores_across_max_lora_rank(
             assert actual_after.loss_fn_outputs[0]["logprobs"].data == pytest.approx(
                 expected_after.loss_fn_outputs[0]["logprobs"].data
             )
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_flat_qwen35_expanded_vocab(tmp_path: Path, sharded: bool) -> None:
+    transformers = pytest.importorskip("transformers")
+    adapters = pytest.importorskip("loom.adapters")
+    config = transformers.Qwen3_5TextConfig(
+        vocab_size=252416,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=16,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        layer_types=["linear_attention", "full_attention"],
+        tie_word_embeddings=True,
+        rope_parameters={
+            "rope_type": "default",
+            "rope_theta": 10000000,
+            "partial_rotary_factor": 0.25,
+        },
+    )
+    reference = transformers.Qwen3_5ForCausalLM(config)
+    reference.save_pretrained(tmp_path, max_shard_size="10MB" if sharded else "1GB")
+    recipe = load(config_path("qwen35-0-8b-lora-32k-loom"))
+    recipe.model = "example/custom-text"
+    recipe.weights_revision = "a" * 40
+    recipe.loom_cfg.update(preset="qwen3.5-text", max_lora_rank=4)
+    recipe.trainer_max_clients_per_instance = 1
+    spec = LoomBackendConfig.from_recipe(recipe, str(tmp_path))
+    model = _build_model(spec, loom.Parallelism(), torch.device("cpu"))
+    assert model.vocab_size == 252416
+    assert model.lm_head.weight is model.backbone.embed_tokens.weight
+    torch.testing.assert_close(
+        model.lm_head.weight[-1], reference.model.embed_tokens.weight[-1].bfloat16()
+    )
+    adapters.set_adapter_layout(model, (loom.LoRAConfig(4),))
+    assert model.lm_head.lora_B.weight.shape == (252416, 4)
+    assert "model.layers.0.linear_attn.in_proj_qkv.lora_A.weight" in model.state_dict()

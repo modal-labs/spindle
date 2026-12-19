@@ -113,3 +113,18 @@ def test_qwen35_08b_loom_deployment() -> None:
         == 32768
     )
     assert deployment.recipe.sampler_persistence_concurrency == 8
+
+
+def test_custom_qwen35_text_pins_both_workers() -> None:
+    recipe = load(config_path("qwen35-0-8b-lora-32k-loom"))
+    recipe.model = "example/custom-text"
+    recipe.loom_cfg["preset"] = "qwen3.5-text"
+    with pytest.raises(ValueError, match="weights_revision"):
+        DeploymentConfig.create(recipe)
+    recipe.weights_revision = "a" * 40
+    deployment = DeploymentConfig.create(recipe)
+    trainer = deployment.trainer_settings["loom"]
+    assert trainer["hf_checkpoint"] == deployment.asset_path
+    assert deployment.asset_path.endswith(f"/{recipe.model}/{recipe.weights_revision}")
+    assert trainer["dp"] == 2 and trainer["cp"] == 1
+    assert "lm_head" in deployment.inference_settings["lora_target_modules"]

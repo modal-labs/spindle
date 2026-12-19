@@ -4,6 +4,10 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ## Unreleased
 
+### Added
+
+- Loom can load [flat Qwen3.5 text checkpoints](docs/deployment-configs.md#text-only-qwen35-checkpoints) with a custom vocabulary using `loom_cfg.preset = "qwen3.5-text"` and a pinned weights revision.
+
 ## 0.2.0 - 2026-12-18
 
 This release adds six Loom recipes, parallel sampler exports and support for resuming compatible Miles training runs on Loom.
