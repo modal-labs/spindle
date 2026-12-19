@@ -4,13 +4,20 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ## Unreleased
 
+## 0.2.0 - 2026-12-18
+
+This release adds six Loom recipes, parallel sampler exports and support for resuming compatible Miles training runs on Loom.
+
 ### Added
 
-- [Loom](docs/loom.md) adds long-context LoRA recipes for Qwen4, DeepSeek-V4.1-Flash-1214 and Inkling-2-Small.
-- Loom supports score centering and replay losses with sampling masks and probabilities.
-- The `qwen35-0-8b-lora-32k-loom` recipe trains Qwen3.5 0.8B adapters on two data-parallel B300 GPUs.
-- Loom can publish sampler snapshots in parallel.
-- Loom saves Hugging Face PEFT checkpoints and restores compatible Miles v0.2.0 DCP checkpoints.
+- The `qwen35-0-8b-lora-32k-loom` recipe trains Qwen3.5 0.8B on two B300s. Each GPU processes whole documents up to 32,768 tokens. The trainer supports eight LoRA adapters and up to eight simultaneous sampler exports across different adapters.
+- [Loom](docs/loom.md) adds Qwen4 recipes at 64K and 256K, DeepSeek-V4.1-Flash-1214 at 128K and 256K, and Inkling-2-Small at 128K. These recipes allow sampling mask and probability capture for [score centering and replay](docs/sampler-replay.md).
+- Loom can restore compatible Miles v0.2.0 distributed checkpoints.
+
+### Changed
+
+- New Loom training checkpoints store the adapter in Hugging Face PEFT format and optimizer state separately. Loom still reads earlier Loom checkpoints.
+- Loom serializes checkpoints and sampler weights in background processes after capture. Set `sampler_persistence_concurrency` to control how many different adapters can publish at once. Wait for each save future before using its output or stopping the trainer.
 
 ## 0.1.17 - 2026-12-18
 
