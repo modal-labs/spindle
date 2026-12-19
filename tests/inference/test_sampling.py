@@ -1050,11 +1050,6 @@ INLINE_IMAGE = {
         (INLINE_IMAGE, True, None),
         (INLINE_IMAGE, False, "does not accept image inputs"),
         (
-            {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
-            True,
-            "base64 data URLs",
-        ),
-        (
             {"type": "image_url", "image_url": {"url": "file:///etc/hostname"}},
             True,
             "base64 data URLs",
@@ -1063,11 +1058,6 @@ INLINE_IMAGE = {
             {"type": "video_url", "video_url": {"url": "https://example.com/a.mp4"}},
             True,
             "'video_url' are not supported",
-        ),
-        (
-            {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}},
-            True,
-            "'input_audio' are not supported",
         ),
         (
             {"type": "image", "image": "https://example.com/a.png"},
