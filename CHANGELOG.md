@@ -8,6 +8,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 - [Loom](docs/loom.md) adds long-context LoRA recipes for Qwen4, DeepSeek-V4.1-Flash-1214 and Inkling-2-Small.
 - Loom supports score centering and replay losses with sampling masks and probabilities.
+- The `qwen35-0-8b-lora-32k-loom` recipe trains Qwen3.5 0.8B adapters on two data-parallel B300 GPUs.
 - Loom can publish sampler snapshots in parallel.
 - Loom saves Hugging Face PEFT checkpoints and restores compatible Miles v0.2.0 DCP checkpoints.
 

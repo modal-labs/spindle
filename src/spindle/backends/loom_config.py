@@ -99,7 +99,7 @@ def loom_revision(recipe: BaseConfig) -> str:
 
 
 class LoomBackendConfig(BaseModel):
-    """One context-parallel group processes each packed batch."""
+    """Use a single context group or independent, unsharded replicas."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
@@ -112,6 +112,7 @@ class LoomBackendConfig(BaseModel):
     microbatch_tokens: PositiveInt
     head_chunk_size: PositiveInt = 4096
     cp: PositiveInt
+    dp: PositiveInt = Field(default=1, exclude_if=lambda value: value == 1)
     ep: PositiveInt = 1
     fsdp: PositiveInt = 1
     activation_checkpointing: Literal["layer", "preact_mxfp8"] = "preact_mxfp8"
@@ -132,8 +133,11 @@ class LoomBackendConfig(BaseModel):
             )
         revision = loom_revision(recipe)
         repo = recipe.model_weights or recipe.model
-        cp = recipe.trainer_gpus_per_node
         settings = dict(recipe.loom_cfg)
+        dp = settings.get("dp", 1)
+        if dp not in (1, recipe.trainer_gpus_per_node):
+            raise ValueError("Loom dp must be 1 or trainer_gpus_per_node")
+        cp = recipe.trainer_gpus_per_node if dp == 1 else 1
         reject_managed_options(
             settings,
             {
@@ -166,6 +170,8 @@ class LoomBackendConfig(BaseModel):
             )
         if self.max_context_length > model.context:
             raise ValueError(f"{self.preset} supports at most {model.context} tokens")
+        if self.dp > 1 and (self.cp, self.ep, self.fsdp) != (1, 1, 1):
+            raise ValueError("Loom data parallelism requires cp=ep=fsdp=1")
         if self.cp % self.ep or self.cp % self.fsdp:
             raise ValueError("ep and fsdp must divide trainer_gpus_per_node")
         if self.fsdp > self.ep and self.fsdp % self.ep:

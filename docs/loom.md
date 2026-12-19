@@ -10,7 +10,7 @@ Follow the [server setup](../README.md#set-up-the-server), then select Loom in t
 uv run spindle deploy gpt-oss-20b-lora-32k-loom qwen35-9b-instruct-lora-32k-loom
 ```
 
-The 32K recipes support 32,768 tokens per document, two concurrent adapters per trainer and LoRA ranks from 1 through 32.
+The 32K recipes support 32,768 tokens per document and LoRA ranks from 1 through 32. The Qwen3.5 0.8B trainer supports eight concurrent adapters and eight parallel sampler exports. It uses two data-parallel replicas. Each GPU packs up to 32,768 tokens per microbatch and processes whole documents. The other 32K trainers support two concurrent adapters.
 
 | Recipe | Base model | Trainer | Per sampler |
 | --- | --- | --- | --- |
@@ -18,6 +18,7 @@ The 32K recipes support 32,768 tokens per document, two concurrent adapters per 
 | `gpt-oss-120b-lora-32k-loom` | openai/gpt-oss-120b | 2 × B300 | H200 |
 | `qwen3-4b-lora-32k-loom` | Qwen/Qwen3-4B | B300 | B200 |
 | `qwen3-8b-lora-32k-loom` | Qwen/Qwen3-8B | 2 × B300 | B200 |
+| `qwen35-0-8b-lora-32k-loom` | Qwen/Qwen3.5-0.8B | 2 × B300 | B200 |
 | `qwen35-4b-lora-32k-loom` | Qwen/Qwen3.5-4B | 2 × B300 | B200 |
 | `qwen35-9b-instruct-lora-32k-loom` | Qwen/Qwen3.5-9B | 2 × B300 | B200 |
 | `qwen35-35b-a3b-lora-32k-loom` | Qwen/Qwen3.5-35B-A3B | 2 × B300 | 2 × B200 |
@@ -91,10 +92,10 @@ See the [Qwen3.5-9B MATH comparison](lora_validation.md#qwen35-9b-on-math-with-l
 
 Set `backend = "loom"` and `parameterization = "lora"` in a [deployment config](deployment-configs.md), or subclass a bundled recipe. Spindle pins both workers to the same [checkpoint revision](../src/spindle/backends/loom_config.py). That file also lists the additional checkpoints available for custom recipes. Size the trainer and sampler for the chosen model.
 
-- All trainer GPUs on one node form a context-parallel group. Spindle sets the slot count from `trainer_max_clients_per_instance`.
+- By default all trainer GPUs on one node form a context-parallel group. To distribute whole documents across replicas instead, set `loom_cfg.dp` to `trainer_gpus_per_node` and keep `ep` and `fsdp` at 1. A single document uses one replica. Spindle sets the slot count from `trainer_max_clients_per_instance`.
 - Set `loom_cfg.max_lora_rank` for adapter capacity. Each Tinker client must enable at least one supported training target.
 - `loom_cfg.microbatch_tokens` counts tokens across the group, including padding. It must fit the longest document. With multiple GPUs it must be a multiple of twice the GPU count. `loom_cfg.head_chunk_size` limits how many positions the output head scores at once.
-- `loom_cfg.ep` and `loom_cfg.fsdp` control expert and parameter sharding. Both must divide the trainer GPU count. FSDP defaults to 1. The two-GPU 32K Qwen recipes set it to 2. GPT-OSS uses MXFP4 experts.
+- `loom_cfg.ep` and `loom_cfg.fsdp` control expert and parameter sharding. Both must divide the trainer GPU count. FSDP defaults to 1. The two-GPU 32K Qwen recipes with context parallelism set it to 2. GPT-OSS uses MXFP4 experts.
 - `loom_cfg.activation_checkpointing` defaults to `preact_mxfp8`. The DeepSeek recipes and Qwen4 at 256K use `layer` to recompute whole layers and reduce activation memory.
 - Keep checkpoint persistence concurrency at one. A separate process serializes and writes training checkpoints. Increase `sampler_persistence_concurrency` to publish multiple adapters in parallel. After all ranks capture a snapshot, rank zero sends the CPU copy to background workers and batches storage commits. Training can resume after capture. Wait for the save future before consuming the result or stopping the trainer.
 

@@ -62,8 +62,13 @@ class LoomBackend(Backend):
         uses_shared_outer_expert_loras: bool | None = None,
         sampler_persistence_concurrency: int = 1,
     ) -> None:
-        if config.parallelism.dp != 1:
-            raise ValueError("Loom requires one context-parallel group")
+        self.replica_group = None
+        if config.parallelism.dp > 1:
+            if command_group is None or command_group.size() != config.parallelism.dp:
+                raise ValueError(
+                    "Loom replicas require one command group spanning all GPUs"
+                )
+            self.replica_group = command_group
         self.base_model = base_model
         self.preset = preset
         budget = config.microbatch_tokens
@@ -152,7 +157,9 @@ class LoomBackend(Backend):
             self.max_context_length,
         )
         with self._mutation("batch"):
-            outputs = loom_batch.execute(self.trainer, batch, prepared, config)
+            outputs = loom_batch.execute(
+                self.trainer, batch, prepared, config, self.replica_group
+            )
         if not batch.forward_only:
             for item in batch.items:
                 self.adapters[item.model_id].pending = True
@@ -324,7 +331,7 @@ def build_executor() -> DistributedExecutor:
         resources.callback(dist.destroy_process_group)
         world_size = dist.get_world_size()
         layout = loom.Parallelism(
-            num_gpus=world_size, cp=spec.cp, ep=spec.ep, fsdp=spec.fsdp
+            num_gpus=spec.dp * spec.cp, cp=spec.cp, ep=spec.ep, fsdp=spec.fsdp
         )
         layout.validate_runtime(world_size)
         config = loom.TrainingConfig(
