@@ -1,12 +1,27 @@
 import asyncio
 
+from types import SimpleNamespace
+
+import pytest
+
 from spindle.control_plane import ControlPlane, FutureResolutionStatus
 from spindle.providers.contracts import EngineInstance
 from spindle.providers.local import (
     InMemoryKeyValueStore,
     LocalEnginePlatform,
 )
-from spindle.providers.modal.trainer_reconciler import reconcile_trainers
+from spindle.providers.modal import trainer_reconciler
+from spindle.providers.modal.kv import ModalKeyValueStore
+from spindle.providers.modal.trainer_reconciler import (
+    RECONCILE_CALL_KEY,
+    RECONCILE_RIGHT_PREFIX,
+    RECONCILE_START_KEY,
+    pending_reconciliations,
+    reconcile_trainers,
+    release_reconcile_call,
+    request_reconcile,
+)
+from tests.spock_trace import Call, Recorder
 from tests.support import EchoExecutor
 
 DEFINITION = "qwen_full"
@@ -452,5 +467,270 @@ def test_trainer_reconciler_drains_instead_of_killing_stale_starting_that_boots(
         assert instance.state == "draining"
         assert await engines.client(stale.instance_id).model_ids() == (model_id,)
         assert plan.draining_instances == 1
+
+    asyncio.run(run())
+
+
+CLAIM_LEASE_SECONDS = 60
+
+
+class ReconcileCallers:
+    """Runs `request_reconcile` callers one claim-related call at a time."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.recorder = Recorder(
+            lambda call: (
+                call.kind == "spawn"
+                or call.key in {RECONCILE_START_KEY, RECONCILE_CALL_KEY}
+                or call.key.startswith(RECONCILE_RIGHT_PREFIX)
+            )
+        )
+        self.recorder.replace_modal(monkeypatch)
+        monkeypatch.setattr(trainer_reconciler, "shared_kv", lambda: self.recorder.kv)
+        monkeypatch.setattr(trainer_reconciler, "time", self.recorder.clock)
+        self.spawned: list[str] = []
+
+    async def _spawn(self, delay: float) -> str:
+        await self.recorder.effect("spawn")
+        self.spawned.append(f"fc-{len(self.spawned) + 1}")
+        return self.spawned[-1]
+
+    async def start(self, caller: str) -> None:
+        await self.recorder.start(caller, request_reconcile(self._spawn, DEFINITION))
+
+    async def until_waiting(self, caller: str, kind: str, key: str = "") -> None:
+        while (call := self.recorder.waiting(caller)) is not None and (
+            call.kind,
+            call.key,
+        ) != (kind, key):
+            await self.recorder.step(caller)
+
+    async def past(self, caller: str, kind: str, key: str) -> Call:
+        while True:
+            call = await self.recorder.step(caller)
+            if (call.kind, call.key) == (kind, key):
+                return call
+
+    async def finish(self, caller: str) -> object:
+        await self.recorder.finish(caller)
+        return self.recorder.outcome(caller)
+
+    async def claim(self) -> object:
+        return (await self.recorder.snapshot()).get(RECONCILE_START_KEY)
+
+    async def dead_owner(self) -> None:
+        """A caller that died holding the claim, a lease ago."""
+        await self.start("dead")
+        await self.until_waiting("dead", "spawn")
+        await self.recorder.kill("dead")
+        self.recorder.clock.now += CLAIM_LEASE_SECONDS
+
+
+def test_stalled_reconcile_caller_keeps_its_successors_claim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def run() -> None:
+        callers = ReconcileCallers(monkeypatch)
+        await callers.start("stalled")
+        await callers.until_waiting("stalled", "spawn")
+        callers.recorder.clock.now += CLAIM_LEASE_SECONDS
+        await callers.start("successor")
+        await callers.until_waiting("successor", "spawn")
+        successor_claim = await callers.claim()
+        assert successor_claim is not None
+
+        await callers.finish("stalled")
+
+        assert await callers.claim() == successor_claim
+        await callers.finish("successor")
+        assert not [
+            key
+            for key in await callers.recorder.snapshot()
+            if key == RECONCILE_START_KEY or key.startswith(RECONCILE_RIGHT_PREFIX)
+        ]
+
+    asyncio.run(run())
+
+
+def test_two_callers_removing_one_stale_claim_spawn_one_reconciler(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def run() -> None:
+        callers = ReconcileCallers(monkeypatch)
+        await callers.dead_owner()
+        for caller in ("first", "second"):
+            await callers.start(caller)
+            await callers.past(caller, "put_if_absent", RECONCILE_START_KEY)
+        await callers.until_waiting("first", "spawn")
+        first_claim = await callers.claim()
+
+        assert await callers.finish("second") is None
+
+        assert await callers.claim() == first_claim
+        assert await callers.finish("first") == "fc-1"
+        assert callers.spawned == ["fc-1"]
+
+    asyncio.run(run())
+
+
+def test_caller_that_checked_before_a_spawn_does_not_spawn_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def run() -> None:
+        callers = ReconcileCallers(monkeypatch)
+        await callers.start("early")
+        await callers.past("early", "get", RECONCILE_CALL_KEY)
+        await callers.start("spawner")
+        assert await callers.finish("spawner") == "fc-1"
+
+        assert await callers.finish("early") is None
+        assert callers.spawned == ["fc-1"]
+
+    asyncio.run(run())
+
+
+def test_claim_recovers_after_a_caller_dies_while_removing_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def run() -> None:
+        callers = ReconcileCallers(monkeypatch)
+        await callers.dead_owner()
+        await callers.start("dies-removing")
+        await callers.until_waiting("dies-removing", "get", RECONCILE_START_KEY)
+        await callers.recorder.kill("dies-removing")
+
+        await callers.start("too-early")
+        assert await callers.finish("too-early") is None
+        callers.recorder.clock.now += CLAIM_LEASE_SECONDS
+        await callers.start("recovers")
+        assert await callers.finish("recovers") == "fc-1"
+        assert await callers.claim() is None
+
+    asyncio.run(run())
+
+
+async def _value(value: object) -> object:
+    return value
+
+
+def test_put_if_absent_returning_none_retries_without_deleting_live_claim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def run() -> None:
+        recorder = Recorder(
+            lambda call: call.kind == "spawn" or call.key == RECONCILE_START_KEY,
+            split_put_if_absent=True,
+        )
+        values: dict[str, object] = {
+            RECONCILE_START_KEY: {"token": "old", "created_at": recorder.clock.now}
+        }
+
+        async def dict_get(key: str) -> object | None:
+            return await recorder.call(
+                "get_after_put", key, None, lambda: _value(values.get(key))
+            )
+
+        async def dict_put(
+            key: str, value: object, *, skip_if_exists: bool = False
+        ) -> bool:
+            async def apply() -> bool:
+                if skip_if_exists and key in values:
+                    return False
+                values[key] = value
+                return True
+
+            return bool(await recorder.call("put_if_absent", key, value, apply))
+
+        async def dict_pop(key: str, default: object = None) -> object:
+            async def apply() -> object:
+                return values.pop(key, default)
+
+            return await recorder.call("delete", key, None, apply)
+
+        fake_dict = SimpleNamespace(
+            get=SimpleNamespace(aio=dict_get),
+            put=SimpleNamespace(aio=dict_put),
+            pop=SimpleNamespace(aio=dict_pop),
+        )
+        store = ModalKeyValueStore(fake_dict)  # ty: ignore[invalid-argument-type]
+        monkeypatch.setattr(trainer_reconciler, "shared_kv", lambda: store)
+        monkeypatch.setattr(trainer_reconciler, "time", recorder.clock)
+        recorder.replace_modal(monkeypatch)
+        spawned: list[str] = []
+
+        async def spawn(_delay: float) -> str:
+            await recorder.effect("spawn")
+            spawned.append(f"fc-{len(spawned) + 1}")
+            return spawned[-1]
+
+        await recorder.start("loser", request_reconcile(spawn, DEFINITION))
+        await recorder.step("loser")  # put(skip_if_exists=True) fails on "old"
+        # "old" is released before loser's follow-up get(), producing InsertResult(False, None).
+        del values[RECONCILE_START_KEY]
+        await recorder.step(
+            "loser"
+        )  # get() returns None; loser retries instead of deleting
+
+        await recorder.start("winner", request_reconcile(spawn, DEFINITION))
+        await recorder.step("winner")  # winner inserts its live claim
+        winner_claim = values[RECONCILE_START_KEY]
+        assert isinstance(winner_claim, dict) and winner_claim["token"] != "old"
+
+        # Stepping loser must not delete winner's live claim or touch right:None.
+        await recorder.finish("loser")
+        assert values.get(RECONCILE_START_KEY) == winner_claim
+        assert f"{RECONCILE_RIGHT_PREFIX}None" not in values
+        await recorder.finish("winner")
+        assert spawned == ["fc-1"]
+
+    asyncio.run(run())
+
+
+def test_non_spawning_claim_holder_rechecks_after_release_for_pending_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def run() -> None:
+        callers = ReconcileCallers(monkeypatch)
+        # `slow` checks liveness (none), then stalls before taking the claim.
+        await callers.start("slow")
+        await callers.until_waiting("slow", "put_if_absent", RECONCILE_START_KEY)
+
+        # `first` spawns fc-1 and releases its claim.
+        await callers.start("first")
+        assert await callers.finish("first") == "fc-1"
+
+        # `slow` acquires the claim, sees fc-1 live on its in-claim recheck, and
+        # pauses right before deleting its claim.
+        await callers.until_waiting("slow", "delete", RECONCILE_START_KEY)
+
+        # fc-1 finishes and releases the call key.
+        await release_reconcile_call("fc-1")
+        callers.recorder.finished_calls.add("fc-1")
+
+        # `late` writes a new request while `slow` holds the claim, backs off, and returns.
+        await callers.start("late")
+        assert await callers.finish("late") is None
+        assert await pending_reconciliations()
+
+        # `slow` finishes releasing, rechecks after release, and spawns fc-2 for `late`.
+        assert await callers.finish("slow") == "fc-2"
+        assert callers.spawned == ["fc-1", "fc-2"]
+
+    asyncio.run(run())
+
+
+def test_reconciler_self_kick_ignores_late_published_own_call_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def run() -> None:
+        callers = ReconcileCallers(monkeypatch)
+        # Reconciler fc-self is still executing its own tail when spawner writes fc-self late.
+        await callers.recorder.values.put(RECONCILE_CALL_KEY, "fc-self")
+        monkeypatch.setattr(
+            trainer_reconciler.modal, "current_function_call_id", lambda: "fc-self"
+        )
+        await callers.start("self-kick")
+        assert await callers.finish("self-kick") == "fc-1"
+        assert callers.spawned == ["fc-1"]
 
     asyncio.run(run())

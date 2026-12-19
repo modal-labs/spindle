@@ -22,6 +22,8 @@ ARTIFACT_KV_NAME = "spindle-artifacts"
 FFT_POOL_KV_NAME = "spindle-fft-pools"
 DEPLOYMENT_KV_NAME = "spindle-deployments"
 QUEUE_EVENT_KV_NAME = "spindle-queue-events"
+# Insert-only or rare-leftover keys read by exact key, kept out of scanned stores.
+MARKER_KV_NAME = "spindle-markers"
 LIST_ITEMS_ATTEMPTS = 3
 # A healthy scan of ~4,800 session records can take over 40 seconds.
 LIST_ITEMS_TIMEOUT_SECONDS = 120.0
@@ -35,6 +37,7 @@ STORE_NAMES = {
     "exports": EXPORT_KV_NAME,
     "artifacts": ARTIFACT_KV_NAME,
     "queue_events": QUEUE_EVENT_KV_NAME,
+    "markers": MARKER_KV_NAME,
 }
 
 KEY_STORES = {
@@ -49,6 +52,9 @@ KEY_STORES = {
     "queue_event": "queue_events",
     "trainer_slot_wait": "models",
     "engine_instance": "engines",
+    "engine_state": "markers",
+    "engine_stopped": "markers",
+    "engine_successor": "markers",
     "model_assets_ready": "engines",
     "model_assets_call": "engines",
     "lora_pool": "engines",
@@ -62,6 +68,7 @@ KEY_STORES = {
     "engine_current": "engines",
     "trainer_plan": "engines",
     "trainer_reconcile": "engines",
+    "trainer_reconcile_right": "markers",
     "trainer_reconcile_request": "engines",
     "trainer_reconcile_complete": "engines",
     "sampling_session_creation": "sampling_sessions",

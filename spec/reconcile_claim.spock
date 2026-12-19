@@ -1,0 +1,671 @@
+// The claim that serializes `request_reconcile` callers.
+//
+// Source: src/spindle/providers/modal/trainer_reconciler.py (`request_reconcile`,
+// `_delete_claim`, `release_reconcile_call`). The store is a Modal Dict: every
+// action below is one single-key `get`, `put`, `put_if_absent` or `delete`, and
+// nothing else is atomic.
+//
+// Keys:
+//   trainer_reconcile:start_v2       the claim, holding its owner's token
+//   trainer_reconcile_right:{token}  the right to delete what that token stands for,
+//                                    holding the token of whoever took it
+//   trainer_reconcile:call           the reconciler call a caller published
+//
+// A caller stands for one `request_reconcile` invocation and its two fresh tokens:
+// one for its claim and one for the rights it takes. The code draws UUIDs; the
+// model reuses a caller only when nothing refers to it any more (`forget`).
+
+type Caller;
+
+type Pc =
+    | Idle
+    // Wrote the request token; about to read trainer_reconcile:call.
+    | Check
+    // Saw no live reconciler; about to put(skip_if_exists=True) the claim.
+    | Claim
+    // Lost put(skip_if_exists=True); about to get the blocking claim (ModalKeyValueStore).
+    | ClaimRead
+    // Only when !HANDLE_NONE_READ: saw None on ClaimRead and took right:None.
+    | ConfirmNone
+    | DeleteNone
+    // Holds the claim; about to read trainer_reconcile:call again.
+    | Recheck
+    // Released its own claim after Recheck saw a live reconciler; about to
+    // recheck trainer_reconcile:call so a request made during release isn't dropped.
+    | PostRecheck
+    // About to spawn a reconciler.
+    | Spawn
+    // Spawned; about to put trainer_reconcile:call.
+    | Publish
+    // Wants a claim gone (its own, or a stale one); about to put_if_absent the
+    // right to delete it.
+    | Right
+    // Won the right; about to read the claim back.
+    | Confirm
+    // The claim is still there; about to delete it.
+    | Delete
+    // The claim is gone; about to delete the right it took.
+    | Tidy
+    // The container died inside request_reconcile.
+    | Crashed
+
+// trainer_reconcile:start:{token} for a claim token or for a right-taker's token.
+type Right =
+    | OfClaim(Caller)
+    | OfTaker(Caller)
+
+type Reconciler =
+    | Unspawned
+    | Running
+    // Saw its own id in trainer_reconcile:call; about to delete it.
+    | Releasing
+    | Finished
+
+// FENCED: delete the claim only after winning the right to (the fix). When false,
+// a stale claim and the caller's own claim are deleted outright, as on origin/main.
+const FENCED: Bool;
+// RECHECK: read trainer_reconcile:call again while holding the claim (the fix).
+const RECHECK: Bool;
+// HANDLE_NONE_READ: when ModalKeyValueStore.put_if_absent loses its insert and
+// reads None on the follow-up get, retry instead of calling _delete_claim(None).
+const HANDLE_NONE_READ: Bool;
+// POST_RELEASE_RECHECK: after releasing its own claim, recheck whether a
+// reconciler is live so a request that backed off during release isn't dropped.
+const POST_RELEASE_RECHECK: Bool;
+// FAULTS: allow crashes, lease expiry, and spawn failures (checked by safety and
+// recovery models; disabled in wakeup models that check fault-free delivery).
+const FAULTS: Bool;
+// TRACK_PENDING: track pending requests across reconciler scans (checked in the
+// wakeup models; off in fault-injection models to keep state space compact).
+const TRACK_PENDING: Bool;
+// A right that has been held for a whole lease without the delete it guards is
+// treated as abandoned, and a later caller inherits it. That is sound only if the
+// taker is in fact dead. STALE_MEANS_DEAD states that timing assumption: no live
+// caller pauses for a lease between taking a right and its one following delete.
+const STALE_MEANS_DEAD: Bool;
+
+struct State {
+    start: Option<Caller>,
+    claim_rights: Map<Caller, Option<Caller>>,
+    taker_rights: Map<Caller, Option<Caller>>,
+    call: Option<Caller>,
+    reconciler: Map<Caller, Reconciler>,
+    pc: Map<Caller, Pc>,
+    // The claim a caller is getting rid of, by its owner.
+    removing: Map<Caller, Option<Caller>>,
+    // The right it is about to take for that.
+    wants: Map<Caller, Option<Right>>,
+    // Claims older than the lease. Time only moves forward.
+    expired: Set<Caller>,
+    // Takers whose right is older than the lease.
+    abandoned: Set<Caller>,
+    // A reconcile request was written and has not yet been observed by a reconciler
+    // scanning pending_reconciliations() after releasing its call key.
+    pending: Bool,
+    // Some claim outlived its lease, so its owner may have stalled or died mid-spawn.
+    lapsed: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            start: None,
+            claim_rights: {c -> None for c: Caller},
+            taker_rights: {c -> None for c: Caller},
+            call: None,
+            reconciler: {c -> Unspawned for c: Caller},
+            pc: {c -> Idle for c: Caller},
+            removing: {c -> None for c: Caller},
+            wants: {c -> None for c: Caller},
+            expired: {},
+            abandoned: {},
+            pending: false,
+            lapsed: false,
+        }
+    }
+
+    fn reconciler_live(self) -> Bool {
+        match self.call {
+            None => false,
+            Some(c) => self.reconciler[c] == Running || self.reconciler[c] == Releasing,
+        }
+    }
+
+    fn at(self, c: Caller, pc: Pc) -> State {
+        Self {
+            ..self,
+            pc: self.pc.update(c, pc),
+        }
+    }
+
+    fn done(self, c: Caller) -> State {
+        Self {
+            ..self,
+            pc: self.pc.update(c, Idle),
+            removing: self.removing.update(c, None),
+            wants: self.wants.update(c, None),
+        }
+    }
+
+    // Start getting rid of `owner`'s claim.
+    fn remove(self, c: Caller, owner: Caller) -> State {
+        Self {
+            ..self,
+            removing: self.removing.update(c, Some(owner)),
+            wants: self.wants.update(c, Some(OfClaim(owner))),
+            pc: self.pc.update(c, if FENCED { Right } else { Delete }),
+        }
+    }
+
+    fn holder(self, right: Right) -> Option<Caller> {
+        match right {
+            OfClaim(c) => self.claim_rights[c],
+            OfTaker(c) => self.taker_rights[c],
+        }
+    }
+
+    fn grant(self, right: Right, c: Caller) -> State {
+        match right {
+            OfClaim(owner) => Self {
+                ..self,
+                claim_rights: self.claim_rights.update(owner, Some(c)),
+            },
+            OfTaker(taker) => Self {
+                ..self,
+                taker_rights: self.taker_rights.update(taker, Some(c)),
+            },
+        }
+    }
+
+    // The claim is gone. A caller that removed a stale claim then starts over as
+    // a new caller.
+    fn removed(self, c: Caller) -> State {
+        if FENCED { self.at(c, Tidy) } else { self.done(c) }
+    }
+
+    fn release(self, right: Right) -> State {
+        match right {
+            OfClaim(owner) => Self {
+                ..self,
+                claim_rights: self.claim_rights.update(owner, None),
+            },
+            OfTaker(taker) => Self {
+                ..self,
+                taker_rights: self.taker_rights.update(taker, None),
+            },
+        }
+    }
+
+    // request_reconcile entry: put the request token.
+    action request(self, c: Caller) -> State {
+        require self.pc[c] == Idle;
+        require self.unused(c);
+        Self {
+            ..self,
+            pending: self.pending || TRACK_PENDING,
+        }.at(c, Check)
+    }
+
+    // get trainer_reconcile:call and poll the call it names.
+    action check(self, c: Caller) -> State {
+        require self.pc[c] == Check;
+        if self.reconciler_live() { self.at(c, Idle) } else { self.at(c, Claim) }
+    }
+
+    // First RPC of ModalKeyValueStore.put_if_absent: put(skip_if_exists=True).
+    action claim(self, c: Caller) -> State {
+        require self.pc[c] == Claim;
+        match self.start {
+            None => Self {
+                ..self,
+                start: Some(c),
+                pc: self.pc.update(c, Recheck),
+            },
+            Some(_) => self.at(c, ClaimRead),
+        }
+    }
+
+    // Second RPC of ModalKeyValueStore.put_if_absent: get the blocking claim.
+    // May read None if the blocking claim was deleted between the two RPCs.
+    action claim_read(self, c: Caller) -> State {
+        require self.pc[c] == ClaimRead;
+        match self.start {
+            None => if HANDLE_NONE_READ {
+                // Retry from Check: the blocking claim is already gone.
+                self.at(c, Check)
+            } else {
+                self.at(c, ConfirmNone)
+            },
+            Some(owner) => if owner in self.expired { self.remove(c, owner) } else { self.done(c) },
+        }
+    }
+
+    // Bug path (!HANDLE_NONE_READ): _delete_claim(None) sees START == None.
+    action confirm_none(self, c: Caller) -> State {
+        require self.pc[c] == ConfirmNone;
+        if self.start == None { self.at(c, DeleteNone) } else { self.done(c) }
+    }
+
+    // Bug path (!HANDLE_NONE_READ): _delete_claim(None) deletes START, hitting any
+    // brand-new claim inserted since ConfirmNone.
+    action delete_none(self, c: Caller) -> State {
+        require self.pc[c] == DeleteNone;
+        Self {
+            ..self,
+            start: None,
+        }.done(c)
+    }
+
+    // get trainer_reconcile:call under the claim.
+    action recheck(self, c: Caller) -> State {
+        require self.pc[c] == Recheck;
+        if RECHECK && self.reconciler_live() { self.remove(c, c) } else { self.at(c, Spawn) }
+    }
+
+    // After releasing its own claim, recheck whether a reconciler is still live so
+    // a caller that backed off while we held the claim does not lose its request.
+    action post_recheck(self, c: Caller) -> State {
+        require self.pc[c] == PostRecheck;
+        if !self.reconciler_live() && self.pending { self.at(c, Check) } else { self.done(c) }
+    }
+
+    // Spawn the reconciler. If the spawn raises, the caller releases its claim.
+    action spawn(self, c: Caller) -> State {
+        require self.pc[c] == Spawn;
+        let spawned = one_of(if FAULTS { {true, false} } else { {true} });
+        if spawned {
+            Self {
+                ..self,
+                reconciler: self.reconciler.update(c, Running),
+                pc: self.pc.update(c, Publish),
+            }
+        } else {
+            self.remove(c, c)
+        }
+    }
+
+    // put trainer_reconcile:call.
+    action publish(self, c: Caller) -> State {
+        require self.pc[c] == Publish;
+        Self {
+            ..self,
+            call: Some(c),
+        }.remove(c, c)
+    }
+
+    // put_if_absent the wanted right. A caller that finds it taken gives up, unless
+    // the holder abandoned it: then it goes after the holder's own token instead.
+    action take_right(self, c: Caller) -> State {
+        require self.pc[c] == Right;
+        require let Some(right) = self.wants[c];
+        match self.holder(right) {
+            None => self.grant(right, c).at(c, Confirm),
+            Some(taker) => if taker in self.abandoned {
+                Self {
+                    ..self,
+                    wants: self.wants.update(c, Some(OfTaker(taker))),
+                }
+            } else {
+                self.done(c)
+            },
+        }
+    }
+
+    // get trainer_reconcile:start: an abandoned holder may already have deleted it.
+    action confirm(self, c: Caller) -> State {
+        require self.pc[c] == Confirm;
+        if self.start == self.removing[c] { self.at(c, Delete) } else { self.removed(c) }
+    }
+
+    // delete trainer_reconcile:start.
+    action delete(self, c: Caller) -> State {
+        require self.pc[c] == Delete;
+        Self {
+            ..self,
+            start: None,
+        }.removed(c)
+    }
+
+    // delete the right it took. A caller that takes the same right later reads
+    // the start key first and finds the claim gone.
+    action tidy(self, c: Caller) -> State {
+        require self.pc[c] == Tidy;
+        require let Some(right) = self.wants[c];
+        let own = self.removing[c] == Some(c);
+        let next_state = self.release(right).done(c);
+        if POST_RELEASE_RECHECK && own {
+            any {
+                next_state.at(c, PostRecheck),
+                // When spawn() raised, finally releases the claim and propagates
+                // the exception without running the post-release recheck.
+                {
+                    require FAULTS && self.reconciler[c] == Unspawned;
+                    next_state
+                },
+            }
+        } else {
+            next_state
+        }
+    }
+
+    // release_reconcile_call: get trainer_reconcile:call.
+    action reconciler_check(self, c: Caller) -> State {
+        require self.reconciler[c] == Running;
+        if self.call == Some(c) {
+            Self {
+                ..self,
+                reconciler: self.reconciler.update(c, Releasing),
+            }
+        } else {
+            Self {
+                ..self,
+                pending: false,
+                reconciler: self.reconciler.update(c, Finished),
+            }
+        }
+    }
+
+    // release_reconcile_call: delete trainer_reconcile:call, then check
+    // pending_reconciliations() (app.py:773). If a request arrived before the
+    // scan, the reconciler kicks another run; here we clear `pending` when it
+    // finishes cleanly.
+    action reconciler_release(self, c: Caller) -> State {
+        require self.reconciler[c] == Releasing;
+        Self {
+            ..self,
+            call: None,
+            pending: false,
+            reconciler: self.reconciler.update(c, Finished),
+        }
+    }
+
+    // The lease on a claim runs out while the claim is still in the store.
+    action expire(self, c: Caller) -> State {
+        require FAULTS;
+        require self.start == Some(c);
+        require !(c in self.expired);
+        Self {
+            ..self,
+            expired: self.expired | {c},
+            lapsed: true,
+        }
+    }
+
+    fn holds_a_right(self, c: Caller) -> Bool {
+        exists other: Caller {
+            self.claim_rights[other] == Some(c) || self.taker_rights[other] == Some(c)
+        }
+    }
+
+    // A taken right outlives a lease.
+    action abandon(self, c: Caller) -> State {
+        require FAULTS;
+        require self.holds_a_right(c);
+        require !(c in self.abandoned);
+        require self.pc[c] == Crashed || !STALE_MEANS_DEAD;
+        Self {
+            ..self,
+            abandoned: self.abandoned | {c},
+        }
+    }
+
+    action crash(self, c: Caller) -> State {
+        require FAULTS;
+        require self.pc[c] != Idle && self.pc[c] != Crashed;
+        self.done(c).at(c, Crashed)
+    }
+
+    fn working(self, c: Caller) -> Bool {
+        self.pc[c] != Idle && self.pc[c] != Crashed
+    }
+
+    // Modal drops a Dict entry that has not been read or written for 7 days: here,
+    // a right whose holder has stopped and that no caller is on its way to.
+    action lapse_claim_right(self, c: Caller) -> State {
+        require let Some(taker) = self.claim_rights[c];
+        require !self.working(taker);
+        require all other: Caller {
+            self.removing[other] != Some(c)
+        };
+        Self {
+            ..self,
+            claim_rights: self.claim_rights.update(c, None),
+        }
+    }
+
+    action lapse_taker_right(self, c: Caller) -> State {
+        require let Some(taker) = self.taker_rights[c];
+        require !self.working(taker);
+        require all other: Caller {
+            self.wants[other] != Some(OfTaker(c))
+        };
+        Self {
+            ..self,
+            taker_rights: self.taker_rights.update(c, None),
+        }
+    }
+
+    // No key and no caller names either of this caller's tokens.
+    fn unreferenced(self, c: Caller) -> Bool {
+        self.start != Some(c)
+        && self.call != Some(c)
+        && self.claim_rights[c] == None
+        && self.taker_rights[c] == None
+        && !self.holds_a_right(c)
+        && all other: Caller {
+            self.removing[other] != Some(c) && self.wants[other] != Some(OfTaker(c))
+        }
+    }
+
+    fn unused(self, c: Caller) -> Bool {
+        self.unreferenced(c)
+        && self.reconciler[c] == Unspawned
+        && !(c in self.expired)
+        && !(c in self.abandoned)
+    }
+
+    // A later invocation, with fresh tokens, stands in for a finished one.
+    action forget(self, c: Caller) -> State {
+        require !self.working(c);
+        require self.reconciler[c] != Running && self.reconciler[c] != Releasing;
+        require self.unreferenced(c);
+        require self.pc[c] == Crashed || !self.unused(c);
+        Self {
+            ..self,
+            reconciler: self.reconciler.update(c, Unspawned),
+            pc: self.pc.update(c, Idle),
+            expired: self.expired - {c},
+            abandoned: self.abandoned - {c},
+        }
+    }
+
+    action next(self) -> State {
+        any c: Caller {
+            self.request(c),
+            self.check(c),
+            self.claim(c),
+            self.claim_read(c),
+            self.recheck(c),
+            self.post_recheck(c),
+            self.spawn(c),
+            self.publish(c),
+            self.take_right(c),
+            self.confirm(c),
+            self.delete(c),
+            self.tidy(c),
+            self.reconciler_check(c),
+            self.reconciler_release(c),
+            self.expire(c),
+            self.abandon(c),
+            self.crash(c),
+            self.lapse_claim_right(c),
+            self.lapse_taker_right(c),
+            self.forget(c),
+        }
+    }
+
+    action bug_none_next(self) -> State {
+        any { self.next(), any c: Caller { self.confirm_none(c), self.delete_none(c), }, }
+    }
+
+    fn holds_claim(self, c: Caller) -> Bool {
+        self.pc[c] == Recheck
+        || self.pc[c] == Spawn
+        || self.pc[c] == Publish
+        || self.removing[c] == Some(c) && (self.pc[c] == Right || self.pc[c] == Confirm)
+    }
+
+    // A claim inside its lease stays in the store until its owner releases it.
+    fn live_claim_survives(self) -> Bool {
+        all c: Caller {
+            self.holds_claim(c) && !(c in self.expired) ==> self.start == Some(c)
+        }
+    }
+
+    // Whoever deletes the start key deletes exactly the claim it took the right to.
+    fn delete_hits_its_claim(self) -> Bool {
+        all c: Caller {
+            self.pc[c] == Delete ==> self.start == self.removing[c]
+        }
+    }
+
+    fn reconciler_done(self, c: Caller) -> Bool {
+        self.reconciler[c] == Unspawned || self.reconciler[c] == Finished
+    }
+
+    // Callers never spawn overlapping reconcilers while every lease is honored.
+    fn one_live_reconciler(self) -> Bool {
+        self.lapsed
+        || all a: Caller,
+        b: Caller {
+            a == b || self.reconciler_done(a) || self.reconciler_done(b)
+        }
+    }
+
+    // A caller that returns leaves no right behind.
+    fn clean_release_leaves_nothing(self) -> Bool {
+        all c: Caller {
+            self.pc[c] == Idle ==> !self.holds_a_right(c)
+        }
+    }
+
+    // Without crashes, expiry, or spawn exceptions, all callers never settle idle
+    // with no running reconciler while a request is still pending.
+    fn no_dropped_request(self) -> Bool {
+        let all_idle = all c: Caller {
+            self.pc[c] == Idle && self.reconciler_done(c)
+        };
+        !(all_idle && self.pending)
+    }
+
+    fn quiet(self) -> Bool {
+        self.start == None
+        && all c: Caller {
+            self.pc[c] == Idle && self.claim_rights[c] == None && self.taker_rights[c] == None
+        }
+    }
+
+    // A caller that crashes or stalls at any step never wedges the claim for good.
+    fn claim_recovers() -> Temporal {
+        always(possibly(|s: State| s.quiet()))
+    }
+}
+
+// Safety of the fixed protocol under crashes, lease expiry, and two-step
+// ModalKeyValueStore.put_if_absent. `spock trace` checks recorded runs against this.
+model fixed {
+    type Caller = {c1, c2, c3};
+    const FENCED = true;
+    const RECHECK = true;
+    const HANDLE_NONE_READ = true;
+    const POST_RELEASE_RECHECK = true;
+    const FAULTS = true;
+    const TRACK_PENDING = false;
+    const STALE_MEANS_DEAD = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::live_claim_survives,
+        State::delete_hits_its_claim,
+        State::one_live_reconciler,
+        State::clean_release_leaves_nothing,
+    ];
+    hidden = [
+        State::expire,
+        State::abandon,
+        State::crash,
+        State::forget,
+    ];
+    symmetry = [Caller];
+    deadlock = false;
+}
+
+// Wakeup delivery: without faults, no pending request is ever stranded with no
+// running reconciler, even when a reconciler finishes while a claim is releasing.
+model wakeup {
+    ..fixed;
+    const FAULTS = false;
+    const TRACK_PENDING = true;
+    invariants = [
+        State::live_claim_survives,
+        State::delete_hits_its_claim,
+        State::one_live_reconciler,
+        State::clean_release_leaves_nothing,
+        State::no_dropped_request,
+    ];
+}
+
+// Branching-time recovery, checked without symmetry.
+model recovers {
+    ..fixed;
+    invariants = [];
+    properties = [State::claim_recovers];
+    symmetry = [];
+}
+
+// origin/main: a caller that stalls past its lease deletes its successor's claim,
+// and two callers that both saw a stale claim delete each other's replacement.
+model unfenced_release {
+    ..fixed;
+    const FENCED = false;
+    invariants = [State::live_claim_survives];
+    expect = invariant(State::live_claim_survives);
+}
+
+// origin/main: the only liveness read happens before the claim, so a caller that
+// read "no reconciler" spawns a second one after the first caller released.
+model check_outside_claim {
+    ..fixed;
+    const RECHECK = false;
+    invariants = [State::one_live_reconciler];
+    expect = invariant(State::one_live_reconciler);
+}
+
+// Why put_if_absent's None read must retry instead of calling _delete_claim(None):
+// ModalKeyValueStore.put_if_absent is two RPCs, so a released claim reads back as
+// None and deletes a brand-new live claim.
+model none_read_deletes_live_claim {
+    ..fixed;
+    next = State::bug_none_next;
+    const HANDLE_NONE_READ = false;
+    invariants = [State::live_claim_survives];
+    expect = invariant(State::live_claim_survives);
+}
+
+// Why a claim holder must recheck after releasing its claim: a caller that backed
+// off during release can otherwise leave its request with no reconciler.
+model dropped_request_on_recheck {
+    ..wakeup;
+    const POST_RELEASE_RECHECK = false;
+    invariants = [State::no_dropped_request];
+    expect = invariant(State::no_dropped_request);
+}
+
+// Why the timing assumption is needed: a live caller that sits on a right for a
+// whole lease is inherited from, and its late delete then removes a fresh claim.
+model slow_right_holder {
+    ..fixed;
+    const STALE_MEANS_DEAD = false;
+    invariants = [State::live_claim_survives];
+    expect = invariant(State::live_claim_survives);
+}

@@ -1,0 +1,439 @@
+// Which instance `ensure_instance` hands out for one engine definition.
+//
+// Source: src/spindle/providers/modal/engines.py (`ModalEnginePlatform.ensure_instance`,
+// `stop_instance`). The store is a Modal Dict: every action below is one
+// single-key `get`, `put` or `put_if_absent`, or one trainer spawn or cancel.
+// Nothing else is atomic.
+//
+// Keys:
+//   engine_current:{definition}  the instance to hand out, as far as anyone knows
+//   engine_successor:{instance}  the one instance that replaces an unusable one
+//
+// Successors are written once and never changed, so they form a chain. The
+// pointer is only a shortcut into it: any caller may move it along the chain.
+
+type Caller;
+
+type Inst;
+
+type Pc =
+    | Idle
+    // About to get engine_current and look the instance up.
+    | Read
+    // The current instance is unusable; about to get its engine_successor.
+    | Link
+    // It has a successor; about to put engine_current to that.
+    | Help
+    // It has none (or there is no current instance); about to spawn a trainer.
+    | Spawn
+    // Spawned; about to put_if_absent engine_successor (or engine_current).
+    | Claim
+    // Won the successor; about to put engine_current to its own instance.
+    | Publish
+    // Lost; about to cancel its own instance.
+    | Cancel
+    | Done
+    // The container died inside ensure_instance.
+    | Crashed
+    // origin/main's stop_instance: saw its instance in engine_current; about to
+    // delete engine_current.
+    | Clear
+
+// CHAINED: replace an unusable instance through put_if_absent on its successor
+// (the fix). When false, every caller overwrites engine_current, as on origin/main.
+const CHAINED: Bool;
+
+struct State {
+    pointer: Option<Inst>,
+    successor: Map<Inst, Option<Inst>>,
+    // Instances some caller spawned.
+    made: Set<Inst>,
+    // Of those, the ones ensure_instance would hand out: alive, current revision.
+    usable: Set<Inst>,
+    // Spawned by a caller that crashed before it could commit or cancel them.
+    stranded: Set<Inst>,
+    pc: Map<Caller, Pc>,
+    // The unusable instance a caller found in engine_current.
+    saw: Map<Caller, Option<Inst>>,
+    // The successor it found.
+    hop: Map<Caller, Option<Inst>>,
+    // The instance it spawned.
+    mine: Map<Caller, Option<Inst>>,
+    // What ensure_instance returned.
+    got: Map<Caller, Option<Inst>>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            pointer: None,
+            successor: {i -> None for i: Inst},
+            made: {},
+            usable: {},
+            stranded: {},
+            pc: {c -> Idle for c: Caller},
+            saw: {c -> None for c: Caller},
+            hop: {c -> None for c: Caller},
+            mine: {c -> None for c: Caller},
+            got: {c -> None for c: Caller},
+        }
+    }
+
+    fn at(self, c: Caller, pc: Pc) -> State {
+        Self {
+            ..self,
+            pc: self.pc.update(c, pc),
+        }
+    }
+
+    fn returns(self, c: Caller, i: Inst) -> State {
+        Self {
+            ..self,
+            pc: self.pc.update(c, Done),
+            saw: self.saw.update(c, None),
+            hop: self.hop.update(c, None),
+            mine: self.mine.update(c, None),
+            got: self.got.update(c, Some(i)),
+        }
+    }
+
+    // get engine_current, then read that instance.
+    action read(self, c: Caller) -> State {
+        require self.pc[c] == Idle || self.pc[c] == Read || self.pc[c] == Done;
+        let fresh = Self {
+            ..self,
+            saw: self.saw.update(c, None),
+            hop: self.hop.update(c, None),
+            got: self.got.update(c, None),
+        };
+        match self.pointer {
+            None => fresh.at(c, Spawn),
+            Some(i) => if i in self.usable {
+                fresh.returns(c, i)
+            } else {
+                Self {
+                    ..fresh,
+                    saw: fresh.saw.update(c, Some(i)),
+                    pc: fresh.pc.update(c, if CHAINED { Link } else { Spawn }),
+                }
+            },
+        }
+    }
+
+    // get engine_successor of the unusable instance.
+    action link(self, c: Caller) -> State {
+        require self.pc[c] == Link;
+        require let Some(old) = self.saw[c];
+        match self.successor[old] {
+            None => self.at(c, Spawn),
+            Some(next) => Self {
+                ..self,
+                hop: self.hop.update(c, Some(next)),
+                pc: self.pc.update(c, Help),
+            },
+        }
+    }
+
+    // put engine_current to the successor, then start over.
+    action help(self, c: Caller) -> State {
+        require self.pc[c] == Help;
+        Self {
+            ..self,
+            pointer: self.hop[c],
+            pc: self.pc.update(c, Read),
+        }
+    }
+
+    action spawn(self, c: Caller) -> State {
+        require self.pc[c] == Spawn;
+        let i = one_of({i for i: Inst if !(i in self.made)});
+        Self {
+            ..self,
+            made: self.made | {i},
+            usable: self.usable | {i},
+            mine: self.mine.update(c, Some(i)),
+            pc: self.pc.update(c, if CHAINED || self.saw[c] == None { Claim } else { Publish }),
+        }
+    }
+
+    // put_if_absent engine_successor of the unusable instance, or engine_current
+    // when there was none.
+    action claim(self, c: Caller) -> State {
+        require self.pc[c] == Claim;
+        require let Some(i) = self.mine[c];
+        match self.saw[c] {
+            None => if self.pointer == None {
+                Self {
+                    ..self,
+                    pointer: Some(i),
+                }.returns(c, i)
+            } else {
+                self.at(c, Cancel)
+            },
+            Some(old) => if self.successor[old] == None {
+                Self {
+                    ..self,
+                    successor: self.successor.update(old, Some(i)),
+                    pc: self.pc.update(c, Publish),
+                }
+            } else {
+                self.at(c, Cancel)
+            },
+        }
+    }
+
+    // put engine_current to its own instance.
+    action publish(self, c: Caller) -> State {
+        require self.pc[c] == Publish;
+        require let Some(i) = self.mine[c];
+        Self {
+            ..self,
+            pointer: Some(i),
+        }.returns(c, i)
+    }
+
+    // stop_instance on its own instance, then start over.
+    action cancel(self, c: Caller) -> State {
+        require self.pc[c] == Cancel;
+        require let Some(i) = self.mine[c];
+        Self {
+            ..self,
+            usable: self.usable - {i},
+            mine: self.mine.update(c, None),
+            pc: self.pc.update(c, Read),
+        }
+    }
+
+    // An instance dies, is stopped, or falls behind the expected revision.
+    action fail(self, i: Inst) -> State {
+        require i in self.usable;
+        Self {
+            ..self,
+            usable: self.usable - {i},
+            stranded: self.stranded - {i},
+        }
+    }
+
+    action crash(self, c: Caller) -> State {
+        require self.pc[c] != Idle
+        && self.pc[c] != Done
+        && self.pc[c] != Crashed
+        && self.pc[c] != Clear;
+        Self {
+            ..self,
+            stranded:
+                match self.mine[c] {
+                    None => self.stranded,
+                    Some(i) => if self.committed(i) { self.stranded } else { self.stranded | {i} },
+                },
+            saw: self.saw.update(c, None),
+            hop: self.hop.update(c, None),
+            mine: self.mine.update(c, None),
+            pc: self.pc.update(c, Crashed),
+        }
+    }
+
+    // A new container takes a crashed one's place.
+    action restart(self, c: Caller) -> State {
+        require self.pc[c] == Crashed;
+        self.at(c, Idle)
+    }
+
+    fn held(self, i: Inst) -> Bool {
+        exists c: Caller {
+            self.saw[c] == Some(i)
+            || self.hop[c] == Some(i)
+            || self.mine[c] == Some(i)
+            || self.got[c] == Some(i)
+        }
+    }
+
+    // Modal drops a Dict entry that has not been read or written for 7 days: here,
+    // a successor that engine_current has moved past and no caller is looking at.
+    action lapse(self, i: Inst) -> State {
+        require self.successor[i] != None;
+        require self.pointer != Some(i) && !self.held(i);
+        require all other: Inst {
+            self.successor[other] != Some(i)
+        };
+        Self {
+            ..self,
+            successor: self.successor.update(i, None),
+        }
+    }
+
+    // Instance ids are fresh UUIDs; the model reuses one that nothing names.
+    action forget(self, i: Inst) -> State {
+        require i in self.made && !(i in self.usable);
+        require self.pointer != Some(i) && self.successor[i] == None && !self.held(i);
+        require all other: Inst {
+            self.successor[other] != Some(i)
+        };
+        Self {
+            ..self,
+            made: self.made - {i},
+        }
+    }
+
+    // origin/main's stop_instance on an unusable instance: get engine_current.
+    action stop_read(self, c: Caller, i: Inst) -> State {
+        require self.pc[c] == Idle;
+        require i in self.made && !(i in self.usable);
+        self.at(c, if self.pointer == Some(i) { Clear } else { Idle })
+    }
+
+    // ... and delete it.
+    action stop_clear(self, c: Caller) -> State {
+        require self.pc[c] == Clear;
+        Self {
+            ..self,
+            pointer: None,
+            pc: self.pc.update(c, Idle),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any c: Caller {
+                self.read(c),
+                self.link(c),
+                self.help(c),
+                self.spawn(c),
+                self.claim(c),
+                self.publish(c),
+                self.cancel(c),
+                self.crash(c),
+                self.restart(c),
+            },
+            any i: Inst { self.fail(i), self.lapse(i), self.forget(i), },
+        }
+    }
+
+    action origin_main_next(self) -> State {
+        any {
+            self.next(),
+            any c: Caller { self.stop_clear(c), },
+            any c: Caller,
+            i: Inst { self.stop_read(c, i), },
+        }
+    }
+
+    fn committed(self, i: Inst) -> Bool {
+        self.pointer == Some(i)
+        || exists old: Inst {
+            self.successor[old] == Some(i)
+        }
+    }
+
+    // Every usable trainer is the one ensure_instance hands out, or is still held
+    // by the caller that spawned it and will cancel it. None is left running
+    // unreferenced, short of its spawner crashing.
+    fn no_stranded_trainer(self) -> Bool {
+        all i in self.usable {
+            self.committed(i)
+            || i in self.stranded
+            || exists c: Caller {
+                self.mine[c] == Some(i)
+            }
+        }
+    }
+
+    // Callers never hold two different usable instances for the definition.
+    fn callers_agree(self) -> Bool {
+        all a: Caller,
+        b: Caller {
+            match self.got[a] {
+                None => true,
+                Some(i) => match self.got[b] {
+                    None => true,
+                    Some(j) => i == j || !(i in self.usable) || !(j in self.usable),
+                },
+            }
+        }
+    }
+
+    // An instance is replaced only once it is unusable, so the chain has one
+    // usable instance at most: its head.
+    fn replaced_means_unusable(self) -> Bool {
+        all i: Inst {
+            self.successor[i] != None ==> !(i in self.usable)
+        }
+    }
+
+    fn settled(self) -> Bool {
+        all c: Caller {
+            self.pc[c] == Done
+            && match self.got[c] {
+                None => false,
+                Some(i) => i in self.usable && self.pointer == Some(i),
+            }
+        }
+    }
+
+    // However callers crash and trainers die, ensure_instance can always still
+    // bring every caller to one usable instance.
+    fn can_always_settle() -> Temporal {
+        always(possibly(|s: State| s.settled()))
+    }
+}
+
+// Safety of the fixed protocol. `spock trace` checks recorded runs of the code
+// against this model.
+model fixed {
+    type Caller = {a, b};
+    type Inst = {i1, i2, i3, i4};
+    const CHAINED = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_stranded_trainer,
+        State::callers_agree,
+        State::replaced_means_unusable,
+    ];
+    hidden = [
+        State::fail,
+        State::crash,
+        State::restart,
+        State::lapse,
+        State::forget,
+    ];
+    symmetry = [
+        Caller,
+        Inst,
+    ];
+    deadlock = false;
+}
+
+// Branching-time recovery, checked without symmetry.
+model recovers {
+    ..fixed;
+    invariants = [];
+    properties = [State::can_always_settle];
+    symmetry = [];
+}
+
+// origin/main: two callers that both saw an unusable instance each spawn a
+// trainer and overwrite engine_current; the first one's trainer is stranded.
+model unconditional_replace {
+    ..fixed;
+    const CHAINED = false;
+    invariants = [State::no_stranded_trainer];
+    expect = invariant(State::no_stranded_trainer);
+}
+
+// The same race as callers see it: both return, each with a different trainer.
+model callers_disagree {
+    ..fixed;
+    const CHAINED = false;
+    invariants = [State::callers_agree];
+    expect = invariant(State::callers_agree);
+}
+
+// origin/main: stop_instance reads engine_current, a caller replaces it, and the
+// delete then removes the replacement, which the next caller spawns over.
+model stop_clears_replacement {
+    ..fixed;
+    next = State::origin_main_next;
+    invariants = [State::no_stranded_trainer];
+    expect = invariant(State::no_stranded_trainer);
+}

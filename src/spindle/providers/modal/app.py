@@ -45,7 +45,7 @@ from .deployment_configs import (
     WORKER_ROLE_ENV,
     frontend_settings_from_env,
 )
-from .engines import EngineInstanceRecord, ModalEnginePlatform
+from .engines import ModalEnginePlatform
 from .fft_pool import (
     FFTPoolSpec,
     deploy_pool,
@@ -452,13 +452,22 @@ async def _ensure_weights_ready(definition_id: str) -> None:
             ) from exc
 
 
-async def _trainer_booted(registry, definition_id: str) -> bool:
-    return any(
-        record.definition_id == definition_id
-        and record.state in {"starting", "running"}
-        for _, value in await registry.list_items("engine_instance:")
-        for record in (EngineInstanceRecord.model_validate(value),)
-    )
+async def _trainer_booted(engines: ModalEnginePlatform, definition_id: str) -> bool:
+    for _, value in await engines.kv.list_items("engine_instance:"):
+        if not isinstance(value, dict):
+            continue
+        if value.get("definition_id") != definition_id or value.get("state") not in {
+            "starting",
+            "running",
+        }:
+            continue
+        instance_id = value.get("instance_id")
+        if not isinstance(instance_id, str):
+            continue
+        instance = await engines.get_instance(instance_id)
+        if instance is not None and instance.state in {"starting", "running"}:
+            return True
+    return False
 
 
 async def _ready_lora_pool(spec: LoraPoolSpec) -> str:
@@ -873,7 +882,7 @@ def _plane():
             return
         if parameterization == "full":
             await ensure_fft_pool.spawn.aio(_latest_pool(model).as_dict())
-        elif await _trainer_booted(kv, model.engine_definition_id):
+        elif await _trainer_booted(engines, model.engine_definition_id):
             # Otherwise the trainer deploys the pool once it boots.
             await ensure_lora_pool.spawn.aio(
                 LoraPoolSpec(model.engine_definition_id, APP_NAME).as_dict()

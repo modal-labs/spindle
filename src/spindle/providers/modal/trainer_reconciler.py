@@ -23,12 +23,15 @@ from spindle.providers.contracts import (
 from .kv import shared_kv
 
 RECONCILE_CALL_KEY = "trainer_reconcile:call"
-RECONCILE_START_KEY = "trainer_reconcile:start"
+# Versioned so un-redeployed trainer apps cannot run unfenced deletes against it.
+RECONCILE_START_KEY = "trainer_reconcile:start_v2"
+RECONCILE_RIGHT_PREFIX = "trainer_reconcile_right:"
 RECONCILE_STARTED_AT_KEY = "trainer_reconcile:started_at"
 RECONCILE_REQUEST_PREFIX = "trainer_reconcile_request:"
 RECONCILE_COMPLETE_PREFIX = "trainer_reconcile_complete:"
 TRAINER_PLAN_PREFIX = "trainer_plan:"
 RECONCILE_DEBOUNCE_SECONDS = 5.0
+RECONCILE_CLAIM_SECONDS = 60.0
 
 _log = logging.getLogger(__name__)
 
@@ -51,6 +54,56 @@ def trainer_plan_key(definition_id: str) -> str:
     return f"{TRAINER_PLAN_PREFIX}{definition_id}"
 
 
+def _stamp() -> dict[str, object]:
+    return {"token": uuid.uuid4().hex, "created_at": time.time()}
+
+
+def _younger_than(stamp: object, seconds: float) -> bool:
+    return (
+        isinstance(stamp, dict)
+        and time.time() - float(stamp.get("created_at", 0)) < seconds
+    )
+
+
+async def _reconciler_live(store: KeyValueStore) -> bool:
+    call_id = await store.get(RECONCILE_CALL_KEY)
+    if call_id is None or str(call_id) == modal.current_function_call_id():
+        return False
+    return not await _call_finished(str(call_id))
+
+
+async def _delete_claim(store: KeyValueStore, claim: object) -> bool:
+    """Delete `claim` from the start key unless another caller is already doing so.
+
+    The store has no compare-and-delete, so the first caller to create a key named
+    after the claim's token is the only one that deletes it. A caller that dies in
+    between leaves that key to go stale; the next caller then takes the key named
+    after the dead caller's token instead.
+    """
+    if not isinstance(claim, dict) or not isinstance(claim.get("token"), str):
+        return False
+    right = _stamp()
+    holder: object = claim
+    while True:
+        if not isinstance(holder, dict) or not isinstance(holder.get("token"), str):
+            return False
+        token = holder["token"]
+        key = f"{RECONCILE_RIGHT_PREFIX}{token}"
+        taken = await store.put_if_absent(key, right)
+        if taken.created:
+            break
+        if taken.value is None:
+            # The right key was deleted between put(skip_if_exists=True) and get.
+            continue
+        if _younger_than(taken.value, RECONCILE_CLAIM_SECONDS):
+            return False
+        holder = taken.value
+    if await store.get(RECONCILE_START_KEY) == claim:
+        await store.delete(RECONCILE_START_KEY)
+    await store.delete(key)
+    return True
+
+
 async def request_reconcile(
     spawn: Callable[[float], Awaitable[str]],
     definition_id: str,
@@ -60,38 +113,46 @@ async def request_reconcile(
         f"{RECONCILE_REQUEST_PREFIX}{definition_id}",
         uuid.uuid4().hex,
     )
-    call_id = await store.get(RECONCILE_CALL_KEY)
-    if call_id is not None and not await _call_finished(str(call_id)):
-        return None
-    claim = {"token": uuid.uuid4().hex, "created_at": time.time()}
-    inserted = await store.put_if_absent(RECONCILE_START_KEY, claim)
-    if not inserted.created:
-        value = inserted.value
-        if (
-            isinstance(value, dict)
-            and time.time() - float(value.get("created_at", 0)) < 60
-        ):
-            return None
-        await store.delete(RECONCILE_START_KEY)
-        return await request_reconcile(spawn, definition_id)
-    try:
-        now = time.time()
-        last_started = await store.get(RECONCILE_STARTED_AT_KEY)
-        delay = max(
-            0.0,
-            RECONCILE_DEBOUNCE_SECONDS
-            - (
-                now - float(last_started)
-                if isinstance(last_started, (int, float))
-                else RECONCILE_DEBOUNCE_SECONDS
-            ),
-        )
-        call_id = await spawn(delay)
-        await store.put(RECONCILE_CALL_KEY, call_id)
-        await store.put(RECONCILE_STARTED_AT_KEY, now + delay)
-        return call_id
-    finally:
-        await store.delete(RECONCILE_START_KEY)
+    spawned_call_id: str | None = None
+    while True:
+        if await _reconciler_live(store):
+            return spawned_call_id
+        claim = _stamp()
+        inserted = await store.put_if_absent(RECONCILE_START_KEY, claim)
+        if not inserted.created:
+            if inserted.value is None:
+                # ModalKeyValueStore.put_if_absent reads after a failed insert; the
+                # blocking claim was already released, so retry without deleting.
+                continue
+            if _younger_than(
+                inserted.value, RECONCILE_CLAIM_SECONDS
+            ) or not await _delete_claim(store, inserted.value):
+                return spawned_call_id
+            continue
+        try:
+            # Another caller may have spawned and released between the read above and the claim.
+            if not await _reconciler_live(store):
+                now = time.time()
+                last_started = await store.get(RECONCILE_STARTED_AT_KEY)
+                delay = max(
+                    0.0,
+                    RECONCILE_DEBOUNCE_SECONDS
+                    - (
+                        now - float(last_started)
+                        if isinstance(last_started, (int, float))
+                        else RECONCILE_DEBOUNCE_SECONDS
+                    ),
+                )
+                spawned_call_id = await spawn(delay)
+                await store.put(RECONCILE_CALL_KEY, spawned_call_id)
+                await store.put(RECONCILE_STARTED_AT_KEY, now + delay)
+        finally:
+            await _delete_claim(store, claim)
+        # Any caller that backed off while we held the claim expects a live reconciler
+        # to see its request; if none is live after we release, re-enter for pending work.
+        if not await _reconciler_live(store) and await pending_reconciliations():
+            continue
+        return spawned_call_id
 
 
 async def pending_reconciliations() -> dict[str, str]:
