@@ -136,7 +136,22 @@ config = Config()
 
 ### Text-only Qwen3.5 checkpoints
 
-A Qwen3.5 checkpoint saved from `Qwen3_5ForCausalLM` has no vision tower and a flat config whose `model_type` is `qwen3_5_text`. The bundled Qwen3.5 recipes only load the multimodal layout. To train a text-only checkpoint, point `model` at it and use the `miles-v0.2.0-9231c96` and `sglang-v0.5.23-6ce41f3` images:
+A Qwen3.5 checkpoint saved from `Qwen3_5ForCausalLM` has no vision tower and a flat config whose `model_type` is `qwen3_5_text`. For dense Qwen3.5 text checkpoints, Loom reads the vocabulary size, tied embeddings and decoder dimensions from the checkpoint. Pin the full Hugging Face commit SHA so both workers use the same files. Include the tokenizer with any added tokens in the repository.
+
+```python
+from spindle.configs.qwen35_0_8b_lora_32k_loom import Config
+
+config = Config(overrides={
+    "name": "my-qwen35-text-loom",
+    "model": "my-org/my-qwen35-0.8b-text",
+    "weights_revision": "<40-character commit SHA>",
+    "loom_cfg.preset": "qwen3.5-text",
+})
+```
+
+The checkpoint must contain the actual embedding and output rows for all tokens. Both single-file and indexed safetensors are supported. This example retains the two data-parallel B300s and maximum rank of 32.
+
+For Miles, point `model` at the checkpoint and use the `miles-v0.2.0-9231c96` and `sglang-v0.5.23-6ce41f3` images:
 
 ```python
 from spindle.configs.qwen35_2b_lora_32k import Config as Parent
