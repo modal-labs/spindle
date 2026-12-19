@@ -13,12 +13,14 @@ from typing import Any
 from tinker import AdamParams, ForwardBackwardOutput
 from tinker.types.forward_backward_input import ForwardBackwardInput
 
+from spindle.errors import BackendFailed
 from spindle.backends.contract import (
     Backend,
     ForwardBatch,
     ForwardItem,
     ModelSpec,
 )
+from spindle.proto.responses import EncodedResult, encode_forward_backward_output
 
 from .api import BATCHED_OPERATIONS, Command, OperationKind
 from .operations import (
@@ -95,11 +97,13 @@ class DistributedExecutor:
         command_group=None,
         checkpoint_persistence_group=None,
         sampler_persistence_group=None,
+        rank0_sampler_persistence: bool = False,
     ) -> None:
         self.backend = backend
         self.command_group = command_group
         self.checkpoint_persistence_group = checkpoint_persistence_group
         self.sampler_persistence_group = sampler_persistence_group
+        self._rank0_sampler_persistence = rank0_sampler_persistence
         self._closed = False
 
     async def accept_model(self, model_id: str, spec: ModelSpec) -> None:
@@ -150,10 +154,10 @@ class DistributedExecutor:
 
         raise ValueError(f"unsupported operation: {kind.value}")
 
-    async def execute_forward_backward_batch(
+    async def _run_forward_backward_batch(
         self,
         executions: tuple[Command, ...],
-    ) -> tuple[object, ...]:
+    ) -> tuple[ForwardBackwardOutput, ...]:
         if not executions:
             raise ValueError("forward_backward batch cannot be empty")
         kind = executions[0].kind
@@ -199,7 +203,27 @@ class DistributedExecutor:
         )
         if len(outputs) != len(executions):
             raise RuntimeError("backend returned the wrong result count")
+        return outputs
+
+    async def execute_forward_backward_batch(
+        self,
+        executions: tuple[Command, ...],
+    ) -> tuple[object, ...]:
+        outputs = await self._run_forward_backward_batch(executions)
         return tuple(_serialize_forward_output(output) for output in outputs)
+
+    async def execute_forward_backward_batch_encoded(
+        self,
+        executions: tuple[Command, ...],
+    ) -> tuple[EncodedResult | dict[str, Any], ...]:
+        outputs = await self._run_forward_backward_batch(executions)
+        return await asyncio.to_thread(
+            lambda: tuple(
+                encode_forward_backward_output(output)
+                or _serialize_forward_output(output)
+                for output in outputs
+            )
+        )
 
     async def capture_snapshot(
         self,
@@ -269,12 +293,18 @@ class DistributedExecutor:
                 raise ValueError("sampler capture handle has no capture_id")
             if not isinstance(publication, Mapping):
                 raise ValueError("sampler capture handle has no publication")
-            await asyncio.to_thread(
-                self._dispatch,
-                self.sampler_persistence_group,
-                "publish_sampler_snapshot",
-                (capture_id,),
-            )
+            if self._rank0_sampler_persistence:
+                await asyncio.to_thread(
+                    self.backend.publish_sampler_snapshot,
+                    capture_id,
+                )
+            else:
+                await asyncio.to_thread(
+                    self._dispatch,
+                    self.sampler_persistence_group,
+                    "publish_sampler_snapshot",
+                    (capture_id,),
+                )
             return dict(publication)
         raise ValueError(f"{kind.value} has no persistence phase")
 
@@ -419,13 +449,21 @@ class DistributedExecutor:
                 raise error
             return result
 
-        local_error = f"{type(error).__name__}: {error}" if error else None
-        errors = [None] * dist.get_world_size(group=group)
-        dist.all_gather_object(errors, local_error, group=group)
-        failed_rank = next(
-            (rank for rank, rank_error in enumerate(errors) if rank_error is not None),
-            None,
+        local_error = (
+            (isinstance(error, BackendFailed), f"{type(error).__name__}: {error}")
+            if error
+            else None
         )
-        if failed_rank is not None and current_rank == 0:
-            raise RuntimeError(f"rank {failed_rank}: {errors[failed_rank]}")
+        errors: list[tuple[bool, str] | None] = [None] * dist.get_world_size(
+            group=group
+        )
+        dist.all_gather_object(errors, local_error, group=group)
+        if current_rank == 0:
+            failures = [(rank, detail) for rank, detail in enumerate(errors) if detail]
+            for rank, (fatal, message) in failures:
+                if fatal:
+                    raise BackendFailed(f"rank {rank}: {message}")
+            if failures:
+                rank, (_, message) = failures[0]
+                raise RuntimeError(f"rank {rank}: {message}")
         return result

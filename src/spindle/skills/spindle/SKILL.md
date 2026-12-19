@@ -14,7 +14,7 @@ when_to_use: Deploying, connecting, configuring engines or sampler capacity, pub
 ## Shared vs scoped
 
 - Shared deployment: one API serves many LoRA/FFT jobs; each FFT model gets a dedicated trainer.
-- Scoped: `with spindle.run(engine=engine) as (url, api_key)`, a single-tenant FFT server for the block. Python 3.12, one active model, other processes can connect while the owner lives.
+- Scoped: `with spindle.run(engine=engine) as (url, api_key)`, a single-tenant FFT server for the block. Python 3.12 or 3.13, one active model, other processes can connect while the owner lives.
 - LoRA: `service.create_lora_training_client(base_model=..., rank=...)`. FFT: `spindle.create_full_training_client(service, engine.model)`.
 
 ## Rules

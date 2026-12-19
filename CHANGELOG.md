@@ -8,6 +8,35 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 - `ergo-lora-256k`: experimental Amazon Ergo LoRA with 256K context on B300. Adapters train attention and the shared expert, and routed experts stay frozen. The BF16 trainer runs on four 8xB300 nodes, and each sampler replica runs on 8xB300 with routed experts quantized to MXFP8 at load.
 
+## 0.2.0 - 2026-12-18
+
+This release adds six Loom recipes, parallel sampler exports and support for resuming compatible Miles training runs on Loom.
+
+### Added
+
+- Loom can load [flat Qwen3.5 text checkpoints](docs/deployment-configs.md#text-only-qwen35-checkpoints) with a custom vocabulary when you set `"loom_cfg.preset": "qwen3.5-text"` in `overrides` and pin `weights_revision` to the full Hugging Face commit SHA.
+- The `qwen35-0-8b-lora-32k-loom` recipe trains Qwen3.5 0.8B on two B300s. Each GPU processes whole documents up to 32,768 tokens. The trainer supports eight LoRA adapters and up to eight simultaneous sampler exports across different adapters.
+- [Loom](docs/loom.md) adds Qwen4 recipes at 64K and 256K, DeepSeek-V4.1-Flash-1214 at 128K and 256K, and Inkling-2-Small at 128K. These recipes allow sampling mask and probability capture for [score centering and replay](docs/sampler-replay.md).
+- Loom can restore compatible Miles v0.2.0 distributed checkpoints.
+
+### Changed
+
+- New Loom training checkpoints store the adapter in Hugging Face PEFT format and optimizer state separately. Loom still reads earlier Loom checkpoints.
+- Loom serializes checkpoints and sampler weights in background processes after capture. Set `sampler_persistence_concurrency` to control how many different adapters can publish at once. Wait for each save future before using its output or stopping the trainer.
+
+## 0.1.17 - 2026-12-18
+
+This release adds Loom 0.2.0 as an opt-in LoRA backend, supports Python 3.13, and speeds up large-K multi-target cross-entropy training and CSR tensor transport.
+
+### Added
+
+- [Loom 0.2.0](docs/loom.md) is an opt-in LoRA backend for GPT-OSS, Qwen3 and Qwen3.5. Select Loom in the deployment picker or deploy a recipe ending in `-loom`. Existing recipes and `spindle deploy --all` keep their current backends.
+- You can install Spindle, deploy models and use scoped runs with Python 3.13. Python 3.12 remains supported. GPU workers import the Spindle source under the Python version bundled in their image.
+
+### Changed
+
+- Multi-target `cross_entropy` training (2-D `target_tokens` and `weights`, such as knowledge distillation over many candidates per position) now packs response rows into one chunked vocabulary-parallel pass on Miles, gathers per-datum logprobs in one transfer (including across context-parallel ranks), and keeps CSR tensors and protobuf logprob responses in NumPy arrays from API ingress through trainer output encoding.
+
 ## 0.1.16 - 2026-12-17
 
 This release adds images for text-only Qwen3.5 checkpoints.

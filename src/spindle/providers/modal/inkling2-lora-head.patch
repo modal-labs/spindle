@@ -9,3 +9,12 @@
          parent, _, leaf = name.rpartition(".")
          if parent.endswith(".attn") and leaf in cls._QKVR_MEMBERS:
              return "qkvr"
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -2892,5 +2892,5 @@
+                         meta_info=meta_info,
+                         state=state,
+                         chunk=output_sampling_mask[i],
+-                        output_ids=recv_obj.output_ids[i],
++                        output_ids=list(row_output_ids(recv_obj, i)),
+                     )
