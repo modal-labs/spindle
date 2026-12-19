@@ -4,16 +4,13 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ## Unreleased
 
-### Added
-
-- Loom can load [flat Qwen3.5 text checkpoints](docs/deployment-configs.md#text-only-qwen35-checkpoints) with a custom vocabulary using `loom_cfg.preset = "qwen3.5-text"` and a pinned weights revision.
-
 ## 0.2.0 - 2026-12-18
 
 This release adds six Loom recipes, parallel sampler exports and support for resuming compatible Miles training runs on Loom.
 
 ### Added
 
+- Loom can load [flat Qwen3.5 text checkpoints](docs/deployment-configs.md#text-only-qwen35-checkpoints) with a custom vocabulary when you set `"loom_cfg.preset": "qwen3.5-text"` in `overrides` and pin `weights_revision` to the full Hugging Face commit SHA.
 - The `qwen35-0-8b-lora-32k-loom` recipe trains Qwen3.5 0.8B on two B300s. Each GPU processes whole documents up to 32,768 tokens. The trainer supports eight LoRA adapters and up to eight simultaneous sampler exports across different adapters.
 - [Loom](docs/loom.md) adds Qwen4 recipes at 64K and 256K, DeepSeek-V4.1-Flash-1214 at 128K and 256K, and Inkling-2-Small at 128K. These recipes allow sampling mask and probability capture for [score centering and replay](docs/sampler-replay.md).
 - Loom can restore compatible Miles v0.2.0 distributed checkpoints.
