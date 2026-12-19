@@ -685,18 +685,39 @@ async def test_every_recipe_routes_by_name_and_plain_models_pick_the_longest():
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "preset,rejected,message",
+    "preset,rejected,message,accepted",
     [
         (
             "qwen35-9b-lora-16k",
             ({"rank": 8, "train_mlp": False}, {"rank": 8, "train_unembed": False}),
             "train_mlp=True",
+            {},
         ),
-        ("gpt-oss-20b-lora-32k-loom", ({"rank": 33},), "rank must be between 1 and 32"),
+        (
+            "gpt-oss-20b-lora-32k-loom",
+            ({"rank": 33},),
+            "rank must be between 1 and 32",
+            {},
+        ),
+        (
+            "inkling2-small-lora-128k-loom",
+            ({"rank": 8, "train_mlp": True},),
+            "train_mlp=False",
+            {"train_mlp": False},
+        ),
+        (
+            "deepseek-v41-flash-1214-lora-128k-loom",
+            ({"rank": 8, "train_unembed": True},),
+            "train_unembed=False",
+            {"train_unembed": False},
+        ),
     ],
 )
 async def test_create_model_rejects_untrainable_lora_before_a_trainer_starts(
-    preset: str, rejected: tuple[dict[str, int | bool], ...], message: str
+    preset: str,
+    rejected: tuple[dict[str, int | bool], ...],
+    message: str,
+    accepted: dict[str, bool],
 ) -> None:
     kv = InMemoryKeyValueStore()
     definition = resolved(recipe(preset))
@@ -724,7 +745,7 @@ async def test_create_model_rejects_untrainable_lora_before_a_trainer_starts(
                 "session_id": session_id,
                 "model_seq_id": len(rejected),
                 "base_model": definition.model,
-                "lora_config": {"rank": 8, "seed": 7},
+                "lora_config": {"rank": 8, "seed": 7, **accepted},
             },
         )
         assert response.status_code == 200, response.text

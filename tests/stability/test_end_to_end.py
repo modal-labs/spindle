@@ -484,6 +484,35 @@ def test_forged_capture_plan_is_stripped_and_fft_is_rejected() -> None:
         assert "has been removed" in mixed_resp.text
 
 
+def test_loom_rejects_unfiltered_capture_with_rescaled_logits() -> None:
+    definition = _make_definition(
+        "loom",
+        "model",
+        stability_info={
+            "sampling_mask": "allowed",
+            "sampling_probabilities": "allowed",
+        },
+    )
+    definition.backend = "loom"
+    _, app = _make_control_plane(
+        (definition,), lambda task: pytest.fail("unexpected sample")
+    )
+    with serve(app) as url:
+        sid = httpx.post(
+            f"{url}/api/v1/create_session", headers=_AUTH_HEADERS, json={}
+        ).json()["session_id"]
+        ss = _create_sampling_session(url, sid, 0, "model")
+        resp = _post_asample(
+            url,
+            ss,
+            0,
+            sampling_params={"max_tokens": 2, "temperature": 0.8},
+            record_stability_info={"sampling_probabilities": True},
+        )
+        assert resp.status_code == 400
+        assert "temperature=1" in resp.text
+
+
 def test_asample_strict_opt_in_and_bare_true_fail_fast() -> None:
     seen_tasks: list[SamplingTask] = []
 

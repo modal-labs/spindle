@@ -12,19 +12,67 @@ import pytest
 import torch
 from safetensors.torch import load_file
 from stitch.types import VersionRef
-from tinker import AdamParams, Datum, LoraConfig, ModelInput
+from tinker import AdamParams, Datum, LoraConfig, ModelInput, TensorData
 
 from spindle.backends.contract import ForwardBatch, ForwardItem, ModelSpec
+from spindle.backends.loom_config import LoomBackendConfig
+from spindle.deployments import DeploymentConfig, config_path, load
 from spindle.errors import BackendFailed, EngineSaturated
 from spindle.inference.bulletin import SnapshotBulletin
 
 loom = pytest.importorskip("loom")
 
 from spindle.backends.loom_batch import _columns  # noqa: E402
-from spindle.backends.loom_lora import LoomBackend  # noqa: E402
+from spindle.backends.loom_lora import LoomBackend, _build_model  # noqa: E402
 
 SPEC = ModelSpec("tiny", "lora", LoraConfig(rank=4, seed=4))
 ADAM = AdamParams(learning_rate=1e-3)
+
+
+@pytest.mark.parametrize(
+    "name,train_mlp,train_unembed",
+    [
+        ("deepseek-v41-flash-1214-lora-128k-loom", True, False),
+        ("inkling2-small-lora-128k-loom", False, True),
+        ("qwen4-35b-a3b-lora-64k-loom", True, True),
+    ],
+)
+def test_long_context_adapter_layout(
+    tmp_path: Path, name: str, train_mlp: bool, train_unembed: bool
+) -> None:
+    adapters = pytest.importorskip("loom.adapters")
+    presets = pytest.importorskip("loom.models").PRESETS
+    deployment = DeploymentConfig.create(load(config_path(name)))
+    spec = LoomBackendConfig.from_recipe(deployment.recipe, str(tmp_path))
+    assert presets[spec.preset].revision == spec.weights_revision
+    with torch.device("meta"):
+        model = _build_model(spec, loom.Parallelism(), torch.device("meta"))
+        adapter = loom.LoRAConfig(4, train_mlp=train_mlp, train_unembed=train_unembed)
+        adapters.set_adapter_layout(
+            model, (adapter,) + (None,) * (spec.num_adapters - 1)
+        )
+    active = {
+        path
+        for path, module in model.named_modules()
+        if hasattr(module, "adapter_for_slot") and module.adapter_for_slot(0).rank
+    }
+    targets = {path.rsplit(".", 1)[-1] for path in active}
+    if not train_unembed:
+        assert targets == {"wq_a", "wkv", "wq_b", "wo_b", "w1", "w2", "w3"}
+        assert all(".attn." in key or ".ffn.shared_experts." in key for key in active)
+    elif not train_mlp:
+        assert targets == {
+            "wq_du",
+            "wr_du",
+            "gate_attn",
+            "wk_dv",
+            "wv_dv",
+            "wo_ud",
+            "unembed",
+        }
+    else:
+        assert {"in_proj_qkv", "lm_head", "q_proj"} <= targets
+        assert any(".experts." in key for key in active)
 
 
 def test_context_parallel_targets_follow_each_document() -> None:
@@ -43,17 +91,23 @@ def backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[LoomBac
     config = loom.TrainingConfig(
         microbatch_tokens=6, head_chunk_size=2, activation_checkpointing=None
     )
+    mount = tmp_path / "checkpoints"
+    volume = tmp_path / "volume"
+    volume.mkdir()
+    mount.symlink_to(volume, target_is_directory=True)
     with torch.random.fork_rng(devices=[]), attention.reference_attention():
         torch.manual_seed(17)
         model = testing.build_test_gpt_oss(num_adapters=2, max_lora_rank=4)
         with closing(
-            LoomBackend(model, config, base_model="tiny", checkpoint_dir=tmp_path)
+            LoomBackend(model, config, base_model="tiny", checkpoint_dir=mount)
         ) as trainer:
             trainer.accept_model("a", SPEC)
             yield trainer
 
 
-def test_policy_update_isolates_slots_and_resumes(backend: LoomBackend) -> None:
+def test_policy_update_isolates_slots_and_resumes(
+    backend: LoomBackend, tmp_path: Path
+) -> None:
     backend.accept_model("b", SPEC)
     with pytest.raises(EngineSaturated):
         backend.accept_model("c", SPEC)
@@ -79,6 +133,7 @@ def test_policy_update_isolates_slots_and_resumes(backend: LoomBackend) -> None:
 
     backend.capture_checkpoint("a", "one", destination="step", include_optimizer=True)
     uri = backend.persist_checkpoint("one", "step")
+    assert Path(uri) == tmp_path / "checkpoints/step/a"
 
     def next_update() -> list[list[float]]:
         backend.forward_backward(batch)
@@ -114,3 +169,65 @@ def test_partial_failure_fences_trainer(
         backend.accept_model("b", SPEC)
     with pytest.raises(BackendFailed, match="restore"):
         backend.unload_model("b")
+
+
+@pytest.mark.parametrize(
+    ("loss_fn", "loss_config"),
+    [
+        ("mis", {"sampling_temperature": 1.0, "mis_low": 0.2, "mis_high": 5.0}),
+        ("score_centered", {"sampling_temperature": 1.0}),
+        ("score_centered_tis", {"sampling_temperature": 1.0, "tis_clip": 2.0}),
+        (
+            "score_centered_tis",
+            {"sampling_temperature": 1.0, "tis_clip": 2.0, "head_tail": 1.0},
+        ),
+        (
+            "score_centered_mis",
+            {
+                "sampling_temperature": 1.0,
+                "mis_low": 0.2,
+                "mis_high": 5.0,
+                "head_tail": 1.0,
+            },
+        ),
+    ],
+)
+def test_score_centering_and_replay_losses_update_loom(
+    backend: LoomBackend, loss_fn: str, loss_config: dict[str, float]
+) -> None:
+    head_tail = bool(loss_config.get("head_tail"))
+    # Position 0-1 are prompt (weight 0, empty support); position 2 has 2-token support.
+    logq = (
+        [math.log(0.4), math.log(0.3)] if head_tail else [math.log(0.6), math.log(0.4)]
+    )
+    inputs: dict[str, object] = {
+        "target_tokens": [7, 13, 2],
+        "weights": [0.0, 0.0, 1.0],
+        "logprobs": [0.0, 0.0, logq[0]],
+        "advantages": [0.0, 0.0, 1.0],
+        "sampling_mask_ids": TensorData([2, 5], "int64", [2]),
+        "sampling_mask_offsets": TensorData([0, 0, 0, 2], "int64", [4]),
+    }
+    if loss_fn != "mis":
+        inputs["sampling_mask_logprobs"] = TensorData(logq, "float32", [2])
+    datum = Datum(ModelInput.from_ints([1, 7, 13]), inputs)
+    batch = ForwardBatch((ForwardItem("a", (datum,)),), loss_fn, loss_config)
+
+    (out,) = backend.forward_backward(batch)
+    assert out.metrics["tokens:sum"] == 1.0
+    assert "entropy:mean" in out.metrics
+    if loss_fn != "mis":
+        assert "sampler_trainer_kl:mean" in out.metrics
+    if head_tail:
+        assert "sc_train_head_mass:mean" in out.metrics
+        assert "sc_rollout_head_mass:mean" in out.metrics
+        assert "sc_tail_ratio:mean" in out.metrics
+    # Verify exact numerical parity against independent forward-only scoring on the same batch.
+    (probe,) = backend.forward_backward(replace(batch, forward_only=True))
+    assert probe.loss_fn_outputs[0]["logprobs"].data == pytest.approx(
+        out.loss_fn_outputs[0]["logprobs"].data
+    )
+    assert probe.metrics["loss:sum"] == pytest.approx(out.metrics["loss:sum"])
+    (step,) = backend.optim_step(("a",), ADAM)
+    assert step.metrics["update_successful:mean"] == 1.0
+    assert step.metrics["grad_norm:mean"] > 0.0

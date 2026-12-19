@@ -265,6 +265,15 @@ def create_app(
         payload: dict, *, accept_version_headers: bool = False
     ) -> Response:
         capture_spec = payload.pop("_spindle_capture", None)
+        output_top = capture_spec and capture_spec.get("plan", {}).get(
+            "use_output_top_logprobs"
+        )
+        if output_top:
+            # SGLang can return the top 32 without filtering the sampling distribution.
+            payload.pop("sampling_logprobs_mode", None)
+            payload.pop("return_sampling_mask", None)
+            prompt_top = payload.get("top_logprobs_num", 0)
+            payload["top_logprobs_num"] = max(32, prompt_top)
         served_version = await resolve_adapter(payload)
         if isinstance(served_version, Response):
             return served_version
@@ -305,6 +314,10 @@ def create_app(
             metadata["weight_version_start"] = served_version
             metadata["weight_version_end"] = served_version
         if needs_capture and isinstance(body, dict):
+            if output_top and 0 < prompt_top < 32:
+                for row in body.get("meta_info", {}).get("input_top_logprobs") or ():
+                    if row:
+                        del row[prompt_top:]
             if _is_aborted_generation(body):
                 meta = body.get("meta_info")
                 if isinstance(meta, dict):
@@ -582,6 +595,18 @@ async def _persist_capture(
 ) -> None:
     meta = body.setdefault("meta_info", {})
     plan = CapturePlan.model_validate(spec["plan"])
+    if plan.use_output_top_logprobs:
+        top = meta.pop("output_top_logprobs", None)
+        selected = meta.get("output_token_logprobs")
+        if top is None or selected is None or any(not row for row in top):
+            raise ValueError("sampler did not return output top logprobs")
+        meta["output_token_sampling_mask"] = [
+            [item[1] for item in row[:32]] for row in top
+        ]
+        meta["output_token_sampling_logprobs"] = [
+            [item[0] for item in row[:32]] for row in top
+        ]
+        meta["output_token_sampling_selected_logprobs"] = [item[0] for item in selected]
     captured = await asyncio.to_thread(
         extract_captured_sequence,
         meta,

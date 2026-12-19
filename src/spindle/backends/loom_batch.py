@@ -22,6 +22,7 @@ from torch import Tensor, nn
 from spindle.stability.codec import REPLAY_FIELDS
 
 from .contract import ForwardBatch
+from .loom_replay import replay_diagnostic_keys
 from .lora_data import (
     PreparedBatch,
     build_outputs,
@@ -30,7 +31,18 @@ from .lora_data import (
     shaped_values,
 )
 from .losses import loss_config, policy_terms
-from .score_centering import REPLAY_LOSSES
+from .score_centering import REPLAY_LOSSES, is_head_tail, validate_support
+
+
+@dataclass
+class ReplayPack:
+    positions: Tensor
+    mask_ids: Tensor
+    mask_offsets: Tensor
+    mask_logprobs: Tensor
+    diag_keys: tuple[str, ...]
+    sampled: Tensor | None = None
+    diags: tuple[Tensor, ...] = ()
 
 
 @dataclass
@@ -43,10 +55,41 @@ class Pack:
     loss: str
     config: dict[str, float]
     head_chunk_size: int
+    forward_only: bool = False
+    replay: ReplayPack | None = None
 
 
 def score(model: nn.Module, batch: Pack) -> Tensor:
     inputs = batch.inputs
+    if batch.replay is not None:
+        replay = batch.replay
+        assert batch.advantages is not None and batch.sampling is not None
+        forward_replay = getattr(model, "_spindle_forward_replay", None)
+        if forward_replay is None:
+            raise RuntimeError(
+                "Loom replay losses require bind_replay_forward() on the model"
+            )
+        token_losses, sampled, *diags = forward_replay(
+            inputs["input_ids"],
+            local_positions=replay.positions,
+            local_targets=batch.targets,
+            local_weights=batch.weights,
+            local_old_lp=batch.sampling,
+            local_adv=batch.advantages,
+            adapter_slots=inputs["adapter_slots"],
+            packed=inputs["packed"],
+            context_parallel=inputs["context_parallel"],
+            sampling_mask_ids=replay.mask_ids,
+            sampling_mask_offsets=replay.mask_offsets,
+            sampling_mask_logprobs=replay.mask_logprobs,
+            loss_fn=batch.loss,
+            loss_config=batch.config,
+            head_chunk_size=batch.head_chunk_size,
+            backward=not batch.forward_only,
+        )
+        replay.sampled = sampled
+        replay.diags = tuple(diags)
+        return token_losses
     return model(
         inputs["input_ids"],
         packed=inputs["packed"],
@@ -58,6 +101,17 @@ def score(model: nn.Module, batch: Pack) -> Tensor:
 
 
 def objective(scores: Tensor, batch: Pack) -> tuple[Tensor, dict[str, Tensor]]:
+    if batch.replay is not None:
+        replay = batch.replay
+        assert replay.sampled is not None
+        rows = torch.stack(
+            (replay.sampled.reshape(1, -1, 1), scores.detach().reshape(1, -1, 1))
+        )
+        active = (batch.weights.reshape(-1) != 0) & (batch.targets.reshape(-1) != -100)
+        diag_stack = torch.stack(
+            (active.to(dtype=torch.float32), *(d.reshape(-1) for d in replay.diags))
+        ).unsqueeze(1)
+        return scores.sum(), {"rows": rows, "diags": diag_stack}
     if batch.sampling is None:
         terms = scores
     else:
@@ -82,13 +136,12 @@ def prepare(
 ) -> tuple[PreparedBatch, dict[str, float]]:
     if not batch.items:
         raise ValueError("empty Loom batch")
-    if batch.loss_fn in REPLAY_LOSSES:
-        raise ValueError(f"Loom does not support replay loss {batch.loss_fn!r}")
+    is_replay = batch.loss_fn in REPLAY_LOSSES
     config = loss_config(batch.loss_fn, dict(batch.loss_fn_config))
 
     def convert(datum: Datum, index: int) -> dict[str, Any]:
-        if REPLAY_FIELDS.intersection(datum.loss_fn_inputs):
-            raise ValueError("Loom does not support sampler replay")
+        if not is_replay and REPLAY_FIELDS.intersection(datum.loss_fn_inputs):
+            raise ValueError("replay inputs require a replay loss")
         row = datum_row(datum, batch.loss_fn, index)
         if row["target_len"] > max_length:
             raise ValueError(f"datum {index} exceeds the {max_length} token limit")
@@ -112,6 +165,23 @@ def prepare(
         for key in ("weights", "advantages", "sampling_logprobs"):
             if key in row and not np.isfinite(row[key]).all():
                 raise ValueError(f"datum {index}: {key} must be finite")
+        if is_replay:
+            if targets.ndim != 1:
+                raise ValueError(
+                    f"datum {index}: replay loss {batch.loss_fn!r} requires 1D target_tokens"
+                )
+            support = validate_support(
+                datum.loss_fn_inputs,
+                targets,
+                row["weights"],
+                centered=batch.loss_fn != "mis",
+                head_tail=is_head_tail(config),
+            )
+            if (support["sampling_mask_ids"] >= vocab_size).any():
+                raise ValueError(
+                    f"datum {index}: sampling support token exceeds model vocabulary"
+                )
+            row.update(support)
         return row
 
     return prepare_rows(batch, slots, convert), config
@@ -141,6 +211,56 @@ def _columns(widths: tuple[int, ...], cp: int, rank: int) -> Tensor:
     return torch.cat([torch.arange(lo, hi) for lo, hi in spans])
 
 
+def _pack_replay(
+    rows: tuple[dict[str, Any], ...],
+    lengths: tuple[int, ...],
+    widths: tuple[int, ...],
+    columns: Tensor | slice,
+    device: torch.device,
+    loss: str,
+    config: dict[str, float],
+) -> ReplayPack:
+    id_parts: list[Tensor] = []
+    lp_parts: list[Tensor] = []
+    offset_parts: list[Tensor] = [torch.zeros(1, dtype=torch.long)]
+    total_ids = 0
+    for row, n, width in zip(rows, lengths, widths, strict=True):
+        doc_ids: Tensor = row["sampling_mask_ids"]
+        doc_offsets: Tensor = row["sampling_mask_offsets"]
+        doc_logprobs: Tensor = row["sampling_mask_logprobs"]
+        id_parts.append(doc_ids)
+        lp_parts.append(doc_logprobs)
+        shifted = doc_offsets[1:] + total_ids
+        total_ids += int(doc_ids.numel())
+        offset_parts.append(shifted)
+        if width > n:
+            offset_parts.append(torch.full((width - n,), total_ids, dtype=torch.long))
+
+    positions = (
+        columns.to(device=device, dtype=torch.long)
+        if isinstance(columns, Tensor)
+        else torch.arange(sum(widths), device=device, dtype=torch.long)
+    )
+    mask_ids = (
+        torch.cat(id_parts).to(device=device, dtype=torch.long)
+        if id_parts
+        else torch.empty((0,), device=device, dtype=torch.long)
+    )
+    mask_logprobs = (
+        torch.cat(lp_parts).to(device=device, dtype=torch.float32)
+        if lp_parts
+        else torch.empty((0,), device=device, dtype=torch.float32)
+    )
+    mask_offsets = torch.cat(offset_parts).to(device=device, dtype=torch.long)
+    return ReplayPack(
+        positions=positions,
+        mask_ids=mask_ids,
+        mask_offsets=mask_offsets,
+        mask_logprobs=mask_logprobs,
+        diag_keys=replay_diagnostic_keys(loss, config),
+    )
+
+
 def _pack(
     prepared: PreparedBatch,
     selection: slice,
@@ -150,6 +270,8 @@ def _pack(
     loss: str,
     config: dict[str, float],
     head_chunk_size: int,
+    *,
+    forward_only: bool = False,
 ) -> Pack:
     slots, rows = zip(*prepared.slot_rows[selection], strict=True)
     lengths = prepared.target_lengths[selection]
@@ -182,6 +304,11 @@ def _pack(
         return field(name, fill)[columns].unsqueeze(0).to(device)
 
     rl = loss != "cross_entropy"
+    replay = (
+        _pack_replay(rows, lengths, widths, columns, device, loss, config)
+        if loss in REPLAY_LOSSES
+        else None
+    )
     return Pack(
         inputs,
         local("target_tokens", -100),
@@ -191,6 +318,8 @@ def _pack(
         loss,
         config,
         head_chunk_size,
+        forward_only=forward_only,
+        replay=replay,
     )
 
 
@@ -202,7 +331,8 @@ def _collect(
     cp = group.size()
     parts = [torch.empty_like(values) for _ in range(cp)]
     dist.all_gather(parts, values.contiguous(), group=group)
-    result = torch.empty((2, sum(widths), values.size(-1)), dtype=values.dtype)
+    tail = values.shape[3:]
+    result = torch.empty((values.size(0), sum(widths), *tail), dtype=values.dtype)
     for rank, part in enumerate(parts):
         result[:, _columns(widths, cp, rank)] = part[:, 0].cpu()
     return result
@@ -220,7 +350,7 @@ def execute(
     group = trainer.context_group
     cp = trainer.config.parallelism.cp
     device = next(trainer.model.parameters()).device
-    outputs = []
+    outputs: list[dict[str, Any]] = []
     for selection, widths in _packs(prepared, cp, microbatch_tokens):
         pack = _pack(
             prepared,
@@ -231,19 +361,33 @@ def execute(
             batch.loss_fn,
             config,
             head_chunk_size,
+            forward_only=batch.forward_only,
         )
         if batch.forward_only:
             _, metrics = objective(trainer.forward(pack), pack)
         else:
             metrics = trainer.forward_backward(pack, objective)
         scores, losses = _collect(metrics["rows"], widths, group)
+        diag_tensor = (
+            _collect(metrics["diags"], widths, group) if "diags" in metrics else None
+        )
+        diag_keys = pack.replay.diag_keys if pack.replay is not None else ()
         start = 0
         for n, width in zip(prepared.target_lengths[selection], widths, strict=True):
-            outputs.append(
-                {
-                    "logprobs": scores[start : start + n].numpy(),
-                    "loss": float(losses[start : start + n].sum()),
+            record: dict[str, Any] = {
+                "logprobs": scores[start : start + n].numpy(),
+                "loss": float(losses[start : start + n].sum()),
+            }
+            if diag_tensor is not None:
+                active = diag_tensor[0, start : start + n] > 0.5
+                summary: dict[str, float] = {
+                    "tokens": float(active.float().sum().item())
                 }
-            )
+                for idx, key in enumerate(diag_keys, start=1):
+                    summary[key] = float(
+                        diag_tensor[idx, start : start + n][active].sum().item()
+                    )
+                record["metrics"] = summary
+            outputs.append(record)
             start += width
     return build_outputs(batch, prepared, outputs)
