@@ -10,6 +10,8 @@ from typing import Any
 import numpy as np
 from tinker import Datum, ForwardBackwardOutput, TensorData
 
+from spindle.tensor_data import densify_tensor_values
+
 from .contract import ForwardBatch
 from .score_centering import REPLAY_LOSSES
 
@@ -198,42 +200,10 @@ def shaped_values(
     datum_index: int,
     name: str,
 ) -> np.ndarray:
-    values = _tensor_values(tensor)
+    values = densify_tensor_values(tensor)
     actual_shape = list(tensor.shape or [values.size])
     if actual_shape != shape or values.size != prod(shape):
         raise ValueError(
             f"datum {datum_index}: {name} must have shape {shape} with matching data"
         )
     return values.astype(dtype).reshape(shape)
-
-
-def _tensor_values(tensor: TensorData) -> np.ndarray:
-    """Return row-major values; the SDK sends mostly-zero 2-D tensors as CSR."""
-    crow = tensor.sparse_crow_indices
-    if crow is None:
-        return np.asarray(tensor.to_numpy()).reshape(-1)
-    values = np.asarray(tensor.data)
-    shape = list(tensor.shape or [])
-    columns = tensor.sparse_col_indices
-    rows, width = (1, shape[0]) if len(shape) == 1 else (shape + [None, None])[:2]
-    crow = np.asarray(crow, dtype=np.int64)
-    if (
-        len(shape) not in (1, 2)
-        or columns is None
-        or len(crow) != rows + 1
-        or crow[0] != 0
-        or crow[-1] != len(values)
-        or len(columns) != len(values)
-        or (np.diff(crow) < 0).any()
-    ):
-        raise ValueError(
-            "CSR TensorData must have shape [sequence] or [sequence, choices] "
-            "with row pointers covering its values"
-        )
-    columns = np.asarray(columns, dtype=np.int64)
-    if ((columns < 0) | (columns >= width)).any():
-        raise ValueError("CSR TensorData column indices must be within the row width")
-    dense = np.zeros(rows * width, dtype=values.dtype)
-    row_ids = np.repeat(np.arange(rows), np.diff(crow))
-    np.add.at(dense, row_ids * width + columns, values)
-    return dense

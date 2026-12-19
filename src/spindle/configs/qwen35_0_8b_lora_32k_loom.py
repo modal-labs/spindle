@@ -7,7 +7,7 @@ class Config(LoomLora32k):
     inference_image = "sglang-v0.5.23-6ce41f3"
     model = "Qwen/Qwen3.5-0.8B"
     trainer_max_clients_per_instance = 8
-    sampler_persistence_concurrency = 4
+    sampler_persistence_concurrency = 8
     loom_cfg = {"dp": 2, "head_chunk_size": 8192}
 
 

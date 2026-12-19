@@ -112,4 +112,4 @@ def test_qwen35_08b_loom_deployment() -> None:
         == deployment.inference_settings["context_length"]
         == 32768
     )
-    assert deployment.recipe.sampler_persistence_concurrency == 4
+    assert deployment.recipe.sampler_persistence_concurrency == 8

@@ -20,6 +20,7 @@ from spindle.backends.contract import (
     ForwardItem,
     ModelSpec,
 )
+from spindle.proto.responses import EncodedResult, encode_forward_backward_output
 
 from .api import BATCHED_OPERATIONS, Command, OperationKind
 from .operations import (
@@ -153,10 +154,10 @@ class DistributedExecutor:
 
         raise ValueError(f"unsupported operation: {kind.value}")
 
-    async def execute_forward_backward_batch(
+    async def _run_forward_backward_batch(
         self,
         executions: tuple[Command, ...],
-    ) -> tuple[object, ...]:
+    ) -> tuple[ForwardBackwardOutput, ...]:
         if not executions:
             raise ValueError("forward_backward batch cannot be empty")
         kind = executions[0].kind
@@ -202,7 +203,27 @@ class DistributedExecutor:
         )
         if len(outputs) != len(executions):
             raise RuntimeError("backend returned the wrong result count")
+        return outputs
+
+    async def execute_forward_backward_batch(
+        self,
+        executions: tuple[Command, ...],
+    ) -> tuple[object, ...]:
+        outputs = await self._run_forward_backward_batch(executions)
         return tuple(_serialize_forward_output(output) for output in outputs)
+
+    async def execute_forward_backward_batch_encoded(
+        self,
+        executions: tuple[Command, ...],
+    ) -> tuple[EncodedResult | dict[str, Any], ...]:
+        outputs = await self._run_forward_backward_batch(executions)
+        return await asyncio.to_thread(
+            lambda: tuple(
+                encode_forward_backward_output(output)
+                or _serialize_forward_output(output)
+                for output in outputs
+            )
+        )
 
     async def capture_snapshot(
         self,

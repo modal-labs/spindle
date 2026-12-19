@@ -6,11 +6,23 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ### Added
 
-- [Loom 0.2.0](docs/loom.md) is an opt-in LoRA backend for GPT-OSS, Qwen3, Qwen3.5, Qwen4, DeepSeek-V4.1-Flash-1214 and Inkling-2-Small. Select Loom in the deployment picker or deploy a recipe ending in `-loom`. Existing recipes and `spindle deploy --all` keep their current backends.
+- [Loom](docs/loom.md) adds long-context LoRA recipes for Qwen4, DeepSeek-V4.1-Flash-1214 and Inkling-2-Small.
 - Loom supports score centering and replay losses with sampling masks and probabilities.
 - The `qwen35-0-8b-lora-32k-loom` recipe trains Qwen3.5 0.8B adapters on two data-parallel B300 GPUs.
 - Loom can publish sampler snapshots in parallel.
+
+## 0.1.17 - 2026-12-18
+
+This release adds Loom 0.2.0 as an opt-in LoRA backend, supports Python 3.13, and speeds up large-K multi-target cross-entropy training and CSR tensor transport.
+
+### Added
+
+- [Loom 0.2.0](docs/loom.md) is an opt-in LoRA backend for GPT-OSS, Qwen3 and Qwen3.5. Select Loom in the deployment picker or deploy a recipe ending in `-loom`. Existing recipes and `spindle deploy --all` keep their current backends.
 - You can install Spindle, deploy models and use scoped runs with Python 3.13. Python 3.12 remains supported. GPU workers import the Spindle source under the Python version bundled in their image.
+
+### Changed
+
+- Multi-target `cross_entropy` training (2-D `target_tokens` and `weights`, such as knowledge distillation over many candidates per position) now packs response rows into one chunked vocabulary-parallel pass on Miles, gathers per-datum logprobs in one transfer (including across context-parallel ranks), and keeps CSR tensors and protobuf logprob responses in NumPy arrays from API ingress through trainer output encoding.
 
 ## 0.1.16 - 2026-12-17
 
