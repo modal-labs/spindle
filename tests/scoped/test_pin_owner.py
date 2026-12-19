@@ -193,3 +193,48 @@ def test_failed_creation_retries_while_demand_remains():
         assert closed == ["pinned:m:1"]
 
     asyncio.run(check())
+
+
+def test_failed_publish_forgets_route_before_retry_backoff(monkeypatch):
+    async def check():
+        stop = threading.Event()
+        events: list[str] = []
+        slept = asyncio.Event()
+        real_sleep = asyncio.sleep
+
+        async def record_sleep(delay: float) -> None:
+            if delay >= 5:
+                events.append("sleep")
+                slept.set()
+                await asyncio.Future()
+            await real_sleep(delay)
+
+        monkeypatch.setattr(asyncio, "sleep", record_sleep)
+
+        async def manage(action, **kwargs):
+            if action == "pin_demand":
+                return {"pinned:m:1": {}}
+            if action == "pin_route":
+                events.append("publish_failed")
+                raise RuntimeError("response lost after server commit")
+            if action == "forget_pin_route":
+                events.append("forget")
+
+        @asynccontextmanager
+        async def open_pin(key):
+            yield {"url": "dead-after-exit"}
+
+        task = asyncio.create_task(
+            reconcile_pins(manage, open_pin, stop, interval=0.005)
+        )
+        try:
+            async with asyncio.timeout(2):
+                await slept.wait()
+        finally:
+            stop.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        assert events[:3] == ["publish_failed", "forget", "sleep"]
+
+    asyncio.run(check())

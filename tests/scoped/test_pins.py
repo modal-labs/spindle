@@ -86,3 +86,29 @@ def test_owner_repairs_missing_route_after_cleanup_response_was_lost():
         assert registry.values["pin"] == old
 
     asyncio.run(check())
+
+
+def test_late_release_of_expired_lease_does_not_resurrect_unpruned_demand():
+    async def check():
+        registry = Registry()
+        await touch_pin(registry, "pin", now=0, lease="req-1")
+        # Before pin_demand runs, both lease (3900s) and idle window (600s) expire.
+        await touch_pin(registry, "pin", now=4000, lease="req-1", release=True)
+        assert not await pin_demand(registry, now=4000)
+
+    asyncio.run(check())
+
+
+def test_stale_pin_demand_cannot_republish_a_forgotten_route():
+    async def check():
+        registry = Registry()
+        await touch_pin(registry, "pin", now=1000, lease="req-1")
+        dead = {"url": "closed-app"}
+        await publish_pin(registry, "pin", dead, now=1000)
+        await forget_pin_route(registry, "pin", dead)
+        assert "pin" not in registry.values
+        # An in-flight pin_demand carrying the closed app's route must not re-publish it.
+        await pin_demand(registry, now=1001, routes={"pin": dead})
+        assert "pin" not in registry.values
+
+    asyncio.run(check())

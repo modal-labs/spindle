@@ -1,0 +1,286 @@
+// Single live model assignment and replacement in scoped deployments.
+//
+// Source: src/spindle/providers/modal/scoped_assignment.py (`claim_model`,
+// `model_lost`) serialized by `manage` (`max_containers=1`).
+
+type Model;
+
+const BOOTS: Nat;
+
+type Boot = 0..=BOOTS;
+
+// WRITE_RETIRED: record retired:{old} when replacing a lost model (existing guard).
+const WRITE_RETIRED: Bool;
+// CHECK_HEALTHY: refuse replacement while current has an active, unlost trainer.
+const CHECK_HEALTHY: Bool;
+
+struct State {
+    // registry["slot:0"]
+    slot: Option<Model>,
+    // registry["retired:{m}"]
+    retired: Set<Model>,
+    // kv["trainer_demand:{m}"]
+    demand: Set<Model>,
+    // kv["placement:{m}"] = boot_id the model was placed on
+    placed_boot: Map<Model, Option<Boot>>,
+    // Current live trainer boot (None if no active trainer invocation).
+    trainer_boot: Option<Boot>,
+    // Models ever created (fresh model IDs).
+    created: Set<Model>,
+    // True if a healthy, unlost slot owner was displaced by another model.
+    displaced_healthy: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            slot: None,
+            retired: {},
+            demand: {},
+            placed_boot: {m -> None for m: Model},
+            trainer_boot: None,
+            created: {},
+            displaced_healthy: false,
+        }
+    }
+
+    // Mirrors scoped_assignment.model_lost(kv, engines, m).
+    fn is_lost(self, m: Model) -> Bool {
+        !(m in self.demand)
+        || match self.placed_boot[m] {
+            None => false,
+            Some(boot) => match self.trainer_boot {
+                None => true,
+                Some(live_boot) => live_boot != boot,
+            },
+        }
+    }
+
+    // ControlPlane.create_model records trainer_demand:{m}.
+    action create_model(self, m: Model) -> State {
+        require !(m in self.created);
+        Self {
+            ..self,
+            created: self.created | {m},
+            demand: self.demand | {m},
+        }
+    }
+
+    // ControlPlane._place places slot:0's model on the active trainer boot.
+    action place_model(self, m: Model) -> State {
+        require self.slot == Some(m);
+        require m in self.demand;
+        require self.placed_boot[m] == None;
+        require let Some(boot) = self.trainer_boot;
+        Self {
+            ..self,
+            placed_boot: self.placed_boot.update(m, Some(boot)),
+        }
+    }
+
+    // ControlPlane._live_instance detects boot mismatch / dead trainer and reports ModelLost.
+    action report_loss(self, m: Model) -> State {
+        require self.placed_boot[m] != None;
+        require self.is_lost(m);
+        Self {
+            ..self,
+            demand: self.demand - {m},
+            placed_boot: self.placed_boot.update(m, None),
+        }
+    }
+
+    // Modal ContainerStop restarts the same trainer invocation with a new boot ID.
+    action trainer_restart(self) -> State {
+        require let Some(boot) = self.trainer_boot;
+        require boot < BOOTS;
+        Self {
+            ..self,
+            trainer_boot: Some(boot + 1),
+        }
+    }
+
+    // Modal trainer invocation terminates completely.
+    action trainer_terminate(self) -> State {
+        require self.trainer_boot != None;
+        Self {
+            ..self,
+            trainer_boot: None,
+        }
+    }
+
+    // scoped_assignment.claim_model(registry, kv, engines, def, m).
+    action claim_model(self, m: Model) -> State {
+        require m in self.created;
+        require !(m in self.retired);
+        let active = self.trainer_boot != None;
+        let current_lost = match self.slot {
+            None => false,
+            Some(cur) => self.is_lost(cur),
+        };
+        require !(self.slot == Some(m) && current_lost);
+        let replacing = self.slot != Some(m);
+        let current_healthy = match self.slot {
+            None => false,
+            Some(_) => active && !current_lost,
+        };
+        require !(CHECK_HEALTHY && replacing && current_healthy);
+        let next_demand = match self.slot {
+            Some(cur) => if replacing { self.demand - {cur} } else { self.demand },
+            None => self.demand,
+        };
+        let next_retired = match self.slot {
+            Some(cur) => if replacing && WRITE_RETIRED {
+                self.retired | {cur}
+            } else {
+                self.retired
+            },
+            None => self.retired,
+        };
+        let next_boot = match self.trainer_boot {
+            None => Some(0),
+            Some(b) => Some(b),
+        };
+        Self {
+            ..self,
+            slot: Some(m),
+            demand: next_demand,
+            retired: next_retired,
+            trainer_boot: next_boot,
+            displaced_healthy: self.displaced_healthy || (replacing && current_healthy),
+        }
+    }
+
+    // Partial failure inside claim_model after retiring old model but before writing slot:0.
+    action claim_partial_retire(self, m: Model) -> State {
+        require m in self.created;
+        require !(m in self.retired);
+        require let Some(cur) = self.slot;
+        require cur != m;
+        let active = self.trainer_boot != None;
+        let current_lost = self.is_lost(cur);
+        require !CHECK_HEALTHY || !active || current_lost;
+        Self {
+            ..self,
+            demand: self.demand - {cur},
+            retired: if WRITE_RETIRED { self.retired | {cur} } else { self.retired },
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.trainer_restart(),
+            self.trainer_terminate(),
+            any m: Model {
+                self.create_model(m),
+                self.place_model(m),
+                self.report_loss(m),
+                self.claim_model(m),
+                self.claim_partial_retire(m),
+            },
+        }
+    }
+
+    // A retired model can never hold slot:0 with active demand.
+    fn retired_never_resurrected(self) -> Bool {
+        all m: Model {
+            m in self.retired ==> !(m in self.demand)
+        }
+    }
+
+    // A healthy active slot owner is never displaced by a competing client.
+    fn healthy_slot_not_displaced(self) -> Bool {
+        !self.displaced_healthy
+    }
+
+    // Once replaced, the previous model never regains slot:0.
+    fn retired_never_owns_slot(self) -> Bool {
+        match self.slot {
+            None => true,
+            Some(cur) => !(cur in self.retired) || !(cur in self.demand),
+        }
+    }
+
+    // Inductive strengthening for arbitrary Model sets.
+    fn proof(self) -> Bool {
+        (
+            match self.slot {
+                None => true,
+                Some(cur) => cur in self.created,
+            }
+        )
+        && all m: Model {
+            (m in self.retired ==> m in self.created)
+            && (m in self.demand ==> m in self.created)
+            && (self.placed_boot[m] != None ==> m in self.created)
+        }
+    }
+
+    // After any partial failure or trainer crash, if a fresh model exists it can
+    // still claim the slot and start a trainer.
+    fn can_recover_with_fresh_model() -> Temporal {
+        always(
+            possibly(
+                |s: State| (s.trainer_boot != None && s.slot != None)
+                || all m: Model {
+                    m in s.created
+                },
+            ),
+        )
+    }
+}
+
+model fixed {
+    type Model = {m1, m2, m3};
+    const BOOTS = 2;
+    const WRITE_RETIRED = true;
+    const CHECK_HEALTHY = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::retired_never_resurrected,
+        State::healthy_slot_not_displaced,
+        State::retired_never_owns_slot,
+    ];
+    hidden = [
+        State::trainer_restart,
+        State::trainer_terminate,
+        State::claim_partial_retire,
+    ];
+    symmetry = [Model];
+    deadlock = false;
+}
+
+model any_models {
+    const BOOTS = 2;
+    const WRITE_RETIRED = true;
+    const CHECK_HEALTHY = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::retired_never_resurrected,
+        State::healthy_slot_not_displaced,
+        State::retired_never_owns_slot,
+    ];
+    inductive = [
+        State::retired_never_resurrected,
+        State::healthy_slot_not_displaced,
+        State::retired_never_owns_slot,
+        State::proof,
+    ];
+    deadlock = false;
+}
+
+model recovers {
+    ..fixed;
+    type Model = {m1, m2};
+    invariants = [];
+    properties = [State::can_recover_with_fresh_model];
+    symmetry = [];
+}
+
+model displace_healthy_bug {
+    ..fixed;
+    const CHECK_HEALTHY = false;
+    invariants = [State::healthy_slot_not_displaced];
+    expect = invariant(State::healthy_slot_not_displaced);
+}

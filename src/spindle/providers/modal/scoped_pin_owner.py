@@ -21,6 +21,7 @@ async def reconcile_pins(manage, open_pin, stop, *, interval=1.0):
 
     async def own(key):
         route = None
+        failed = False
         try:
             async with AsyncExitStack() as stack:
                 async with starting:
@@ -32,8 +33,8 @@ async def reconcile_pins(manage, open_pin, stop, *, interval=1.0):
         except asyncio.CancelledError:
             raise
         except Exception:
+            failed = True
             log.exception("Pinned sampler failed; demand will be retried: %s", key)
-            await asyncio.sleep(5)
         finally:
             routes.pop(key, None)
             if route is not None:
@@ -41,6 +42,8 @@ async def reconcile_pins(manage, open_pin, stop, *, interval=1.0):
                     await manage("forget_pin_route", model_id=key, route=route)
                 except Exception:
                     log.exception("Could not remove pinned route: %s", key)
+        if failed:
+            await asyncio.sleep(5)
 
     try:
         while not stop.is_set():
