@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Literal, NamedTuple, Self
 
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, model_validator
@@ -11,6 +12,7 @@ from spindle.config_validation import reject_managed_options
 from spindle.configuration import BaseConfig
 
 
+QWEN_TEXT = "qwen3.5-text"
 DEEPSEEK = "deepseek-v4.1-flash-1214"
 INKLING = "inkling-2-small"
 INKLING_REPO = "thinkingmachines/Inkling-2-Small"
@@ -88,6 +90,12 @@ _PRESETS = {repo.split("/")[1].lower(): model for repo, model in _MODELS.items()
 
 def loom_revision(recipe: BaseConfig) -> str:
     repo = recipe.model_weights or recipe.model
+    if recipe.loom_cfg.get("preset") == QWEN_TEXT:
+        if not re.fullmatch(r"[0-9a-f]{40}", recipe.weights_revision):
+            raise ValueError(
+                "Custom Qwen3.5 text weights_revision must be a full commit SHA"
+            )
+        return recipe.weights_revision
     model = _MODELS.get(repo)
     if model is None:
         raise ValueError(
@@ -99,7 +107,7 @@ def loom_revision(recipe: BaseConfig) -> str:
 
 
 class LoomBackendConfig(BaseModel):
-    """One context-parallel group processes each packed batch."""
+    """Use a single context group or independent, unsharded replicas."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
@@ -112,6 +120,7 @@ class LoomBackendConfig(BaseModel):
     microbatch_tokens: PositiveInt
     head_chunk_size: PositiveInt = 4096
     cp: PositiveInt
+    dp: PositiveInt = Field(default=1, exclude_if=lambda value: value == 1)
     ep: PositiveInt = 1
     fsdp: PositiveInt = 1
     activation_checkpointing: Literal["layer", "preact_mxfp8"] = "preact_mxfp8"
@@ -132,8 +141,15 @@ class LoomBackendConfig(BaseModel):
             )
         revision = loom_revision(recipe)
         repo = recipe.model_weights or recipe.model
-        cp = recipe.trainer_gpus_per_node
         settings = dict(recipe.loom_cfg)
+        if settings.get("preset") == QWEN_TEXT:
+            preset = settings.pop("preset")
+        else:
+            preset = repo.split("/")[1].lower()
+        dp = settings.get("dp", 1)
+        if dp not in (1, recipe.trainer_gpus_per_node):
+            raise ValueError("Loom dp must be 1 or trainer_gpus_per_node")
+        cp = recipe.trainer_gpus_per_node if dp == 1 else 1
         reject_managed_options(
             settings,
             {
@@ -145,10 +161,12 @@ class LoomBackendConfig(BaseModel):
                 "cp",
             },
         )
-        settings.setdefault("ep", cp if _MODELS[repo].experts else 1)
+        settings.setdefault(
+            "ep", cp if preset != QWEN_TEXT and _PRESETS[preset].experts else 1
+        )
         settings.setdefault("microbatch_tokens", max(2, recipe.max_context_length))
         return cls(
-            preset=repo.split("/")[1].lower(),
+            preset=preset,
             hf_checkpoint=asset_path,
             weights_revision=revision,
             max_context_length=recipe.max_context_length,
@@ -160,12 +178,18 @@ class LoomBackendConfig(BaseModel):
     @model_validator(mode="after")
     def validate_layout(self) -> Self:
         model = _PRESETS.get(self.preset)
+        if self.preset == QWEN_TEXT and re.fullmatch(
+            r"[0-9a-f]{40}", self.weights_revision
+        ):
+            model = _Preset(self.weights_revision, 262144)
         if model is None or self.weights_revision != model.revision:
             raise ValueError(
                 "Expected a supported Loom preset and its pinned weights revision"
             )
         if self.max_context_length > model.context:
             raise ValueError(f"{self.preset} supports at most {model.context} tokens")
+        if self.dp > 1 and (self.cp, self.ep, self.fsdp) != (1, 1, 1):
+            raise ValueError("Loom data parallelism requires cp=ep=fsdp=1")
         if self.cp % self.ep or self.cp % self.fsdp:
             raise ValueError("ep and fsdp must divide trainer_gpus_per_node")
         if self.fsdp > self.ep and self.fsdp % self.ep:
@@ -187,7 +211,7 @@ class LoomBackendConfig(BaseModel):
 
     @property
     def has_experts(self) -> bool:
-        return bool(_PRESETS[self.preset].experts)
+        return self.preset != QWEN_TEXT and bool(_PRESETS[self.preset].experts)
 
     @property
     def uses_shared_outer_expert_loras(self) -> bool:
