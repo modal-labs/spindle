@@ -67,7 +67,9 @@ def _younger_than(stamp: object, seconds: float) -> bool:
 
 async def _reconciler_live(store: KeyValueStore) -> bool:
     call_id = await store.get(RECONCILE_CALL_KEY)
-    return call_id is not None and not await _call_finished(str(call_id))
+    if call_id is None or str(call_id) == modal.current_function_call_id():
+        return False
+    return not await _call_finished(str(call_id))
 
 
 async def _delete_claim(store: KeyValueStore, claim: object) -> bool:
@@ -111,45 +113,46 @@ async def request_reconcile(
         f"{RECONCILE_REQUEST_PREFIX}{definition_id}",
         uuid.uuid4().hex,
     )
-    if await _reconciler_live(store):
-        return None
-    claim = _stamp()
-    inserted = await store.put_if_absent(RECONCILE_START_KEY, claim)
-    if not inserted.created:
-        if inserted.value is None:
-            # ModalKeyValueStore.put_if_absent reads after a failed insert; the
-            # blocking claim was already released, so retry without deleting.
-            return await request_reconcile(spawn, definition_id)
-        if _younger_than(
-            inserted.value, RECONCILE_CLAIM_SECONDS
-        ) or not await _delete_claim(store, inserted.value):
-            return None
-        return await request_reconcile(spawn, definition_id)
     spawned_call_id: str | None = None
-    try:
-        # Another caller may have spawned and released between the read above and the claim.
-        if not await _reconciler_live(store):
-            now = time.time()
-            last_started = await store.get(RECONCILE_STARTED_AT_KEY)
-            delay = max(
-                0.0,
-                RECONCILE_DEBOUNCE_SECONDS
-                - (
-                    now - float(last_started)
-                    if isinstance(last_started, (int, float))
-                    else RECONCILE_DEBOUNCE_SECONDS
-                ),
-            )
-            spawned_call_id = await spawn(delay)
-            await store.put(RECONCILE_CALL_KEY, spawned_call_id)
-            await store.put(RECONCILE_STARTED_AT_KEY, now + delay)
-    finally:
-        await _delete_claim(store, claim)
-    # Any caller that backed off while we held the claim expects a live reconciler
-    # to see its request; if none is live after we release, re-enter for pending work.
-    if not await _reconciler_live(store) and await pending_reconciliations():
-        return await request_reconcile(spawn, definition_id) or spawned_call_id
-    return spawned_call_id
+    while True:
+        if await _reconciler_live(store):
+            return spawned_call_id
+        claim = _stamp()
+        inserted = await store.put_if_absent(RECONCILE_START_KEY, claim)
+        if not inserted.created:
+            if inserted.value is None:
+                # ModalKeyValueStore.put_if_absent reads after a failed insert; the
+                # blocking claim was already released, so retry without deleting.
+                continue
+            if _younger_than(
+                inserted.value, RECONCILE_CLAIM_SECONDS
+            ) or not await _delete_claim(store, inserted.value):
+                return spawned_call_id
+            continue
+        try:
+            # Another caller may have spawned and released between the read above and the claim.
+            if not await _reconciler_live(store):
+                now = time.time()
+                last_started = await store.get(RECONCILE_STARTED_AT_KEY)
+                delay = max(
+                    0.0,
+                    RECONCILE_DEBOUNCE_SECONDS
+                    - (
+                        now - float(last_started)
+                        if isinstance(last_started, (int, float))
+                        else RECONCILE_DEBOUNCE_SECONDS
+                    ),
+                )
+                spawned_call_id = await spawn(delay)
+                await store.put(RECONCILE_CALL_KEY, spawned_call_id)
+                await store.put(RECONCILE_STARTED_AT_KEY, now + delay)
+        finally:
+            await _delete_claim(store, claim)
+        # Any caller that backed off while we held the claim expects a live reconciler
+        # to see its request; if none is live after we release, re-enter for pending work.
+        if not await _reconciler_live(store) and await pending_reconciliations():
+            continue
+        return spawned_call_id
 
 
 async def pending_reconciliations() -> dict[str, str]:

@@ -1840,5 +1840,17 @@ def test_trainer_booted_ignores_unusable_trainers(monkeypatch, scenario) -> None
             )
 
         assert await modal_app._trainer_booted(engines, LORA_DEFINITION) is False
+        # Unrelated definitions must not be polled when checking another definition.
+        other = await engines.spawn_instance("other-definition")
+        assert other.definition_id == "other-definition"
+        polled: list[str] = []
+
+        def track_from_id(call_id: str) -> SimpleNamespace:
+            polled.append(call_id)
+            return from_id(call_id)
+
+        monkeypatch.setattr(modal_app.modal.FunctionCall, "from_id", track_from_id)
+        assert await modal_app._trainer_booted(engines, LORA_DEFINITION) is False
+        assert f"fc-{other.instance_id}" not in polled
 
     asyncio.run(run())

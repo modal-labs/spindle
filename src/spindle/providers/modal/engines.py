@@ -130,9 +130,6 @@ class ModalEnginePlatform:
                         "starting",
                         spawned_revision if isinstance(spawned_revision, str) else None,
                     )
-            if instance is not None and instance.state == "stopped":
-                # Cancel any pending Modal retry before replacing a trainer that exited.
-                await self.stop_instance(instance_id)
             successor = await self.kv.get(successor_key(instance_id))
             if successor is not None:
                 await self.kv.put(key, successor)
@@ -199,6 +196,7 @@ class ModalEnginePlatform:
         instance_id: str,
         state: EngineState,
     ) -> EngineInstance:
+        version = self._read_version.get(instance_id, 0)
         value = await self.kv.get(instance_key(instance_id))
         if value is None:
             raise RecordNotFound("engine instance", instance_id)
@@ -213,8 +211,13 @@ class ModalEnginePlatform:
                 update={"state": state}
             )
         )
-        self._invalidate_local(instance_id, keep_record=True)
-        self._records[instance_id] = record
+        if self._read_version.get(instance_id, 0) == version:
+            self._invalidate_local(instance_id, keep_record=True)
+            cached = self._records.get(instance_id)
+            if cached is None or cached.boot_id == record.boot_id:
+                self._records[instance_id] = record
+            else:
+                self._records[instance_id] = cached.model_copy(update={"state": state})
         return record.instance()
 
     async def list_instances(self) -> tuple[EngineInstance, ...]:
@@ -308,7 +311,13 @@ class ModalEnginePlatform:
             if await self.kv.get(stopped_key(instance_id)) is not None:
                 await self._cleanup_stopped_keys(instance_id)
                 return None
-            if await self._call_finished(instance_id, record.call_id):
+            if requested == "dead":
+                record = record.model_copy(update={"state": "dead"})
+            elif await self._call_finished(instance_id, record.call_id):
+                await self.kv.put(state_key(instance_id), "dead")
+                if await self.kv.get(stopped_key(instance_id)) is not None:
+                    await self.kv.delete(state_key(instance_id))
+                    return None
                 record = record.model_copy(update={"state": "dead"})
             elif requested is not None:
                 record = record.model_copy(update={"state": requested})

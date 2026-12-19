@@ -124,6 +124,7 @@ class ReconcileClaim:
                 self._leave(caller)
             elif action == "post_recheck":
                 self._post_recheck.discard(caller)
+                self._claimed.discard(caller)
             self._note(actor)
         assert action == expected
         self.recorder.log(await self.state(), action, caller)

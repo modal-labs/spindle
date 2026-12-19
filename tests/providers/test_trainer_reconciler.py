@@ -717,3 +717,20 @@ def test_non_spawning_claim_holder_rechecks_after_release_for_pending_requests(
         assert callers.spawned == ["fc-1", "fc-2"]
 
     asyncio.run(run())
+
+
+def test_reconciler_self_kick_ignores_late_published_own_call_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def run() -> None:
+        callers = ReconcileCallers(monkeypatch)
+        # Reconciler fc-self is still executing its own tail when spawner writes fc-self late.
+        await callers.recorder.values.put(RECONCILE_CALL_KEY, "fc-self")
+        monkeypatch.setattr(
+            trainer_reconciler.modal, "current_function_call_id", lambda: "fc-self"
+        )
+        await callers.start("self-kick")
+        assert await callers.finish("self-kick") == "fc-1"
+        assert callers.spawned == ["fc-1"]
+
+    asyncio.run(run())

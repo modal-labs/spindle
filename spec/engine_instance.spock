@@ -8,7 +8,8 @@
 //
 // Keys, for one instance id (ids are never reused):
 //   engine_instance:{id}  the trainer's own report: state, boot and endpoint
-//   engine_state:{id}     the state the control plane asked for ("draining")
+//   engine_state:{id}     the state the control plane asked for ("draining" or "dead"),
+//                         stored in unscanned spindle-markers
 //   engine_stopped:{id}   write-once marker in unscanned spindle-markers; never
 //                         deleted so late writes and cached call ids stay hidden
 //

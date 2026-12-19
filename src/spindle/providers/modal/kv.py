@@ -52,7 +52,7 @@ KEY_STORES = {
     "queue_event": "queue_events",
     "trainer_slot_wait": "models",
     "engine_instance": "engines",
-    "engine_state": "engines",
+    "engine_state": "markers",
     "engine_stopped": "markers",
     "engine_successor": "markers",
     "model_assets_ready": "engines",

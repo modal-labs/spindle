@@ -758,28 +758,46 @@ def test_get_instance_coalescing_ignores_stale_read_after_drain_or_stop(
     asyncio.run(run())
 
 
-def test_ensure_instance_cancels_stopped_instance_before_replacing(
+def test_dead_trainer_stays_dead_under_transient_poll_error() -> None:
+    async def run() -> None:
+        platform, _, _ = recording_platform()
+        instance = await platform.spawn_instance(DEFINITION)
+        call = AsyncMock()
+        with patch.object(modal.FunctionCall, "from_id", return_value=call):
+            first = await platform.get_instance(instance.instance_id)
+            assert first is not None and first.state == "dead"
+
+            call.get.aio.side_effect = modal.exception.ConnectionError("blip")
+            polls_before = call.get.aio.await_count
+            again = await platform.get_instance(instance.instance_id)
+            assert again is not None and again.state == "dead"
+            assert await platform.active_instances(DEFINITION) == ()
+            assert call.get.aio.await_count == polls_before
+
+    asyncio.run(run())
+
+
+def test_set_instance_state_does_not_resurrect_stopped_or_roll_back_endpoint(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def run() -> None:
-        recorder = Recorder(lambda call: call.kind == "serve")
+        recorder = Recorder(
+            lambda call: (
+                call.kind == "serve"
+                or (call.actor == "drain" and call.key.startswith("engine_revision:"))
+            )
+        )
         recorder.replace_modal(monkeypatch, TRAINER_CALL)
-        spawned: list[str] = []
+        platform, instance_id = await _served_instance(recorder)
+        assert await platform.get_instance(instance_id) is not None
 
-        async def spawn(definition_id: str, instance_id: str) -> str:
-            spawned.append(instance_id)
-            return TRAINER_CALL if len(spawned) == 1 else f"fc-{instance_id}"
-
-        platform = ModalEnginePlatform(recorder.kv, spawn)
-        first = await platform.ensure_instance(DEFINITION)
-        await recorder.start("boot-1", _serve_engine(recorder, first.instance_id))
-        await recorder.finish("boot-1")
-        assert (await recorder.snapshot())[instance_key(first.instance_id)][
-            "state"
-        ] == ("stopped")
-
-        replacement = await platform.ensure_instance(DEFINITION)
-        assert replacement.instance_id != first.instance_id
-        assert TRAINER_CALL in recorder.finished_calls
+        await recorder.start(
+            "drain", platform.set_instance_state(instance_id, "draining")
+        )
+        await platform.stop_instance(instance_id)
+        await recorder.finish("drain")
+        assert instance_id not in platform._records
+        with pytest.raises(RecordNotFound):
+            platform.client(instance_id)
 
     asyncio.run(run())

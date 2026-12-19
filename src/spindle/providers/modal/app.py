@@ -453,11 +453,21 @@ async def _ensure_weights_ready(definition_id: str) -> None:
 
 
 async def _trainer_booted(engines: ModalEnginePlatform, definition_id: str) -> bool:
-    return any(
-        instance.definition_id == definition_id
-        and instance.state in {"starting", "running"}
-        for instance in await engines.list_instances()
-    )
+    for _, value in await engines.kv.list_items("engine_instance:"):
+        if not isinstance(value, dict):
+            continue
+        if value.get("definition_id") != definition_id or value.get("state") not in {
+            "starting",
+            "running",
+        }:
+            continue
+        instance_id = value.get("instance_id")
+        if not isinstance(instance_id, str):
+            continue
+        instance = await engines.get_instance(instance_id)
+        if instance is not None and instance.state in {"starting", "running"}:
+            return True
+    return False
 
 
 async def _ready_lora_pool(spec: LoraPoolSpec) -> str:
