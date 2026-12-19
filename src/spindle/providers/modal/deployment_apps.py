@@ -89,7 +89,7 @@ from .usage import USAGE_ROOT, sample_meter, start_usage_meter, usage_volume
 # Each entry notes the fork PR that last changed its commit.
 TRAINER_IMAGES = {
     # https://github.com/modal-projects/miles/pull/69 Add Amazon Ergo LoRA support
-    "miles-v0.2.0-5c7b622-ergo": ergo_image.trainer_image,
+    "miles-v0.2.0-d3e5d83-ergo": ergo_image.trainer_image,
     # https://github.com/modal-projects/miles/pull/61 Qwen4 text LoRA and matched K/V quantization.
     "miles-v0.2.0-f700fd1-qwen4": miles_qwen4_image.image_01_f700fd1,
     # https://github.com/modal-projects/miles/pull/63 Mini context parallelism

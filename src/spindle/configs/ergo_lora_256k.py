@@ -12,7 +12,7 @@ class Config(BaseConfig):
     model = "Amazon-FMR/Ergo-bf16"
     weights_revision = "173c7520f36aca27fd694aeb5835c42b1a182827"
     max_context_length = 262144
-    trainer_image = "miles-v0.2.0-5c7b622-ergo"
+    trainer_image = "miles-v0.2.0-d3e5d83-ergo"
     inference_image = "sglang-ergo-497f5cb-admin"
     trainer_gpu = "B300"
     trainer_gpus_per_node = 8
