@@ -48,6 +48,7 @@ from .capture_store import ModalDictCaptureStore
 from . import (
     deepseek_v41_image,
     glm53_image,
+    loom_image,
     miles_v011_image,
     miles_v012_image,
     miles_v020_image,
@@ -58,6 +59,7 @@ from . import (
     rollout_image,
 )
 from .deployment import image_builder_env, trainer_deployment_env
+from .deployment_configs import PLATFORM_ENV
 from .fft_pool import FFTPoolSpec, proxy_auth_headers
 from .fft_pool import deploy_pool as deploy_fft
 from .image_dependencies import (
@@ -90,6 +92,7 @@ from .usage import USAGE_ROOT, sample_meter, start_usage_meter, usage_volume
 # Named images are frozen: add a new name instead of editing one. See docs/deployment-configs.md#images.
 # Each entry notes the fork PR that last changed its commit.
 TRAINER_IMAGES = {
+    "loom-v0.2.0": loom_image.image,
     # https://github.com/modal-projects/miles/pull/61 Qwen4 text LoRA and matched K/V quantization.
     "miles-v0.2.0-f700fd1-qwen4": miles_qwen4_image.image_01_f700fd1,
     # https://github.com/modal-projects/miles/pull/73 Qwen4 multimodal provider with mRoPE in the QSA indexer
@@ -122,11 +125,15 @@ TRAINER_IMAGES = {
     "miles-v0.2.0-e814245": miles_v020_image.image_03_e814245,
     # https://github.com/modal-projects/miles/pull/59 Skip multi-LoRA slots without tokens (on top of #50 and #53)
     "miles-v0.2.0-9e5c16c": miles_v020_image.image_04_9e5c16c,
+    # https://github.com/modal-projects/miles/pull/75 Train text-only Qwen3.5 checkpoints, and Bridge models in bf16 when the checkpoint was saved in fp32
+    "miles-v0.2.0-9231c96": miles_v020_image.image_05_9231c96,
     # Upstream NVIDIA/Megatron-LM commit; no Spindle fork
     "megatron-2d1fa8d": megatron_image,
     "megatron-2d1fa8d-fla06": megatron_fla_image,
 }
 SAMPLER_IMAGES = {
+    # https://github.com/modal-projects/sglang/pull/133 Serve LoRA adapters on text-only Qwen3.5 checkpoints
+    "sglang-v0.5.23-6ce41f3": rollout_image.image_10_6ce41f3,
     # https://github.com/modal-projects/sglang/pull/129 Release adapter file mappings when loading without an expert range
     "sglang-v0.5.23-8426953": rollout_image.image_09_8426953,
     # https://github.com/modal-projects/sglang/pull/127 + #120 SM100 multi-LoRA decode and Qwen4 serving.
@@ -158,6 +165,7 @@ SAMPLER_IMAGES = {
 }
 # Used only by configs that leave trainer_image or inference_image empty.
 DEFAULT_IMAGES = {
+    "loom": "loom-v0.2.0",
     "miles": "miles-v0.1.1-52a7a99",
     "megatron": "megatron-2d1fa8d",
     "sglang": "sglang-v0.5.23-c4182b2",
@@ -301,6 +309,40 @@ def _stale_trainer_revision(
     return None if live_revision == saved.trainer_revision() else live_revision
 
 
+def _trainer(instance_id: str, config_json: str, frontend_app_id: str) -> None:
+    timeline(TRAINER_COMPONENT, instance_id=instance_id).mark(
+        "trainer_function_entered"
+    )
+    saved = DeploymentConfig.model_validate_json(config_json)
+    if saved.name != os.environ["SPINDLE_DEFINITION_ID"]:
+        raise ValueError("trainer settings do not match the deployed app")
+    platform = json.loads(os.environ[PLATFORM_ENV])
+    os.environ["SPINDLE_FRONTEND_APP_ID"] = frontend_app_id
+    # Only rank 0 checks the live registry so multi-node ranks never split-brain.
+    is_head = (
+        saved.recipe.trainer_nodes <= 1
+        or modal.experimental.get_cluster_info().rank == 0
+    )
+    if is_head:
+        live_revision = _stale_trainer_revision(saved, frontend_app_id, platform)
+        if live_revision is not None:
+            logging.getLogger(__name__).info(
+                "skipping stale trainer call %s for %s (call=%s live=%s)",
+                instance_id,
+                saved.definition_id,
+                saved.trainer_revision(),
+                live_revision,
+            )
+            if saved.recipe.trainer_nodes > 1:
+                # Raise so Modal terminates worker ranks instead of idling in wait_for_head.
+                raise RuntimeError(
+                    f"stale trainer call {instance_id} for {saved.definition_id}"
+                )
+            return
+    log_scheduled_gpus("trainer")
+    run_trainer(saved, instance_id, platform)
+
+
 def build_trainer_app(
     deployment: DeploymentConfig,
     platform: dict[str, Any] | None = None,
@@ -310,7 +352,6 @@ def build_trainer_app(
     if platform is None:
         platform = cast(dict[str, Any], deployment.recipe.platform)
     recipe = deployment.recipe
-    trainer_name = recipe.name
     app = modal.App(
         deployment.trainer_app_name,
         tags=app_tags("trainer", model=recipe.model, framework=recipe.backend),
@@ -320,46 +361,17 @@ def build_trainer_app(
         **trainer_deployment_env(),
         **deployment_env(recipe.trainer_env),
         "SPINDLE_APP_NAME": platform["frontend"],
+        "SPINDLE_DEFINITION_ID": deployment.definition_id,
+        PLATFORM_ENV: json.dumps(platform),
     }
 
-    def trainer(instance_id: str, config_json: str, frontend_app_id: str) -> None:
-        timeline(TRAINER_COMPONENT, instance_id=instance_id).mark(
-            "trainer_function_entered"
-        )
-        saved = DeploymentConfig.model_validate_json(config_json)
-        if saved.name != trainer_name:
-            raise ValueError("trainer settings do not match the deployed app")
-        os.environ["SPINDLE_FRONTEND_APP_ID"] = frontend_app_id
-        # Only rank 0 checks the live registry so multi-node ranks never split-brain.
-        is_head = (
-            saved.recipe.trainer_nodes <= 1
-            or modal.experimental.get_cluster_info().rank == 0
-        )
-        if is_head:
-            live_revision = _stale_trainer_revision(saved, frontend_app_id, platform)
-            if live_revision is not None:
-                logging.getLogger(__name__).info(
-                    "skipping stale trainer call %s for %s (call=%s live=%s)",
-                    instance_id,
-                    saved.definition_id,
-                    saved.trainer_revision(),
-                    live_revision,
-                )
-                if saved.recipe.trainer_nodes > 1:
-                    # Raise so Modal terminates worker ranks instead of idling in wait_for_head.
-                    raise RuntimeError(
-                        f"stale trainer call {instance_id} for {saved.definition_id}"
-                    )
-                return
-        log_scheduled_gpus("trainer")
-        run_trainer(saved, instance_id, platform)
-
+    trainer = _trainer
     rdma = recipe.trainer_nodes > 1 or recipe.trainer_rdma
     if rdma:
         trainer = modal.clustered(size=recipe.trainer_nodes, rdma=True)(trainer)
     trainer = app.function(
         name="trainer",
-        serialized=True,
+        include_source=False,
         image=(
             image
             if image is not None
@@ -376,7 +388,7 @@ def build_trainer_app(
         single_use_containers=True,
         volumes={**volumes_for(platform)},
         secrets=secrets_for(platform, training=True),
-        env={**env},
+        env=env,
         experimental_options=trainer_experimental_options(rdma, platform),
     )(trainer)
 
@@ -421,15 +433,18 @@ def run_trainer(
         "SPINDLE_CHECKPOINT_VOLUME": platform["storage"]["checkpoints"],
         "SPINDLE_BULLETIN_ROOT": "/bulletin",
         "SPINDLE_BULLETIN_VOLUME": platform["storage"]["bulletin"],
+        "SPINDLE_SAMPLER_PERSISTENCE_CONCURRENCY": str(
+            recipe.sampler_persistence_concurrency
+        ),
         "SPINDLE_DEFINITION_REVISION": deployment.definition_id,
     }
     if ray_address is not None:
         env["SPINDLE_RAY_ADDRESS"] = ray_address
-    executor = (
-        "spindle.backends.miles_lora:build_executor"
-        if recipe.backend == "miles"
-        else "spindle.backends.megatron_fft:build_executor"
-    )
+    executor, supported_captures = {
+        "loom": ("spindle.backends.loom_lora:build_executor", MEGATRON_CAPTURES),
+        "miles": ("spindle.backends.miles_lora:build_executor", ALL_CAPTURES),
+        "megatron": ("spindle.backends.megatron_fft:build_executor", MEGATRON_CAPTURES),
+    }[recipe.backend]
 
     async def failed(error: Exception) -> None:
         await shared_kv().put(
@@ -445,11 +460,8 @@ def run_trainer(
             environment_name=platform["modal"]["environment"],
             ttl_seconds=stability_cfg.ttl_seconds,
         )
-        if frontend_app_id
+        if frontend_app_id and supported_captures
         else None
-    )
-    supported_captures = (
-        ALL_CAPTURES if recipe.backend == "miles" else MEGATRON_CAPTURES
     )
 
     run_engine_with_backend(
@@ -463,6 +475,7 @@ def run_trainer(
         max_models=recipe.trainer_max_clients_per_instance,
         checkpoint_persistence_concurrency=recipe.checkpoint_persistence_concurrency,
         sampler_persistence_concurrency=recipe.sampler_persistence_concurrency,
+        allow_parallel_sampler_persistence=recipe.backend == "loom",
         max_forward_backward_models=recipe.trainer_max_clients_per_batch,
         on_startup_error=failed,
         on_ready=trainer_ready.set,
@@ -580,7 +593,7 @@ def build_rollout_app(
 
     server = app.server(
         name="Server",
-        serialized=True,
+        include_source=False,
         image=image
         if image is not None
         else image_for("sglang", recipe.inference_image),
@@ -603,6 +616,23 @@ def build_rollout_app(
                     if lora and recipe.inference_lora_routing == "cache_wait"
                     else {}
                 )
+            ),
+            "SPINDLE_ROLLOUT_CONFIG": json.dumps(
+                {
+                    "app_name": pool.app_name,
+                    "model": recipe.model,
+                    "asset_path": deployment.asset_path,
+                    "options": options,
+                    "startup_timeout_s": recipe.inference_startup_timeout_s,
+                    "frontend": platform["frontend"],
+                    "bulletin_volume": platform["storage"]["bulletin"],
+                    "fft": {
+                        "run_id": pool.model_id,
+                        "pinned_version": None if pool.latest else pool.version,
+                    }
+                    if isinstance(pool, FFTPoolSpec)
+                    else None,
+                }
             ),
             **(
                 {"SPINDLE_FRONTEND_APP_ID": resolved_frontend_app_id}
@@ -629,121 +659,125 @@ def build_rollout_app(
         **server_placement(platform["modal"]["region"]),
     )
 
-    class Server:
-        @modal.enter()
-        def start(self) -> None:
-            self.sidecar = None
-            self.sglang = None
-            self.busy_poll = None
-            self.shutdown = threading.Event()
-            log_scheduled_gpus("sampler")
-            startup = timeline(SAMPLER_COMPONENT, pool=pool.app_name)
-            startup.mark("server_enter")
-
-            if os.environ.get("SPINDLE_SGLANG_ADMIN_AUTH") == "1":
-                os.environ["SPINDLE_SGLANG_ADMIN_KEY"] = secrets.token_urlsafe(32)
-            self.sglang = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-m",
-                    "spindle.inference.sglang",
-                    deployment.asset_path,
-                    json.dumps(options),
-                ],
-                start_new_session=True,
-            )
-            try:
-                wait_http(
-                    "http://127.0.0.1:8001/health",
-                    self.sglang,
-                    recipe.inference_startup_timeout_s,
-                )
-                startup.mark("sglang_healthy")
-                kwargs = dict(
-                    port=8000,
-                    sglang_port=8001,
-                    bulletin_root="/bulletin",
-                    bulletin_volume=platform["storage"]["bulletin"],
-                )
-                lora_capture_kwargs: dict[str, Any] = {}
-                if lora:
-                    frontend_app_id = os.environ.get("SPINDLE_FRONTEND_APP_ID")
-                    if frontend_app_id:
-                        num_layers, experts_per_token = _model_route_dimensions(
-                            deployment.asset_path
-                        )
-                        lora_capture_kwargs = {
-                            "capture_store": "dict",
-                            "capture_app_id": frontend_app_id,
-                            "capture_num_layers": num_layers,
-                            "capture_experts_per_token": experts_per_token,
-                        }
-                self.sidecar = (
-                    start_lora_sidecar(**kwargs, **lora_capture_kwargs)  # ty: ignore[invalid-argument-type]
-                    if lora
-                    else start_fft_sidecar(
-                        **kwargs,  # ty: ignore[invalid-argument-type]
-                        run_id=pool.model_id,
-                        pinned_version=None if pool.latest else pool.version,
-                    )
-                )
-                self.supervisor = supervise_children(
-                    self.sglang,
-                    self.sidecar,
-                    stop=self.shutdown,
-                    on_exit=retire_container,
-                )
-                wait_http(
-                    "http://127.0.0.1:8000/health",
-                    self.sidecar,
-                    recipe.inference_startup_timeout_s,
-                )
-                startup.mark("sidecar_healthy")
-            except BaseException:
-                self.shutdown.set()
-                terminate(self.sidecar)
-                terminate(self.sglang)
-                raise
-            if (meter := sample_meter(platform["frontend"])) is not None:
-                busy = sglang_busy(8001)
-                try:
-                    wait_http("http://127.0.0.1:8001/metrics", self.sglang, timeout=30)
-                    busy()
-                except Exception:
-                    # Without busy time, the pool's cost is split by tokens alone.
-                    logging.getLogger(__name__).exception(
-                        "Can't read SGLang metrics; not recording pool idle time"
-                    )
-                else:
-                    usage = ContainerUsage(
-                        meter,
-                        app_name=pool.app_name,
-                        base_model=recipe.model,
-                        started_at=startup.origin,
-                    )
-                    self.busy_poll = poll_busy(usage, busy)
-            if lora:
-                # FFT sidecars run Stitch's commit-aware watchdog; LoRA sidecars do not.
-                watch_health(
-                    "http://127.0.0.1:8001/health",
-                    sidecar=self.sidecar,
-                    engine=self.sglang,
-                    stop=self.shutdown,
-                    on_unhealthy=retire_container,
-                )
-
-        @modal.exit()
-        def stop(self) -> None:
-            self.shutdown.set()
-            if self.busy_poll is not None:
-                self.busy_poll.set()
-            terminate(self.sidecar)
-            terminate(self.sglang)
-
     server_class = (
-        modal.clustered(size=1, rdma=True)(Server) if recipe.inference_rdma else Server
+        modal.clustered(size=1, rdma=True)(RolloutServer)
+        if recipe.inference_rdma
+        else RolloutServer
     )
     return app, server(server_class)
+
+
+class RolloutServer:
+    @modal.enter()
+    def start(self) -> None:
+        self.sidecar = None
+        self.sglang = None
+        self.busy_poll = None
+        self.shutdown = threading.Event()
+        settings = json.loads(os.environ["SPINDLE_ROLLOUT_CONFIG"])
+        fft = settings["fft"]
+        log_scheduled_gpus("sampler")
+        startup = timeline(SAMPLER_COMPONENT, pool=settings["app_name"])
+        startup.mark("server_enter")
+
+        if os.environ.get("SPINDLE_SGLANG_ADMIN_AUTH") == "1":
+            os.environ["SPINDLE_SGLANG_ADMIN_KEY"] = secrets.token_urlsafe(32)
+        self.sglang = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "spindle.inference.sglang",
+                settings["asset_path"],
+                json.dumps(settings["options"]),
+            ],
+            start_new_session=True,
+        )
+        try:
+            wait_http(
+                "http://127.0.0.1:8001/health",
+                self.sglang,
+                settings["startup_timeout_s"],
+            )
+            startup.mark("sglang_healthy")
+            kwargs = dict(
+                port=8000,
+                sglang_port=8001,
+                bulletin_root="/bulletin",
+                bulletin_volume=settings["bulletin_volume"],
+            )
+            lora_capture_kwargs: dict[str, Any] = {}
+            if fft is None:
+                frontend_app_id = os.environ.get("SPINDLE_FRONTEND_APP_ID")
+                if frontend_app_id:
+                    num_layers, experts_per_token = _model_route_dimensions(
+                        settings["asset_path"]
+                    )
+                    lora_capture_kwargs = {
+                        "capture_store": "dict",
+                        "capture_app_id": frontend_app_id,
+                        "capture_num_layers": num_layers,
+                        "capture_experts_per_token": experts_per_token,
+                    }
+            self.sidecar = (
+                start_lora_sidecar(**kwargs, **lora_capture_kwargs)  # ty: ignore[invalid-argument-type]
+                if fft is None
+                else start_fft_sidecar(
+                    **kwargs,  # ty: ignore[invalid-argument-type]
+                    **fft,
+                )
+            )
+            self.supervisor = supervise_children(
+                self.sglang,
+                self.sidecar,
+                stop=self.shutdown,
+                on_exit=retire_container,
+            )
+            wait_http(
+                "http://127.0.0.1:8000/health",
+                self.sidecar,
+                settings["startup_timeout_s"],
+            )
+            startup.mark("sidecar_healthy")
+        except BaseException:
+            self.shutdown.set()
+            terminate(self.sidecar)
+            terminate(self.sglang)
+            raise
+        if (meter := sample_meter(settings["frontend"])) is not None:
+            busy = sglang_busy(8001)
+            try:
+                wait_http("http://127.0.0.1:8001/metrics", self.sglang, timeout=30)
+                busy()
+            except Exception:
+                # Without busy time, the pool's cost is split by tokens alone.
+                logging.getLogger(__name__).exception(
+                    "Can't read SGLang metrics; not recording pool idle time"
+                )
+            else:
+                usage = ContainerUsage(
+                    meter,
+                    app_name=settings["app_name"],
+                    base_model=settings["model"],
+                    started_at=startup.origin,
+                )
+                self.busy_poll = poll_busy(usage, busy)
+        if fft is None:
+            # FFT sidecars run Stitch's commit-aware watchdog; LoRA sidecars do not.
+            watch_health(
+                "http://127.0.0.1:8001/health",
+                sidecar=self.sidecar,
+                engine=self.sglang,
+                stop=self.shutdown,
+                on_unhealthy=retire_container,
+            )
+
+    @modal.exit()
+    def stop(self) -> None:
+        self.shutdown.set()
+        if self.busy_poll is not None:
+            self.busy_poll.set()
+        terminate(self.sidecar)
+        terminate(self.sglang)
 
 
 def build_inference_app(
@@ -758,7 +792,7 @@ def build_inference_app(
 
     if image is None:
         image = (
-            modal.Image.debian_slim(python_version="3.12")
+            modal.Image.debian_slim()
             .apt_install("git")
             .pip_install(
                 *CORE_PACKAGES, STITCH_PACKAGE, TINKER_PACKAGE, "huggingface-hub"

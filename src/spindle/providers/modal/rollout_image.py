@@ -134,3 +134,11 @@ image_09_8426953 = runtime_image_for(
     revision="8426953691138b948101e05762379d0584eefaa3",
     core_packages=CORE_SAMPLER_PACKAGES,
 ).add_local_python_source("spindle", ignore=ignore_config_source)
+
+# LoRA serving for text-only Qwen3.5 checkpoints (Qwen3_5ForCausalLM).
+image_10_6ce41f3 = runtime_image_for(
+    image=SGLANG_IMAGE,
+    branch=SGLANG_BRANCH,
+    revision="6ce41f3248f053ae64bc066eeeca30a87ea56dc6",
+    core_packages=CORE_SAMPLER_PACKAGES,
+).add_local_python_source("spindle", ignore=ignore_config_source)

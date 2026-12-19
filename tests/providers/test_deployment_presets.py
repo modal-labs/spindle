@@ -27,6 +27,42 @@ def test_all_packaged_recipes_validate_offline(path):
         if resolved.recipe.inference_lora_routing == "cache_wait":
             assert resolved.inference_settings["max_running_requests"] > 0
             assert resolved.inference_settings["max_queued_requests"] > 0
+        if spec.backend == "loom":
+            trainer = resolved.trainer_settings["loom"]
+            assert trainer["weights_revision"] in resolved.asset_path
+            assert (
+                trainer["max_lora_rank"] == resolved.inference_settings["max_lora_rank"]
+            )
+            if spec.model in {
+                "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+                "thinkingmachines/Inkling-2-Small",
+            }:
+                previous = (
+                    "inkling2-small-lora-64k"
+                    if spec.model == "thinkingmachines/Inkling-2-Small"
+                    else "deepseek-v41-flash-1214-lora-64k"
+                )
+                existing = DeploymentConfig.create(load(config_path(previous)))
+                assert (
+                    resolved.inference_settings["lora_target_modules"]
+                    == existing.inference_settings["lora_target_modules"]
+                )
+                return
+            expected = {"q_proj", "k_proj", "v_proj", "o_proj", "down_proj", "lm_head"}
+            if spec.model.startswith("openai/gpt-oss-"):
+                assert (trainer["cp"], trainer["ep"], trainer["fsdp"]) == (2, 2, 1)
+                expected.add("gate_up_proj")
+            else:
+                assert trainer["fsdp"] == (
+                    2
+                    if spec.model.startswith("Qwen/Qwen3") and trainer["cp"] == 2
+                    else 1
+                )
+                expected.update(("gate_proj", "up_proj"))
+            if spec.model.startswith(("Qwen/Qwen3.5-", "Qwen/Qwen4-")):
+                expected.update(("in_proj_qkvz", "in_proj_ba", "out_proj"))
+            assert expected == set(resolved.inference_settings["lora_target_modules"])
+            return
         # Legacy Megatron selectors also match vision layers in current Bridge.
         # Samplers match the path after a wildcard as a module-name suffix, and
         # serve the Qwen3.5 linear-attention input projections fused.

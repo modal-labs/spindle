@@ -167,11 +167,21 @@ def create_backend_app(
                 for item in parsed.executions
             )
         mark("backend.request.received", path="/execute_forward_backward_batch")
+        binary_results = FORWARD_RESULTS_CONTENT_TYPE in request.headers.get(
+            "accept", ""
+        )
+        execute_encoded = getattr(
+            executor, "execute_forward_backward_batch_encoded", None
+        )
+        action = (
+            execute_encoded(commands)
+            if binary_results and callable(execute_encoded)
+            else executor.execute_forward_backward_batch(commands)
+        )
         return await run(
-            executor.execute_forward_backward_batch(commands),
+            action,
             path="/execute_forward_backward_batch",
-            binary_results=FORWARD_RESULTS_CONTENT_TYPE
-            in request.headers.get("accept", ""),
+            binary_results=binary_results,
         )
 
     @app.post("/capture_snapshot")

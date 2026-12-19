@@ -97,6 +97,10 @@ class Preset:
         return self.config.parameterization
 
     @property
+    def backend(self) -> str:
+        return self.config.backend
+
+    @property
     def context(self) -> int:
         return self.config.max_context_length
 
@@ -116,11 +120,13 @@ def bundled_config_paths() -> list[Path]:
 
 
 def bundled_presets() -> list[Preset]:
-    """One preset per (model, mode, context); hardware variants stay reachable by name."""
+    """Keep one hardware variant per model, mode, context and backend."""
     presets = {}
     for path in bundled_config_paths():
         preset = Preset(path, load(path))
-        presets.setdefault((preset.model, preset.mode, preset.context), preset)
+        presets.setdefault(
+            (preset.model, preset.mode, preset.context, preset.backend), preset
+        )
     return list(presets.values())
 
 
@@ -156,13 +162,42 @@ def modes_for(presets: list[Preset], model: str) -> list[str]:
     ]
 
 
-def pick(presets: list[Preset], model: str, mode: str, context: int) -> Preset:
-    """The shortest context that fits, or the longest available when none does."""
+def pick(
+    presets: list[Preset],
+    model: str,
+    mode: str,
+    context: int,
+    *,
+    prompt_backend: bool = False,
+) -> Preset:
+    """Offer each backend's shortest fitting preset, keeping Miles as the default."""
     candidates = sorted(
         (p for p in presets if p.model == model and p.mode == mode),
         key=lambda p: p.context,
     )
-    return next((p for p in candidates if p.context >= context), candidates[-1])
+    fitting = {}
+    for preset in candidates:
+        if preset.context >= context:
+            fitting.setdefault(preset.backend, preset)
+    if not fitting:
+        return max(candidates, key=lambda p: (p.context, p.backend == "miles"))
+
+    backend = "miles" if "miles" in fitting else next(iter(fitting))
+    if prompt_backend and len(fitting) > 1:
+        backend = ask(
+            questionary.select(
+                f"Which training backend for {model} ({MODE_LABELS[mode]})?",
+                choices=[
+                    questionary.Choice(
+                        f"{p.backend.title()} · {format_context(p.context)} · {p.trainer}",
+                        value=p.backend,
+                    )
+                    for p in fitting.values()
+                ],
+                default=backend,
+            )
+        )
+    return fitting[backend]
 
 
 def format_context(tokens: int) -> str:
@@ -297,18 +332,25 @@ def choose(console: Console, frontend: str, environment: str | None) -> list[Pre
         if len(available) == 1:
             modes[model] = available
             continue
+        loom_only = all(
+            p.backend == "loom"
+            for p in presets
+            if p.model == model and p.mode == "lora"
+        )
         modes[model] = ask(
             questionary.checkbox(
                 f"How do you want to train {model}?",
                 choices=[
                     questionary.Choice(
-                        "LoRA: adapters share one base model; works with the stock Tinker SDK",
+                        ("LoRA (Loom)" if loom_only else "LoRA")
+                        + " adapters share one base model and work with the stock Tinker SDK",
                         value="lora",
-                        checked=True,
+                        checked=not loom_only,
                     ),
                     questionary.Choice(
                         "Full fine-tune: dedicated trainers; uses spindle.create_full_training_client",
                         value="full",
+                        checked=loom_only,
                     ),
                 ],
                 validate=lambda picked: bool(picked) or "Pick at least one.",
@@ -328,7 +370,7 @@ def choose(console: Console, frontend: str, environment: str | None) -> list[Pre
     )
 
     chosen = [
-        pick(presets, model, mode, context)
+        pick(presets, model, mode, context, prompt_backend=True)
         for model in selected
         for mode in modes[model]
     ]
@@ -375,7 +417,7 @@ def show_plan(
         fits = preset.context >= context
         table.add_row(
             preset.model,
-            MODE_LABELS[preset.mode],
+            f"{MODE_LABELS[preset.mode]} ({preset.backend.title()})",
             format_context(preset.context)
             + ("" if fits else " [yellow](max)[/yellow]"),
             preset.trainer,
@@ -479,7 +521,7 @@ def show_next_steps(
     preset = chosen[0]
     if preset.mode == "lora":
         client = (
-            f'service.create_lora_training_client(base_model="{preset.model}", rank=16)'
+            f'service.create_lora_training_client(base_model="{preset.name}", rank=16)'
         )
     else:
         client = f'spindle.create_full_training_client(service, "{preset.model}")'
