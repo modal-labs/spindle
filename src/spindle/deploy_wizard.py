@@ -35,6 +35,7 @@ PROVIDER_ORDER = (
     "moonshotai",
     "reflection",
     "thinkingmachines",
+    "Amazon-FMR",
 )
 MODE_LABELS = {"lora": "LoRA", "full": "Full fine-tune"}
 
