@@ -8,8 +8,8 @@ import shutil
 import tempfile
 import threading
 import uuid
-from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
+from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -103,12 +103,50 @@ class SnapshotBulletin:
 
     def publish(self, ref: VersionRef, source_dir: str | Path) -> bool:
         source = Path(source_dir)
-        target = self.snapshot_dir(ref)
-        with self._lock, ThreadPoolExecutor(max_workers=1) as hasher:
+        with ThreadPoolExecutor(max_workers=1) as hasher:
             manifest = hasher.submit(_manifest, ref, source)
-            created = self._install(target, source, manifest)
+            return self._publish_with_installer(
+                ref,
+                manifest.result,
+                lambda temp: [
+                    shutil.copy2(source / name, temp / name) for name in PEFT_FILES
+                ],
+            )
+
+    def publish_bytes(self, ref: VersionRef, files: Mapping[str, bytes]) -> bool:
+        """Write PEFT payloads once directly into the bulletin without staging copies."""
+        missing = [name for name in PEFT_FILES if name not in files]
+        if missing:
+            raise FileNotFoundError(f"missing PEFT payloads: {missing}")
+        manifest = {
+            "ref": ref.identity,
+            "files": {
+                name: {
+                    "sha256": hashlib.sha256(files[name]).hexdigest(),
+                    "size": len(files[name]),
+                }
+                for name in PEFT_FILES
+            },
+        }
+        return self._publish_with_installer(
+            ref,
+            lambda: manifest,
+            lambda temp: [
+                (temp / name).write_bytes(files[name]) for name in PEFT_FILES
+            ],
+        )
+
+    def _publish_with_installer(
+        self,
+        ref: VersionRef,
+        manifest_fn: Callable[[], dict[str, Any]],
+        write_files: Callable[[Path], Any],
+    ) -> bool:
+        target = self.snapshot_dir(ref)
+        with self._lock:
+            created = self._install(target, manifest_fn, write_files)
             if not created:
-                if _read_manifest(target) != manifest.result():
+                if _read_manifest(target) != manifest_fn():
                     raise ImmutableSnapshotError(ref.identity)
                 current = self.read_latest(ref.run_id)  # ty: ignore[invalid-argument-type]
                 if current is not None and current.version > ref.version:
@@ -121,8 +159,8 @@ class SnapshotBulletin:
     def _install(
         self,
         target: Path,
-        source: Path,
-        manifest: Future[dict[str, Any]],
+        manifest_fn: Callable[[], dict[str, Any]],
+        write_files: Callable[[Path], Any],
     ) -> bool:
         if target.exists():
             return False
@@ -130,10 +168,9 @@ class SnapshotBulletin:
         temp = target.parent / f".{target.name}.{uuid.uuid4().hex}.tmp"
         try:
             temp.mkdir()
-            for name in PEFT_FILES:
-                shutil.copy2(source / name, temp / name)
+            write_files(temp)
             (temp / _MANIFEST).write_text(
-                json.dumps(manifest.result(), sort_keys=True, separators=(",", ":")),
+                json.dumps(manifest_fn(), sort_keys=True, separators=(",", ":")),
                 encoding="utf-8",
             )
             try:

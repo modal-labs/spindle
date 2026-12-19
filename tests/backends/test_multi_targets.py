@@ -1,9 +1,12 @@
+import sys
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from tinker import Datum, ModelInput, TensorData
 
+from spindle.backends.candidate_logprobs import PackedCandidateCrossEntropy
 from spindle.backends.contract import ForwardBatch, ForwardItem
 from spindle.backends.miles_runtime.data import (
     build_outputs,
@@ -11,6 +14,7 @@ from spindle.backends.miles_runtime.data import (
     prepare_batch,
 )
 from spindle.backends.miles_runtime.targets import install_multi_target_hooks
+from spindle.tensor_data import ArrayTensorData, densify_tensor_values
 
 
 def datum(targets, weights=None):
@@ -412,3 +416,365 @@ def test_csr_duplicate_columns_follow_tensor_densification():
     )
     _, row = prepare_batch(batch, {"a": 0}).slot_rows[0]
     assert row["weights"].tolist() == sparse.to_dense().tolist()
+
+
+@pytest.mark.parametrize("logits_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("temperature", [1.0, 0.7])
+@pytest.mark.parametrize("backward", [True, False])
+def test_packed_cross_entropy_matches_reference_for_mixed_widths_and_duplicates(
+    logits_dtype: torch.dtype, temperature: float, backward: bool
+) -> None:
+    torch.manual_seed(19)
+    # 3 datums: 2D width=4 (with duplicate ID + -100), 2D width=2, 1D padding row
+    total_lengths = [5, 4, 2]
+    response_lengths = [4, 3, 1]
+    targets = [
+        torch.tensor(
+            [[1, 1, 5, -100], [2, 6, 3, 0], [4, 7, 2, 1], [0, 3, 5, 7]],
+            dtype=torch.long,
+        ),
+        torch.tensor([[3, 5], [1, 2], [6, 0]], dtype=torch.long),
+        torch.tensor([4], dtype=torch.long),
+    ]
+    weights = [
+        torch.tensor(
+            [
+                [0.3, 0.2, 0.5, 9.0],
+                [0.1, 0.4, 0.2, 0.3],
+                [0.5, 0.0, 0.5, 0.0],
+                [0.25] * 4,
+            ],
+            dtype=torch.float32,
+        ),
+        torch.tensor([[0.6, 0.4], [0.0, 1.0], [0.5, 0.5]], dtype=torch.float32),
+        torch.tensor([0.0], dtype=torch.float32),
+    ]
+    masks = [
+        torch.tensor([1.0, 1.0, 0.0, 1.0], dtype=torch.float32),
+        torch.tensor([1.0, 1.0, 1.0], dtype=torch.float32),
+        torch.tensor([0.0], dtype=torch.float32),
+    ]
+    total_t = sum(total_lengths)
+    vocab = 8
+    logits = torch.randn(1, total_t, vocab, dtype=logits_dtype, requires_grad=backward)
+    ref_logits = logits.detach().clone().requires_grad_(backward)
+
+    called_fallback = []
+
+    def fallback_ce(*a, **kw):
+        called_fallback.append(True)
+        raise AssertionError("expected packed fast path")
+
+    parallel_state = SimpleNamespace(
+        tp=SimpleNamespace(group=None, size=1, rank=0),
+        cp=SimpleNamespace(group=None, size=1, rank=0),
+    )
+    losses = SimpleNamespace(
+        _target_logprobs=lambda *a, **kw: None,
+        _local_response_masks=lambda *a, **kw: None,
+        _local_response_values=lambda *a, **kw: None,
+        _gather_per_datum_outputs=lambda *a, **kw: None,
+        get_parallel_state=lambda: parallel_state,
+        cross_entropy_loss_function=fallback_ce,
+        TINKER_LOSS_FUNCTIONS={"cross_entropy": fallback_ce},
+    )
+    install_multi_target_hooks(losses)
+    args = SimpleNamespace(
+        backend=SimpleNamespace(context_parallel_size=1),
+        qkv_format="thd",
+        allgather_cp=False,
+        true_on_policy_mode=False,
+        rollout_temperature=temperature,
+        log_probs_chunk_size=3,
+    )
+    batch = {
+        "target_tokens": targets,
+        "loss_weights": weights,
+        "loss_masks": masks,
+        "total_lengths": total_lengths,
+        "response_lengths": response_lengths,
+        "sample_indices": [10, 20, 30],
+    }
+
+    ctx = torch.enable_grad() if backward else torch.no_grad()
+    with ctx:
+        loss, info = losses.TINKER_LOSS_FUNCTIONS["cross_entropy"](
+            args, batch, logits, None
+        )
+    assert not called_fallback
+
+    expected_total = torch.tensor(0.0, dtype=torch.float32)
+    expected_per_datum = []
+    offset = 0
+    for t_arr, w_arr, m_arr, tot, resp in zip(
+        targets, weights, masks, total_lengths, response_lengths, strict=True
+    ):
+        end = offset + tot - 1
+        row_logits = ref_logits[0, end - resp : end].float() / temperature
+        lp_full = row_logits.log_softmax(dim=-1)
+        idx = t_arr if t_arr.ndim == 2 else t_arr[:, None]
+        invalid = idx < 0
+        gathered = lp_full.gather(-1, idx.masked_fill(invalid, 0)).masked_fill(
+            invalid, 0.0
+        )
+        if t_arr.ndim == 1:
+            gathered = gathered.squeeze(-1)
+            eff_w = w_arr * m_arr
+        else:
+            eff_w = (w_arr * m_arr[:, None]).masked_fill(invalid, 0.0)
+        datum_loss = -(gathered * eff_w).sum()
+        expected_total = expected_total + datum_loss
+        expected_per_datum.append((gathered, datum_loss))
+        offset += tot
+
+    atol = 1e-4 if logits_dtype == torch.float32 else 5e-3
+    rtol = 1e-4 if logits_dtype == torch.float32 else 5e-3
+    torch.testing.assert_close(loss, expected_total, atol=atol, rtol=rtol)
+    assert [d["sample_index"] for d in info["per_datum"]] == [10, 20, 30]
+    for actual, (exp_lp, exp_loss) in zip(
+        info["per_datum"], expected_per_datum, strict=True
+    ):
+        assert actual["logprobs"].shape == exp_lp.shape
+        torch.testing.assert_close(
+            actual["logprobs"], exp_lp.detach(), atol=atol, rtol=rtol
+        )
+        torch.testing.assert_close(
+            actual["loss"], exp_loss.detach(), atol=atol, rtol=rtol
+        )
+
+    if backward:
+        (loss * 2.5).backward()
+        (expected_total * 2.5).backward()
+        torch.testing.assert_close(logits.grad, ref_logits.grad, atol=atol, rtol=rtol)
+
+
+def test_single_sync_gather_avoids_per_column_loop() -> None:
+    legacy_calls: list[bool] = []
+
+    def legacy_gather(*a: object, **kw: object) -> list[dict[str, object]]:
+        legacy_calls.append(True)
+        raise AssertionError("should use single-sync path instead of per-column loop")
+
+    parallel_state = SimpleNamespace(
+        cp=SimpleNamespace(group=None, size=1, rank=0),
+    )
+    losses = SimpleNamespace(
+        _target_logprobs=lambda args, batch, logits: [
+            t.float() for t in batch["target_tokens"]
+        ],
+        _local_response_masks=lambda args, batch, _: batch["loss_masks"],
+        _local_response_values=lambda args, batch, values: values,
+        _gather_per_datum_outputs=legacy_gather,
+        get_parallel_state=lambda: parallel_state,
+    )
+    install_multi_target_hooks(losses)
+    lps = [torch.randn(4, 512), torch.randn(3), torch.randn(2, 128)]
+    datum_losses = [torch.tensor([1.5]), torch.tensor(0.0), torch.tensor(2.25)]
+    batch = {
+        "target_tokens": [
+            torch.zeros(4, 512, dtype=torch.long),
+            torch.zeros(3, dtype=torch.long),
+            torch.zeros(2, 128, dtype=torch.long),
+        ],
+        "sample_indices": [0, 1, 2],
+        "response_lengths": [4, 3, 2],
+    }
+    outputs = losses._gather_per_datum_outputs(None, batch, lps, datum_losses)
+    assert not legacy_calls
+    for out, lp, loss_val in zip(outputs, lps, datum_losses, strict=True):
+        torch.testing.assert_close(out["logprobs"], lp)
+        torch.testing.assert_close(out["loss"], loss_val.reshape(()))
+
+
+def test_single_sync_gather_reassembles_across_cp_ranks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Simulate CP=2 rank 0 owning positions [0, 2] and rank 1 owning [1, 3].
+    full_lp = torch.arange(20, dtype=torch.float32).reshape(4, 5)
+    reduced_buffers: list[torch.Tensor] = []
+
+    def fake_all_reduce(tensor: torch.Tensor, group: object = None) -> None:
+        reduced_buffers.append(tensor.clone())
+        # Add rank 1's contribution (loss=3.0 and rows [1, 3]).
+        rank1 = torch.zeros_like(tensor)
+        rank1[0] = 3.0
+        r1_lp = rank1[1:].reshape(4, 5)
+        r1_lp[1] = full_lp[1]
+        r1_lp[3] = full_lp[3]
+        tensor.add_(rank1)
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
+    parallel_state = SimpleNamespace(cp=SimpleNamespace(group="cp", size=2, rank=0))
+    losses = SimpleNamespace(
+        _target_logprobs=lambda *a: [],
+        _local_response_masks=lambda *a: [],
+        _local_response_values=lambda args, batch, vals: [
+            v[torch.tensor([0, 2])] for v in vals
+        ],
+        _gather_per_datum_outputs=lambda *a: (_ for _ in ()).throw(
+            AssertionError("legacy")
+        ),
+        get_parallel_state=lambda: parallel_state,
+    )
+    install_multi_target_hooks(losses)
+    batch = {
+        "target_tokens": [torch.zeros(4, 5, dtype=torch.long)],
+        "sample_indices": [7],
+        "response_lengths": [4],
+    }
+    outputs = losses._gather_per_datum_outputs(
+        None, batch, [full_lp[[0, 2]]], [torch.tensor(1.5)]
+    )
+    assert len(reduced_buffers) == 1
+    assert outputs[0]["sample_index"] == 7
+    torch.testing.assert_close(outputs[0]["logprobs"], full_lp)
+    torch.testing.assert_close(outputs[0]["loss"], torch.tensor(4.5))
+
+
+@pytest.mark.parametrize(
+    ("reason", "extra_args", "logits_dtype", "resp_override", "targets_override"),
+    [
+        ("fp16", {}, torch.float16, None, None),
+        ("fused", {"log_probs_backend": "fused"}, torch.float32, None, None),
+        (
+            "score_centering",
+            {"loss_type": "score_centering"},
+            torch.float32,
+            None,
+            None,
+        ),
+        ("recompute", {"recompute_loss_function": True}, torch.float32, None, None),
+        ("bad_layout", {}, torch.float32, [6], None),
+        ("zero_width", {}, torch.float32, None, [torch.empty(2, 0, dtype=torch.long)]),
+    ],
+)
+def test_packed_cross_entropy_falls_back_on_unsupported_configs(
+    reason: str,
+    extra_args: dict[str, object],
+    logits_dtype: torch.dtype,
+    resp_override: list[int] | None,
+    targets_override: list[torch.Tensor] | None,
+) -> None:
+    fallback_calls: list[str] = []
+
+    def fallback_ce(
+        args: object, batch: object, logits: object, _: object
+    ) -> tuple[torch.Tensor, dict[str, object]]:
+        fallback_calls.append(reason)
+        return torch.tensor(0.0), {"loss": torch.tensor(0.0), "per_datum": []}
+
+    parallel_state = SimpleNamespace(
+        tp=SimpleNamespace(group=None, size=1, rank=0),
+        cp=SimpleNamespace(group=None, size=1, rank=0),
+    )
+    losses = SimpleNamespace(
+        _target_logprobs=lambda *a: [],
+        _local_response_masks=lambda *a: [],
+        _local_response_values=lambda *a: [],
+        _gather_per_datum_outputs=lambda *a: [],
+        get_parallel_state=lambda: parallel_state,
+        cross_entropy_loss_function=fallback_ce,
+        TINKER_LOSS_FUNCTIONS={"cross_entropy": fallback_ce},
+    )
+    install_multi_target_hooks(losses)
+    args = SimpleNamespace(
+        context_parallel_size=1,
+        qkv_format="thd",
+        allgather_cp=False,
+        true_on_policy_mode=False,
+        **extra_args,
+    )
+    batch = {
+        "target_tokens": targets_override
+        or [torch.tensor([[1, 2], [3, 4]], dtype=torch.long)],
+        "loss_weights": [torch.tensor([[0.5, 0.5], [0.5, 0.5]], dtype=torch.float32)],
+        "loss_masks": [torch.ones(2, dtype=torch.float32)],
+        "total_lengths": [3],
+        "response_lengths": resp_override or [2],
+        "sample_indices": [0],
+    }
+    logits = torch.randn(1, 3, 8, dtype=logits_dtype)
+    losses.TINKER_LOSS_FUNCTIONS["cross_entropy"](args, batch, logits, None)
+    assert fallback_calls == [reason]
+
+
+def test_packed_cross_entropy_refuses_v011_without_parallel_state_under_distributed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fallback_calls: list[bool] = []
+
+    def fallback_ce(*a: object) -> tuple[torch.Tensor, dict[str, object]]:
+        fallback_calls.append(True)
+        return torch.tensor(0.0), {"loss": torch.tensor(0.0), "per_datum": []}
+
+    # Miles v0.1.1 shape: no get_parallel_state on tinker_losses.
+    losses = SimpleNamespace(
+        _target_logprobs=lambda *a: [],
+        _response_masks=lambda *a: [],
+        cross_entropy_loss_function=fallback_ce,
+        TINKER_LOSS_FUNCTIONS={"cross_entropy": fallback_ce},
+    )
+    install_multi_target_hooks(losses)
+    # Also ensure an installed but uninitialized miles parallel module falls back cleanly.
+    fake_parallel = SimpleNamespace(
+        get_parallel_state=lambda: (_ for _ in ()).throw(
+            AssertionError("uninitialized")
+        )
+    )
+    monkeypatch.setitem(
+        sys.modules, "miles.backends.training_utils.parallel", fake_parallel
+    )
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
+    args = SimpleNamespace(context_parallel_size=1, qkv_format="thd")
+    batch = {
+        "target_tokens": [torch.tensor([[1, 2]], dtype=torch.long)],
+        "loss_weights": [torch.tensor([[0.5, 0.5]], dtype=torch.float32)],
+        "loss_masks": [torch.ones(1, dtype=torch.float32)],
+        "total_lengths": [2],
+        "response_lengths": [1],
+        "sample_indices": [0],
+    }
+    logits = torch.randn(1, 2, 8, dtype=torch.float32)
+    losses.TINKER_LOSS_FUNCTIONS["cross_entropy"](args, batch, logits, None)
+    assert fallback_calls == [True]
+
+
+def test_packed_cross_entropy_bf16_large_grad_scale_and_out_of_vocab() -> None:
+    torch.manual_seed(7)
+    logits = torch.randn(1, 3, 6, dtype=torch.bfloat16, requires_grad=True)
+    ref_logits = logits.detach().clone().requires_grad_(True)
+    targets = torch.tensor([[1, 99, -100], [2, 4, 0]], dtype=torch.long)
+    weights = torch.tensor([[0.5, 9.0, 9.0], [0.25, 0.75, 0.0]], dtype=torch.float32)
+    row_indices = torch.tensor([0, 1], dtype=torch.long)
+    datum_ids = torch.tensor([0, 0], dtype=torch.long)
+
+    loss, _, lps = PackedCandidateCrossEntropy.apply(
+        logits, row_indices, targets, weights, datum_ids, 1, None, 1.0, 1
+    )
+    # 257.0 loses precision if cast to bf16 before multiplying; FP32 chunk scaling avoids bias.
+    (loss * 257.0).backward()
+
+    ref_lp = ref_logits[0, :2].float().log_softmax(dim=-1)
+    invalid = (targets < 0) | (targets >= 6)
+    exp_lp = ref_lp.gather(-1, targets.masked_fill(invalid, 0)).masked_fill(
+        invalid, 0.0
+    )
+    exp_loss = -(exp_lp * weights.masked_fill(invalid, 0.0)).sum()
+    (exp_loss * 257.0).backward()
+
+    torch.testing.assert_close(lps, exp_lp.detach(), atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(logits.grad, ref_logits.grad, atol=2.5, rtol=1e-2)
+
+
+def test_csr_duplicate_columns_do_not_overflow_compact_int16_array() -> None:
+    td = ArrayTensorData.from_array(
+        np.array([20000, 20000], dtype=np.int16),
+        dtype="int64",
+        shape=[1, 2],
+        sparse_crow_indices=np.array([0, 2], dtype=np.int64),
+        sparse_col_indices=np.array([0, 0], dtype=np.int64),
+    )
+    dense = densify_tensor_values(td)
+    assert dense.dtype == np.int64
+    assert dense.tolist() == [40000, 0]

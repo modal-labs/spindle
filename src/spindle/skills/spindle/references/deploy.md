@@ -6,7 +6,7 @@
 
 ## Install
 
-`uv add 'modal-spindle @ git+https://github.com/modal-projects/spindle.git'`. Python 3.12 for scoped runs and deploys. Select the Modal workspace and `MODAL_ENVIRONMENT` before creating secrets.
+`uv add 'modal-spindle @ git+https://github.com/modal-projects/spindle.git'`. Python 3.12 or 3.13 for scoped runs and deploys. Select the Modal workspace and `MODAL_ENVIRONMENT` before creating secrets.
 
 ## Credentials
 
@@ -20,7 +20,8 @@
 ## Commands
 
 - `uv run spindle deploy`: interactive picker; without a terminal and without args it exits, deploying nothing. Checks secrets first and prints creation commands for missing ones.
-- `uv run spindle deploy <name...>`: bundled configs by name. `--all`: every bundled config (in `src/spindle/configs`).
+- `uv run spindle deploy <name...>` deploys bundled configs by name. `--all` skips opt-in Loom recipes.
+- To use Loom for LoRA, choose it in the picker or name a recipe such as `gpt-oss-20b-lora-32k-loom` or `qwen35-9b-instruct-lora-32k-loom`. Pass that same name as `base_model` to `service.create_lora_training_client`.
 - `uv run spindle deploy config.py`: custom config file.
 - Each deploy adds or updates the listed configs in the per-frontend registry; configs not listed remain served.
 - `POST /api/v1/spindle/deployments` (JSON `name` + `base` and `overrides`, or `recipe`) registers a config on a running frontend and deploys its trainer and inference apps in the background; `DELETE /api/v1/spindle/deployments/{name}` removes one and stops its apps (HTTP 409 listing the models still training on it unless `?force=true`). Invalid configs return HTTP 400, a different config under an existing name 409, an unknown name 404. `GET /api/v1/spindle/deployments` reports each config's `apps` as `"deploying"`, `"ready"`, `"failed"` or `"missing"`; re-sending the same config retries a failed deploy.

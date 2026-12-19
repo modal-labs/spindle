@@ -685,35 +685,68 @@ async def test_every_recipe_routes_by_name_and_plain_models_pick_the_longest():
 
 
 @pytest.mark.anyio
-async def test_create_model_rejects_untrainable_lora_before_a_trainer_starts():
+@pytest.mark.parametrize(
+    "preset,rejected,message,accepted",
+    [
+        (
+            "qwen35-9b-lora-16k",
+            ({"rank": 8, "train_mlp": False}, {"rank": 8, "train_unembed": False}),
+            "train_mlp=True",
+            {},
+        ),
+        (
+            "gpt-oss-20b-lora-32k-loom",
+            ({"rank": 33},),
+            "rank must be between 1 and 32",
+            {},
+        ),
+        (
+            "inkling2-small-lora-128k-loom",
+            ({"rank": 8, "train_mlp": True},),
+            "train_mlp=False",
+            {"train_mlp": False},
+        ),
+        (
+            "deepseek-v41-flash-1214-lora-128k-loom",
+            ({"rank": 8, "train_unembed": True},),
+            "train_unembed=False",
+            {"train_unembed": False},
+        ),
+    ],
+)
+async def test_create_model_rejects_untrainable_lora_before_a_trainer_starts(
+    preset: str,
+    rejected: tuple[dict[str, int | bool], ...],
+    message: str,
+    accepted: dict[str, bool],
+) -> None:
     kv = InMemoryKeyValueStore()
-    routes, _ = routes_for(resolved())
+    definition = resolved(recipe(preset))
+    routes, _ = routes_for(definition)
     async with client_for(routes, kv) as client:
         session_id = (await client.post("/api/v1/create_session", json={})).json()[
             "session_id"
         ]
-        for seq, lora_config in enumerate(
-            ({"rank": 8, "train_mlp": False}, {"rank": 8, "train_unembed": False})
-        ):
+        for seq, lora_config in enumerate(rejected):
             response = await client.post(
                 "/api/v1/create_model",
                 json={
                     "session_id": session_id,
                     "model_seq_id": seq,
-                    "base_model": "Qwen/Qwen3.5-9B-Base",
+                    "base_model": definition.model,
                     "lora_config": lora_config,
                 },
             )
             assert response.status_code == 400, response.text
-            assert "train_mlp=True" in response.json()["message"]
+            assert message in response.json()["message"]
         assert not await kv.list_items("trainer_demand:")
         response = await client.post(
             "/api/v1/create_model",
             json={
                 "session_id": session_id,
-                "model_seq_id": 2,
-                "base_model": "Qwen/Qwen3.5-9B-Base",
-                "lora_config": {"rank": 8, "seed": 7},
+                "model_seq_id": len(rejected),
+                "base_model": definition.model,
+                "lora_config": {"rank": 8, "seed": 7, **accepted},
             },
         )
         assert response.status_code == 200, response.text
@@ -1370,6 +1403,7 @@ async def test_re_adding_after_a_version_bump_is_no_conflict():
     routes, store = routes_for(base)
     request = DeploymentRequest(name="variant", base=base.name)
     first = await routes.add(await routes.build(request))
+    first["recipe"].pop("loom_cfg", None)
     await store.put("variant", {**first, "spindle_version": "0.0.1"})
     await routes.add(await routes.build(request))
     assert (await store.get("variant"))["spindle_version"] == "0.0.1"
