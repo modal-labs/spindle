@@ -8,6 +8,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 - [Loom](docs/loom.md) adds long-context LoRA recipes for Qwen4, DeepSeek-V4.1-Flash-1214 and Inkling-2-Small.
 - Loom supports score centering and replay losses with sampling masks and probabilities.
+- Loom can publish sampler snapshots in parallel.
 
 ## 0.1.17 - 2026-12-18
 

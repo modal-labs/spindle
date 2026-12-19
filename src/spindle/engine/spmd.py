@@ -97,11 +97,13 @@ class DistributedExecutor:
         command_group=None,
         checkpoint_persistence_group=None,
         sampler_persistence_group=None,
+        rank0_sampler_persistence: bool = False,
     ) -> None:
         self.backend = backend
         self.command_group = command_group
         self.checkpoint_persistence_group = checkpoint_persistence_group
         self.sampler_persistence_group = sampler_persistence_group
+        self._rank0_sampler_persistence = rank0_sampler_persistence
         self._closed = False
 
     async def accept_model(self, model_id: str, spec: ModelSpec) -> None:
@@ -291,12 +293,18 @@ class DistributedExecutor:
                 raise ValueError("sampler capture handle has no capture_id")
             if not isinstance(publication, Mapping):
                 raise ValueError("sampler capture handle has no publication")
-            await asyncio.to_thread(
-                self._dispatch,
-                self.sampler_persistence_group,
-                "publish_sampler_snapshot",
-                (capture_id,),
-            )
+            if self._rank0_sampler_persistence:
+                await asyncio.to_thread(
+                    self.backend.publish_sampler_snapshot,
+                    capture_id,
+                )
+            else:
+                await asyncio.to_thread(
+                    self._dispatch,
+                    self.sampler_persistence_group,
+                    "publish_sampler_snapshot",
+                    (capture_id,),
+                )
             return dict(publication)
         raise ValueError(f"{kind.value} has no persistence phase")
 

@@ -26,8 +26,11 @@ def test_long_context_loom_deployments(
     assert trainer["max_lora_rank"] == sampler["max_lora_rank"] == rank
     assert trainer["activation_checkpointing"] == checkpointing
     assert sampler["tp_size"] == tp
-    assert trainer["num_adapters"] == 4
-    assert deployment.recipe.stability_info["sampling_probabilities"] == "allowed"
+    assert (
+        trainer["num_adapters"]
+        == deployment.recipe.sampler_persistence_concurrency
+        == 4
+    )
     if name.startswith("qwen4"):
         assert sampler["experts_shared_outer_loras"]
         assert "in_proj_qkvz" in sampler["lora_target_modules"]
@@ -52,6 +55,21 @@ def test_fsdp_is_opt_in_and_only_changes_the_trainer() -> None:
     assert sharded.inference_identity() == default.inference_identity()
 
 
+def test_loom_allows_parallel_sampler_persistence_and_sampling_stability() -> None:
+    configured = DeploymentConfig.create(
+        Qwen35Loom(
+            overrides={
+                "sampler_persistence_concurrency": 4,
+                "stability_info.sampling_mask": "allowed",
+                "stability_info.sampling_probabilities": "allowed",
+            }
+        )
+    )
+    assert configured.recipe.sampler_persistence_concurrency == 4
+    assert configured.recipe.stability_info["sampling_mask"] == "allowed"
+    assert configured.recipe.stability_info["sampling_probabilities"] == "allowed"
+
+
 @pytest.mark.parametrize(
     "overrides,error",
     [
@@ -63,7 +81,6 @@ def test_fsdp_is_opt_in_and_only_changes_the_trainer() -> None:
             {"checkpoint_persistence_concurrency": 2},
             "checkpoint_persistence_concurrency",
         ),
-        ({"sampler_persistence_concurrency": 2}, "sampler_persistence_concurrency"),
         ({"stability_info.routed_experts": "allowed"}, "routed_experts"),
         ({"loom_cfg.cp": 1}, "managed"),
         ({"loom_cfg.ep": 2}, "experts"),
