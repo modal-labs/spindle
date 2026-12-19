@@ -119,7 +119,7 @@ class LoomSnapshots:
         self._capture_lock = threading.Lock()
         self.samplers: dict[str, CapturedLoomSamplerSnapshot] = {}
         self._sampler_publisher = SubprocessSamplerPublisher(
-            max_workers=max(1, min(4, int(sampler_persistence_concurrency))),
+            max_workers=sampler_persistence_concurrency,
             commit_fn=bulletin_volume.commit if bulletin_volume is not None else None,
         )
 
