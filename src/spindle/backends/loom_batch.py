@@ -338,12 +338,12 @@ def _collect(
     return result
 
 
-def execute(
+def _execute_local(
     trainer: loom.Trainer[Pack],
     batch: ForwardBatch,
     prepared: PreparedBatch,
     config: dict[str, float],
-) -> tuple[ForwardBackwardOutput, ...]:
+) -> list[dict[str, Any]]:
     microbatch_tokens = trainer.config.microbatch_tokens
     head_chunk_size = trainer.config.head_chunk_size
     assert microbatch_tokens and head_chunk_size
@@ -390,4 +390,55 @@ def execute(
                 record["metrics"] = summary
             outputs.append(record)
             start += width
+    return outputs
+
+
+def _replica_indices(lengths: tuple[int, ...], replicas: int) -> list[list[int]]:
+    """Balance whole documents by token count, keeping each replica in adapter order."""
+    loads = [0] * replicas
+    indices: list[list[int]] = [[] for _ in loads]
+    for i in sorted(range(len(lengths)), key=lengths.__getitem__, reverse=True):
+        rank = min(range(replicas), key=loads.__getitem__)
+        indices[rank].append(i)
+        loads[rank] += max(2, lengths[i])
+    for shard in indices:
+        shard.sort()
+    return indices
+
+
+def execute(
+    trainer: loom.Trainer[Pack],
+    batch: ForwardBatch,
+    prepared: PreparedBatch,
+    config: dict[str, float],
+    replica_group: dist.ProcessGroup | None = None,
+) -> tuple[ForwardBackwardOutput, ...]:
+    if replica_group is None:
+        return build_outputs(
+            batch, prepared, _execute_local(trainer, batch, prepared, config)
+        )
+
+    shards = _replica_indices(prepared.target_lengths, replica_group.size())
+    indices = shards[replica_group.rank()]
+    local = PreparedBatch(
+        tuple(prepared.slot_rows[i] for i in indices),
+        tuple(prepared.locations[i] for i in indices),
+        tuple(prepared.target_lengths[i] for i in indices),
+    )
+    # A failed or idle replica must still join the result collective.
+    error = None
+    rows: list[dict[str, Any]] = []
+    try:
+        if indices:
+            rows = _execute_local(trainer, batch, local, config)
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    results: list[Any] = [None] * len(shards)
+    dist.all_gather_object(results, (error, rows), group=replica_group)
+    outputs: list[dict[str, Any]] = [{} for _ in prepared.locations]
+    for rank, (failure, records) in enumerate(results):
+        if failure is not None:
+            raise RuntimeError(f"Loom replica {rank} failed: {failure}")
+        for index, record in zip(shards[rank], records, strict=True):
+            outputs[index] = record
     return build_outputs(batch, prepared, outputs)
