@@ -129,6 +129,28 @@ def test_image_request_the_trainer_cannot_run_is_rejected(
         prepare_batch(cross_entropy(valid, datum), {"a": 0}, images=images)
 
 
+def test_each_request_in_a_shared_batch_keeps_its_own_image() -> None:
+    first = image_datum(text(1), image(b"first"), targets=[0, 0, 0, 2])
+    second = image_datum(image(b"second"), text(5), targets=[0, 0, 0, 6])
+    batch = ForwardBatch(
+        items=(ForwardItem("a", (first,)), ForwardItem("b", (second,))),
+        loss_fn="cross_entropy",
+    )
+
+    prepared = prepare_batch(batch, {"a": 1, "b": 0}, images=FakeImages())
+
+    assert prepared.locations == ((1, 0), (0, 0))
+    rows = [row for _, row in prepared.slot_rows]
+    assert [row["multimodal_inputs"]["images"] for row in rows] == [
+        ["data:image/png;base64,c2Vjb25k"],
+        ["data:image/png;base64,Zmlyc3Q="],
+    ]
+    assert [row["tokens"].tolist() for row in rows] == [
+        [IMAGE_TOKEN, IMAGE_TOKEN, IMAGE_TOKEN, 5, 6],
+        [1, IMAGE_TOKEN, IMAGE_TOKEN, IMAGE_TOKEN, 2],
+    ]
+
+
 @pytest.mark.parametrize("sparse", [False, True])
 def test_datum_row_owns_converted_values(sparse):
     datum = Datum(
