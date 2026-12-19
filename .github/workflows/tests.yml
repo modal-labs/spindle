@@ -19,6 +19,8 @@ jobs:
       RUSTUP_TOOLCHAIN: "1.100.0"
       CARGO_INCREMENTAL: "0"
       CARGO_TERM_COLOR: always
+      SPOCK_VERSION: "0.16.0"
+      SPOCK_SHA256: "42a763ad81e02e09602b8cb2dfb3a19297e69ad5bd2b0f24a077dad1ea5f0b8d"
     # Run the newest Tinker SDK release as a canary that flags protocol drift
     # without blocking merges, because Spindle does not cap the SDK version.
     continue-on-error: ${{ matrix.tinker == 'latest' }}
@@ -66,6 +68,27 @@ jobs:
       # The router does not depend on the Tinker SDK, so one matrix entry is enough.
       - if: steps.changes.outputs.docs_only != 'true' && matrix.tinker == 'image-pin'
         run: cargo test --lib --locked --manifest-path rust/router/Cargo.toml
+      - name: Install Spock
+        if: steps.changes.outputs.docs_only != 'true'
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o /tmp/spock.tar.gz "https://github.com/leostera/spock/releases/download/v${SPOCK_VERSION}/spock-x86_64-unknown-linux-musl.tar.gz"
+          echo "${SPOCK_SHA256}  /tmp/spock.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/spock.tar.gz -C "$HOME/.local/bin" spock
+          rm -f /tmp/spock.tar.gz
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/spock" --version
+      # Specs do not depend on the Tinker SDK, so one matrix entry is enough.
+      - name: Check Spock specs
+        if: steps.changes.outputs.docs_only != 'true' && matrix.tinker == 'image-pin'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends z3
+          z3 --version
+          if [ -d spec ] && find spec -name '*.spock' -print -quit | grep -q .; then
+            spock fmt --check spec/
+            spock check spec/ --quiet
+          fi
       - if: steps.changes.outputs.docs_only != 'true'
         run: python -m pip install uv==0.9.26
       - if: steps.changes.outputs.docs_only != 'true'
