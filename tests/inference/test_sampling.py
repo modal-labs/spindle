@@ -5,6 +5,7 @@ import socket
 from unittest.mock import AsyncMock, patch
 
 import httpx
+from spindle.errors import RequestRejected
 from spindle.inference import sampling
 from spindle.inference.sampling import sample_task
 
@@ -389,7 +390,7 @@ def test_prompt_logprobs_last_n_scores_only_the_suffix() -> None:
                 "prompt_logprobs_last_n": 1,
                 "prompt": {"chunks": [{"type": "image", "data": "x"}]},
             },
-            "only encoded_text",
+            "need expected_tokens",
         ),
         (
             {
@@ -484,6 +485,147 @@ def test_prompt_filling_context_is_rejected() -> None:
                 transport=httpx.MockTransport(lambda _: response(7)),
             )
         )
+
+
+IMAGE_TOKEN = 9
+
+
+def image_task(*chunks: dict) -> dict:
+    request = task()
+    request["payload"]["prompt"]["chunks"] = list(chunks)
+    request["payload"]["sampling_params"] = {}
+    return request
+
+
+def image_chunk(expected_tokens: int | None = 4) -> dict:
+    return {
+        "type": "image",
+        "data": "aW1n",
+        "format": "png",
+        "expected_tokens": expected_tokens,
+    }
+
+
+def text_chunk(*tokens: int) -> dict:
+    return {"type": "encoded_text", "tokens": list(tokens)}
+
+
+def image_response(prompt_tokens: int) -> httpx.Response:
+    reply = response(7)
+    meta = json.loads(reply.content)["meta_info"]
+    return httpx.Response(
+        200, json={"meta_info": {**meta, "prompt_tokens": prompt_tokens}}
+    )
+
+
+def test_image_chunks_reach_the_sampler_as_placeholders_with_their_images() -> None:
+    body = {}
+    stats: dict = {}
+
+    def handle(http_request: httpx.Request) -> httpx.Response:
+        body.update(json.loads(http_request.content))
+        return image_response(7)
+
+    asyncio.run(
+        sample_task(
+            image_task(text_chunk(1, 2), image_chunk(), text_chunk(3)),
+            "http://rollout",
+            context_length=16,
+            image_token_id=IMAGE_TOKEN,
+            transport=httpx.MockTransport(handle),
+            stats=stats,
+        )
+    )
+
+    assert body["input_ids"] == [1, 2, IMAGE_TOKEN, 3]
+    assert body["image_data"] == ["data:image/png;base64,aW1n"]
+    assert body["sampling_params"]["max_new_tokens"] == 16 - 7 - 1
+    assert stats["prompt_tokens"] == 7
+
+
+UNDECODABLE = httpx.Response(
+    400,
+    json={
+        "error": {
+            "message": "Error while loading data data:image/png;base64,aW1n...: "
+            "Could not decode image"
+        }
+    },
+)
+
+
+@pytest.mark.parametrize(
+    ("chunks", "image_token_id", "reply", "message"),
+    [
+        ([image_chunk()], None, image_response(4), "does not accept image inputs"),
+        ([image_chunk(None)], IMAGE_TOKEN, image_response(4), "need expected_tokens"),
+        (
+            [text_chunk(1, IMAGE_TOKEN), image_chunk()],
+            IMAGE_TOKEN,
+            image_response(6),
+            "reserved",
+        ),
+        (
+            [text_chunk(1), image_chunk(5)],
+            IMAGE_TOKEN,
+            image_response(5),
+            "encodes it as 5",
+        ),
+        (
+            [image_chunk()],
+            IMAGE_TOKEN,
+            UNDECODABLE,
+            "^Error while loading data <image>: Could not decode image$",
+        ),
+        (
+            [text_chunk(1, 2)],
+            None,
+            httpx.Response(400, json={"error": {"message": "The input is too long"}}),
+            "^The input is too long$",
+        ),
+        (
+            [text_chunk(1, 2)],
+            None,
+            httpx.Response(400, json={"error": "temperature must be a number"}),
+            "^temperature must be a number$",
+        ),
+        (
+            [text_chunk(1, 2)],
+            None,
+            httpx.Response(400, json={"object": "error", "message": "bad top_p"}),
+            "^bad top_p$",
+        ),
+    ],
+)
+def test_prompts_the_sampler_cannot_serve_are_rejected(
+    chunks: list[dict],
+    image_token_id: int | None,
+    reply: httpx.Response,
+    message: str,
+) -> None:
+    with pytest.raises(RequestRejected, match=message):
+        asyncio.run(
+            sample_task(
+                image_task(*chunks),
+                "http://rollout",
+                context_length=16,
+                image_token_id=image_token_id,
+                transport=httpx.MockTransport(lambda _: reply),
+            )
+        )
+
+
+def test_a_broken_sampler_reply_is_not_blamed_on_the_request() -> None:
+    reply = httpx.Response(200, json=["not", "an", "object"])
+    with pytest.raises(ValueError) as raised:
+        asyncio.run(
+            sample_task(
+                image_task(text_chunk(1, 2)),
+                "http://rollout",
+                transport=httpx.MockTransport(lambda _: reply),
+            )
+        )
+    assert not isinstance(raised.value, RequestRejected)
 
 
 def test_latest_sampling_sets_version_floor() -> None:
@@ -894,6 +1036,64 @@ def test_openai_request_pins_the_checkpoint_and_retries_until_it_loads() -> None
     assert sent[1]["max_tokens"] == 12
     assert sent[1]["weight_run_id"] == "model-a"
     assert sent[1]["weight_version"] == {"min_version": None, "exact_version": 7}
+
+
+INLINE_IMAGE = {
+    "type": "image_url",
+    "image_url": {"url": "data:image/png;base64,AAAA"},
+}
+
+
+@pytest.mark.parametrize(
+    ("part", "accepts_images", "error"),
+    [
+        (INLINE_IMAGE, True, None),
+        (INLINE_IMAGE, False, "does not accept image inputs"),
+        (
+            {"type": "image_url", "image_url": {"url": "file:///etc/hostname"}},
+            True,
+            "base64 data URLs",
+        ),
+        (
+            {"type": "video_url", "video_url": {"url": "https://example.com/a.mp4"}},
+            True,
+            "'video_url' are not supported",
+        ),
+        (
+            {"type": "image", "image": "https://example.com/a.png"},
+            True,
+            "'image' are not supported",
+        ),
+    ],
+)
+def test_openai_chat_sends_the_engine_only_inline_images(
+    part: dict, accepts_images: bool, error: str | None
+) -> None:
+    calls = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(200, json={"model": "default"})
+
+    content = [{"type": "text", "text": "What is this?"}, part]
+    messages = [
+        {"role": "system", "content": "Answer briefly."},
+        {"role": "assistant", "content": content},
+    ]
+    body = {"model": "Qwen/Qwen3-8B", "messages": messages}
+
+    def run() -> list:
+        return openai_run(
+            "chat/completions", body, handle, accepts_images=accepts_images
+        )[0]
+
+    if error is None:
+        assert run()[0]["status"] == 200
+        assert calls == ["/v1/chat/completions"]
+    else:
+        with pytest.raises(ValueError, match=error):
+            run()
+        assert calls == []
 
 
 def test_openai_engine_errors_return_without_retrying() -> None:

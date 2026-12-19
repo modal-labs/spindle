@@ -6,6 +6,7 @@ class Config(Parent):
     trainer_image = "miles-v0.2.0-9e5c16c"
     inference_image = "sglang-v0.5.23-0c95f1a"
     model = "Qwen/Qwen3.5-9B"
+    image_token_id = 248056
     overrides = {
         "miles_cfg.cli_options.custom_model_provider_path": (
             "miles_plugins.models.qwen3_5.qwen3_5_mm_model_provider"

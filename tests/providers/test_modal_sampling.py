@@ -13,9 +13,11 @@ from spindle.providers.modal.kv import (
     app_store_name,
     session_task_store_name,
 )
+from spindle.errors import RequestRejected
 from spindle.providers.modal.sampling import (
     ModalSamplingTaskPlatform,
     call_key,
+    rejected_sample,
 )
 
 
@@ -118,8 +120,18 @@ def test_retrieve_maps_modal_call_outcomes() -> None:
         assert await retrieve_with(modal.exception.NotFoundError("gone")) is None
         assert await retrieve_with(RegistryUnavailable("rate limit exceeded")) is None
 
-        failed = await retrieve_with(RuntimeError("bad request"))
-        assert failed.status == SamplingTaskStatus.FAILED
-        assert failed.error == "bad request"
+        failed = await retrieve_with(RuntimeError("sampler down"))
+        assert (failed.status, failed.error, failed.category) == (
+            SamplingTaskStatus.FAILED,
+            "sampler down",
+            "server",
+        )
+
+        rejected = await retrieve_with(rejected_sample(RequestRejected("bad prompt")))
+        assert (rejected.status, rejected.error, rejected.category) == (
+            SamplingTaskStatus.FAILED,
+            "bad prompt",
+            "user",
+        )
 
     asyncio.run(run())

@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
-import re
 from argparse import Namespace
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from typing import Any
@@ -11,10 +10,11 @@ from typing import Any
 import numpy as np
 import torch
 
+from spindle.errors import without_image_data
+
 from .data import ExpandedPrompt, ImagePrompt
 
 _MEDIA_TOKEN_KEYS = ("image_token_id", "video_token_id", "audio_token_id")
-_IMAGE_DATA_URL = re.compile(r"data:image/[^,\s]+,[A-Za-z0-9+/=]*(?:\.\.\.)?")
 
 
 class TokenSpaceImages:
@@ -74,7 +74,7 @@ class TokenSpaceImages:
                 package_output=_expanded_prompt,
             )
         except Exception as error:  # noqa: BLE001 - the trainer would fail on it too
-            return ValueError(_IMAGE_DATA_URL.sub("<image>", str(error)))
+            return ValueError(without_image_data(str(error)))
 
 
 def _expanded_prompt(output: Mapping[str, Any]) -> ExpandedPrompt:
