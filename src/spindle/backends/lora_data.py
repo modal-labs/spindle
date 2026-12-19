@@ -139,9 +139,11 @@ def datum_row(
     datum: Datum,
     loss_fn: str,
     datum_index: int,
+    input_tokens: np.ndarray | None = None,
 ) -> dict[str, Any]:
     inputs = datum.loss_fn_inputs
-    input_tokens = np.asarray(datum.model_input.to_ints(), dtype=np.int64)
+    if input_tokens is None:
+        input_tokens = np.asarray(datum.model_input.to_ints(), dtype=np.int64)
     if not input_tokens.size:
         raise ValueError(f"datum {datum_index}: model_input cannot be empty")
     target = inputs.get("target_tokens")

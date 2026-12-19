@@ -2,7 +2,7 @@ import asyncio
 import importlib.util
 import sys
 import types
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,7 +13,13 @@ from tinker import Datum, ModelInput, TensorData
 
 from spindle.backends import ForwardBatch, ForwardItem
 from spindle.backends.miles_runtime import runtime as miles_runtime
-from spindle.backends.miles_runtime.data import pad_slot_rows, prepare_batch
+from spindle.backends.miles_runtime.data import (
+    ExpandedPrompt,
+    ImagePrompt,
+    pad_slot_rows,
+    prepare_batch,
+)
+from spindle.backends.miles_runtime.token_space_images import TokenSpaceImages
 from spindle.backends.miles_runtime.runtime import (
     MilesRuntime,
     _allow_allgather_cp_bshd_multi_lora,
@@ -25,7 +31,15 @@ from spindle.backends.miles_runtime.runtime import (
     _require_cluster_nodes,
     _worker_env,
 )
-from spindle.errors import BackendFailed
+from spindle.errors import BackendFailed, RequestRejected
+from tests.backends.test_miles_data import (
+    IMAGE_TOKEN,
+    TOKENS_PER_IMAGE,
+    FakeImages,
+    image,
+    image_datum,
+    text,
+)
 
 
 def test_worker_env_carries_volume_names_to_other_nodes(monkeypatch):
@@ -209,6 +223,29 @@ def test_refused_request_fails_only_itself(result):
     with pytest.raises(ValueError, match="expert targets differ"):
         runtime._run(refuse())
     assert runtime._failure is None
+
+
+@pytest.mark.parametrize(
+    ("row", "message"),
+    [
+        (
+            {"tokens": np.arange(11), "target_len": 10},
+            "trains at most 4 per datum",
+        ),
+        (
+            {"tokens": np.array([1, 2, 500]), "target_len": 2},
+            "below the model's vocabulary size",
+        ),
+    ],
+)
+def test_datum_over_a_trainer_limit_is_rejected_before_dispatch(row, message):
+    runtime = MilesRuntime.__new__(MilesRuntime)
+    runtime._args = SimpleNamespace(seq_length=4, vocab_size=100)
+
+    with pytest.raises(RequestRejected, match=message):
+        runtime.forward_backward(
+            ((0, row),), loss_fn="cross_entropy", loss_fn_config={}, forward_only=False
+        )
 
 
 def test_refusal_mixed_with_a_crash_invalidates_runtime():
@@ -520,6 +557,91 @@ def test_array_bridge_keeps_the_miles_contract(bridge_store: SimpleNamespace) ->
     assert [o["logprobs"].tolist() for o in outputs] == [[-1.0] * 3, [-2.0] * 2]
     assert outputs[0]["logprobs"].dtype == np.float32
     assert bridge_store.removed == [0]
+
+
+def test_each_request_in_a_shared_batch_reaches_miles_with_its_own_image(
+    bridge_store: SimpleNamespace,
+) -> None:
+    async def forward_only(*, batch_id: int, data_ref: int) -> list[dict]:
+        return [
+            {
+                "per_datum": [
+                    {"sample_index": index, "loss": 0.0, "logprobs": [0.0]}
+                    for index in range(len(bridge_store.values[-1]["tokens"]))
+                ]
+            }
+        ]
+
+    first = image_datum(
+        text(1), image(b"first", expected_tokens=TOKENS_PER_IMAGE), targets=[0, 0, 0, 2]
+    )
+    second = image_datum(image(b"second"), text(5), targets=[0, 0, 0, 6])
+    batch = ForwardBatch(
+        items=(ForwardItem("a", (first,)), ForwardItem("b", (second,))),
+        loss_fn="cross_entropy",
+    )
+    prepared = prepare_batch(
+        batch, {"a": 1, "b": 0}, sequence_alignment=4, images=FakeImages()
+    )
+    padded = pad_slot_rows(prepared.slot_rows, 4)
+    bridge = _array_bridge(SimpleNamespace(forward_only=forward_only))
+    asyncio.run(bridge._execute_batch("forward_only", 1, padded, "cross_entropy", {}))
+
+    (sent,) = bridge_store.values
+    assert prepared.locations == ((1, 0), (0, 0))
+    assert [tokens.tolist()[:5] for tokens in sent["tokens"][:2]] == [
+        [IMAGE_TOKEN, IMAGE_TOKEN, IMAGE_TOKEN, 5, 6],
+        [1, IMAGE_TOKEN, IMAGE_TOKEN, IMAGE_TOKEN, 2],
+    ]
+    assert sent["multimodal_inputs"] == [
+        {"images": ["data:image/png;base64,c2Vjb25k"]},
+        {"images": ["data:image/png;base64,Zmlyc3Q="]},
+        None,
+        None,
+    ]
+    assert all(IMAGE_TOKEN not in tokens for tokens in sent["tokens"][2:])
+
+
+def test_an_image_the_processor_cannot_handle_fails_only_its_own_prompt() -> None:
+    class Processor:
+        async def process(
+            self,
+            *,
+            image_data: list[str],
+            input_ids: list[int],
+            image_device: str,
+            package_output: Callable[[dict], ExpandedPrompt],
+        ) -> ExpandedPrompt:
+            if image_data == ["corrupt"]:
+                raise ValueError(
+                    "Error while loading data data:image/png;base64,bm90IGFu...: "
+                    "Could not decode image"
+                )
+            if image_data == ["oversized"]:
+                raise RuntimeError("Image size exceeds limit")
+            return package_output(
+                {
+                    "input_ids": torch.tensor([[7, IMAGE_TOKEN, IMAGE_TOKEN, 8]]),
+                    "mm_spans": [[(1, 3)]],
+                }
+            )
+
+    images = object.__new__(TokenSpaceImages)
+    images._processor = Processor()
+    images._call = asyncio.run
+
+    expanded, corrupt, oversized = images.expand(
+        [
+            ImagePrompt([7, IMAGE_TOKEN, 8], ["ok"]),
+            ImagePrompt([IMAGE_TOKEN], ["corrupt"]),
+            ImagePrompt([IMAGE_TOKEN], ["oversized"]),
+        ]
+    )
+
+    assert expanded.tokens.tolist() == [7, IMAGE_TOKEN, IMAGE_TOKEN, 8]
+    assert expanded.image_token_counts == (2,)
+    assert str(corrupt) == "Error while loading data <image>: Could not decode image"
+    assert isinstance(oversized, ValueError) and "exceeds limit" in str(oversized)
 
 
 @pytest.mark.parametrize(

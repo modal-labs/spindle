@@ -21,7 +21,7 @@ import torch
 
 from spindle.backends.miles_arguments import defer_config_overrides
 from spindle.backends.miles_config import MilesBackendConfig
-from spindle.errors import BackendFailed, TrainerOutOfMemory
+from spindle.errors import BackendFailed, RequestRejected, TrainerOutOfMemory
 from spindle.startup_timing import BACKEND_COMPONENT, timeline
 
 from . import nemotron_h_omni
@@ -33,6 +33,7 @@ from .replay_data import (
     validate_row_limits,
 )
 from .score_centering import validate_score_centering_runtime
+from .token_space_images import TokenSpaceImages
 from .volumes import checkpoint_volume_path, sync_checkpoint_volume
 
 # CPU-side data helpers can be imported without the optional GPU runtime.
@@ -146,6 +147,7 @@ class MilesRuntime:
         self._trainer = None
         self._worker_manager = None
         self._bridge = None
+        self.images: TokenSpaceImages | None = None
         self._owns_ray = False
         self._owns_object_store = False
         self._unit_ids = count(1)
@@ -195,24 +197,27 @@ class MilesRuntime:
     ) -> list[dict[str, Any]]:
         args = getattr(self, "_args", None)
         vocab_size = getattr(args, "vocab_size", None)
-        validate_row_limits(
-            slot_rows,
-            vocab_size=vocab_size,
-            max_tokens=getattr(args, "seq_length", None),
-        )
-        validate_score_centering_runtime(
-            loss_fn,
-            loss_fn_config,
-            vocab_size=vocab_size,
-        )
-        if any("routed_experts" in row for _, row in slot_rows):
-            validate_routed_experts(
+        try:
+            validate_row_limits(
                 slot_rows,
-                num_layers=self._args.num_layers,
-                num_experts=self._args.num_experts,
-                topk=self._args.moe_router_topk,
-                moe_layer_freq=getattr(self._args, "moe_layer_freq", 1),
+                vocab_size=vocab_size,
+                max_tokens=getattr(args, "seq_length", None),
             )
+            validate_score_centering_runtime(
+                loss_fn,
+                loss_fn_config,
+                vocab_size=vocab_size,
+            )
+            if any("routed_experts" in row for _, row in slot_rows):
+                validate_routed_experts(
+                    slot_rows,
+                    num_layers=self._args.num_layers,
+                    num_experts=self._args.num_experts,
+                    topk=self._args.moe_router_topk,
+                    moe_layer_freq=getattr(self._args, "moe_layer_freq", 1),
+                )
+        except ValueError as exc:
+            raise RequestRejected(str(exc)) from exc
         unit_id = next(self._unit_ids)
         method = (
             self._bridge.forward_only if forward_only else self._bridge.forward_backward
@@ -391,7 +396,7 @@ class MilesRuntime:
             self._failure = exc
             raise BackendFailed(f"Miles trainer failed: {exc}") from exc
         if refused is not None:
-            raise ValueError(refused)
+            raise RequestRejected(refused)
         if out_of_memory:
             raise TrainerOutOfMemory(
                 "The trainer ran out of GPU memory on this batch and skipped it. "
@@ -518,6 +523,10 @@ class MilesRuntime:
         self._bridge = _array_bridge(self._trainer, native=self._v020 is not None)
         if self._v020 is not None:
             self._bridge = self._v020.AdapterBridge(self._bridge, args)
+        if getattr(args, "multimodal_token_space_processing", False):
+            self.images = await asyncio.to_thread(
+                TokenSpaceImages, args, self._run_best_effort
+            )
         startup.mark("miles_backend_ready")
 
     async def _close(self) -> None:
@@ -589,6 +598,10 @@ def _array_bridge(trainer, *, native=False):
                     ]
             train_data["loss_fn"] = loss_fn
             train_data["loss_fn_config"] = loss_fn_config
+            if any("multimodal_inputs" in row for _, row in slot_datums):
+                train_data["multimodal_inputs"] = [
+                    row.get("multimodal_inputs") for _, row in slot_datums
+                ]
             store = object_store.get_instance()
             data_ref = store.put(
                 value=train_data, value_spec=tinker_runtime.ROLLOUT_DATA_VALUE_SPEC

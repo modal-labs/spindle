@@ -4,6 +4,15 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ## Unreleased
 
+### Added
+
+- Add `qwen35-9b-vision-lora-16k`, a Qwen3.5-9B LoRA recipe that trains on prompts with images. Send images as `ImageChunk`s in `ModelInput`; the vision tower stays frozen. Sampling does not accept images. See [Image inputs](docs/deployment-configs.md#image-inputs).
+
+### Fixed
+
+- On Miles LoRA recipes, a training request the trainer rejects before running it, such as a datum over the context length or with mismatched target lengths, no longer fails other clients' requests that were batched with it.
+- Training usage now counts image positions for an `ImageChunk` sent without `expected_tokens`.
+
 ## 0.2.0 - 2026-12-18
 
 This release adds six Loom recipes, parallel sampler exports and support for resuming compatible Miles training runs on Loom.
