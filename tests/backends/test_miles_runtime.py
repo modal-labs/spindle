@@ -36,7 +36,6 @@ from tests.backends.test_miles_data import (
     IMAGE_TOKEN,
     TOKENS_PER_IMAGE,
     FakeImages,
-    cross_entropy,
     image,
     image_datum,
     text,
@@ -560,7 +559,7 @@ def test_array_bridge_keeps_the_miles_contract(bridge_store: SimpleNamespace) ->
     assert bridge_store.removed == [0]
 
 
-def test_image_rows_reach_miles_expanded_with_their_media(
+def test_each_request_in_a_shared_batch_reaches_miles_with_its_own_image(
     bridge_store: SimpleNamespace,
 ) -> None:
     async def forward_only(*, batch_id: int, data_ref: int) -> list[dict]:
@@ -573,32 +572,30 @@ def test_image_rows_reach_miles_expanded_with_their_media(
             }
         ]
 
-    batch = cross_entropy(
-        image_datum(text(1, 2), targets=[2, 3]),
-        image_datum(
-            image(b"first", expected_tokens=TOKENS_PER_IMAGE),
-            text(5),
-            image(b"second"),
-            targets=[0, 0, 0, 0, 0, 0, 6],
-        ),
+    first = image_datum(
+        text(1), image(b"first", expected_tokens=TOKENS_PER_IMAGE), targets=[0, 0, 0, 2]
     )
-    prepared = prepare_batch(batch, {"a": 0}, sequence_alignment=4, images=FakeImages())
+    second = image_datum(image(b"second"), text(5), targets=[0, 0, 0, 6])
+    batch = ForwardBatch(
+        items=(ForwardItem("a", (first,)), ForwardItem("b", (second,))),
+        loss_fn="cross_entropy",
+    )
+    prepared = prepare_batch(
+        batch, {"a": 1, "b": 0}, sequence_alignment=4, images=FakeImages()
+    )
     padded = pad_slot_rows(prepared.slot_rows, 4)
     bridge = _array_bridge(SimpleNamespace(forward_only=forward_only))
     asyncio.run(bridge._execute_batch("forward_only", 1, padded, "cross_entropy", {}))
 
     (sent,) = bridge_store.values
-    assert sent["tokens"][1].tolist() == [IMAGE_TOKEN] * 3 + [5] + [IMAGE_TOKEN] * 3 + [
-        6
+    assert prepared.locations == ((1, 0), (0, 0))
+    assert [tokens.tolist()[:5] for tokens in sent["tokens"][:2]] == [
+        [IMAGE_TOKEN, IMAGE_TOKEN, IMAGE_TOKEN, 5, 6],
+        [1, IMAGE_TOKEN, IMAGE_TOKEN, IMAGE_TOKEN, 2],
     ]
     assert sent["multimodal_inputs"] == [
-        None,
-        {
-            "images": [
-                "data:image/png;base64,Zmlyc3Q=",
-                "data:image/png;base64,c2Vjb25k",
-            ]
-        },
+        {"images": ["data:image/png;base64,c2Vjb25k"]},
+        {"images": ["data:image/png;base64,Zmlyc3Q="]},
         None,
         None,
     ]
