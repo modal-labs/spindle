@@ -1,0 +1,343 @@
+// Ephemeral pinned sampler app lifecycle for one pin key.
+//
+// Source: src/spindle/providers/modal/scoped_pins.py (`touch_pin`, `pin_demand`,
+// `publish_pin`, `forget_pin_route`) and scoped_pin_owner.py (`reconcile_pins`).
+// All mutations on `manage` are serialized (`max_containers=1`), while `PinOwner`
+// runs in the client process holding `child.run.aio()` contexts and issuing RPCs.
+//
+// Time is abstractly represented by two flags: `idle_elapsed` (PIN_IDLE_SECONDS
+// passed since `last_used`) and `expired_leases` (leases past PIN_LEASE_SECONDS).
+
+type Lease;
+
+type App;
+
+type OwnerState =
+    | OwnerIdle
+    | OwnerOpening(App)
+    | OwnerServing(App)
+    | OwnerClosing(App)
+
+// GUARD_RELEASE: touch_pin(..., release=True) refreshes last_used only when
+// releasing a live lease, never an expired or absent one (the fix).
+const GUARD_RELEASE: Bool;
+// CHECK_RETIRED: pin_demand refuses to repair a route already retired by
+// forget_pin_route (the fix).
+const CHECK_RETIRED: Bool;
+// GUARD_FORGET: forget_pin_route removes the published route only when it still
+// matches the closing app's route (existing guard).
+const GUARD_FORGET: Bool;
+
+struct State {
+    // Whether pin_records has an entry for this pin key.
+    has_record: Bool,
+    // Whether PIN_IDLE_SECONDS has elapsed since last_used.
+    idle_elapsed: Bool,
+    // Active leases recorded in pin_records[key]["leases"].
+    leases: Set<Lease>,
+    // Leases whose expiry <= now (still in pin_records until pruned).
+    expired_leases: Set<Lease>,
+    // Currently published route in registry[key].
+    published: Option<App>,
+    // Routes retired by forget_pin_route (registry["pin_retired"][key]).
+    retired: Set<App>,
+    // Apps ever opened (unique route identities).
+    opened: Set<App>,
+    // PinOwner's local task state.
+    owner: OwnerState,
+    // Snapshot of routes[key] carried by an in-flight pin_demand RPC.
+    in_flight_repair: Option<App>,
+    // True if a late release resurrected an unwanted record.
+    resurrected_by_release: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            has_record: false,
+            idle_elapsed: true,
+            leases: {},
+            expired_leases: {},
+            published: None,
+            retired: {},
+            opened: {},
+            owner: OwnerIdle,
+            in_flight_repair: None,
+            resurrected_by_release: false,
+        }
+    }
+
+    fn live_leases(self) -> Set<Lease> {
+        self.leases - self.expired_leases
+    }
+
+    fn is_wanted(self) -> Bool {
+        self.has_record && (!self.idle_elapsed || self.live_leases() != {})
+    }
+
+    // execute_sample / route_for: touch_pin(acquire or refresh lease).
+    action touch_acquire(self, l: Lease) -> State {
+        Self {
+            ..self,
+            has_record: true,
+            idle_elapsed: false,
+            leases: self.live_leases() | {l},
+            expired_leases: {},
+        }
+    }
+
+    // execute_sample finally: touch_pin(..., lease=l, release=True).
+    action touch_release(self, l: Lease) -> State {
+        let was_wanted = self.is_wanted();
+        let live = self.live_leases();
+        if !self.has_record {
+            self
+        } else if GUARD_RELEASE && !(l in live) {
+            self
+        } else {
+            let next_leases = live - {l};
+            let next_state = Self {
+                ..self,
+                idle_elapsed: false,
+                leases: next_leases,
+                expired_leases: {},
+            };
+            Self {
+                ..next_state,
+                resurrected_by_release:
+                    self.resurrected_by_release || (!was_wanted && next_state.is_wanted()),
+            }
+        }
+    }
+
+    // Time passes: PIN_IDLE_SECONDS elapses since last_used.
+    action idle_tick(self) -> State {
+        require self.has_record && !self.idle_elapsed;
+        Self {
+            ..self,
+            idle_elapsed: true,
+        }
+    }
+
+    // Time passes: an active lease exceeds PIN_LEASE_SECONDS.
+    action expire_lease(self, l: Lease) -> State {
+        require l in self.leases && !(l in self.expired_leases);
+        Self {
+            ..self,
+            expired_leases: self.expired_leases | {l},
+        }
+    }
+
+    // PinOwner sends pin_demand(routes=dict(routes)) carrying its current local route.
+    action owner_poll_send(self) -> State {
+        require self.in_flight_repair == None;
+        let advertised = match self.owner {
+            OwnerServing(a) => Some(a),
+            _ => None,
+        };
+        Self {
+            ..self,
+            in_flight_repair: advertised,
+        }
+    }
+
+    // manage("pin_demand"): prune if unwanted, otherwise repair missing route.
+    action pin_demand(self) -> State {
+        if self.is_wanted() {
+            let repaired = match (self.published, self.in_flight_repair) {
+                (None, Some(a)) => if !CHECK_RETIRED || !(a in self.retired) {
+                    Some(a)
+                } else {
+                    None
+                },
+                (cur, _) => cur,
+            };
+            Self {
+                ..self,
+                leases: self.live_leases(),
+                expired_leases: {},
+                published: repaired,
+                in_flight_repair: None,
+            }
+        } else {
+            let next_owner = match self.owner {
+                OwnerOpening(a) => OwnerClosing(a),
+                OwnerServing(a) => OwnerClosing(a),
+                cur => cur,
+            };
+            Self {
+                ..self,
+                has_record: false,
+                idle_elapsed: true,
+                leases: {},
+                expired_leases: {},
+                published: None,
+                owner: next_owner,
+                in_flight_repair: None,
+            }
+        }
+    }
+
+    // reconcile_pins starts own(key) for a demanded pin with no running task.
+    action owner_start(self, a: App) -> State {
+        require self.is_wanted() && self.owner == OwnerIdle;
+        require !(a in self.opened);
+        Self {
+            ..self,
+            owner: OwnerOpening(a),
+            opened: self.opened | {a},
+        }
+    }
+
+    // PinOwner's own(key) finishes opening app `a` and calls manage("pin_route").
+    action publish_pin(self) -> State {
+        require let OwnerOpening(a) = self.owner;
+        if self.is_wanted() {
+            Self {
+                ..self,
+                published: Some(a),
+                owner: OwnerServing(a),
+            }
+        } else {
+            Self {
+                ..self,
+                owner: OwnerClosing(a),
+            }
+        }
+    }
+
+    // PinOwner's app fails or exits unexpectedly while opening or serving.
+    action owner_fail(self) -> State {
+        match self.owner {
+            OwnerOpening(a) => Self {
+                ..self,
+                owner: OwnerClosing(a),
+            },
+            OwnerServing(a) => Self {
+                ..self,
+                owner: OwnerClosing(a),
+            },
+            _ => {
+                require false;
+                self
+            },
+        }
+    }
+
+    // PinOwner's own(key) closes the app and calls manage("forget_pin_route").
+    action forget_pin_route(self) -> State {
+        require let OwnerClosing(a) = self.owner;
+        let next_published = if !GUARD_FORGET || self.published == Some(a) {
+            None
+        } else {
+            self.published
+        };
+        Self {
+            ..self,
+            published: next_published,
+            retired: self.retired | {a},
+            owner: OwnerIdle,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any l: Lease { self.touch_acquire(l), self.touch_release(l), self.expire_lease(l), },
+            self.idle_tick(),
+            self.owner_poll_send(),
+            self.pin_demand(),
+            any a: App { self.owner_start(a), },
+            self.publish_pin(),
+            self.owner_fail(),
+            self.forget_pin_route(),
+        }
+    }
+
+    // A published route never points to an app whose forget_pin_route already ran.
+    fn no_retired_route_published(self) -> Bool {
+        match self.published {
+            None => true,
+            Some(a) => !(a in self.retired),
+        }
+    }
+
+    // Releasing an expired or absent lease never resurrects unwanted demand.
+    fn release_never_resurrects(self) -> Bool {
+        !self.resurrected_by_release
+    }
+
+    // While an unexpired lease exists, demand is never pruned.
+    fn active_lease_keeps_demand(self) -> Bool {
+        self.live_leases() != {} ==> self.has_record
+    }
+
+    // forget_pin_route from a closing app never erases a live serving replacement's route.
+    fn live_route_not_erased(self) -> Bool {
+        match self.owner {
+            OwnerServing(a) => self.published != None || !self.is_wanted() || a in self.retired,
+            _ => true,
+        }
+    }
+
+    fn all_clean(self) -> Bool {
+        !self.has_record && self.published == None && self.owner == OwnerIdle
+    }
+
+    // From any state, once demand stops arriving, all apps and routes can cleanly close.
+    fn can_always_clean_up() -> Temporal {
+        always(possibly(|s: State| s.all_clean()))
+    }
+}
+
+model fixed {
+    type Lease = {l1, l2};
+    type App = {a1, a2, a3};
+    const GUARD_RELEASE = true;
+    const CHECK_RETIRED = true;
+    const GUARD_FORGET = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_retired_route_published,
+        State::release_never_resurrects,
+        State::active_lease_keeps_demand,
+        State::live_route_not_erased,
+    ];
+    hidden = [
+        State::idle_tick,
+        State::expire_lease,
+        State::owner_fail,
+    ];
+    symmetry = [
+        Lease,
+        App,
+    ];
+    deadlock = false;
+}
+
+model recovers {
+    ..fixed;
+    type Lease = {l1};
+    type App = {a1, a2};
+    invariants = [];
+    properties = [State::can_always_clean_up];
+    symmetry = [];
+}
+
+// Pre-fix bug: releasing an already-expired lease before pin_demand prunes
+// updates last_used = now and resurrects expired demand for another idle window.
+model late_release_resurrects_demand {
+    ..fixed;
+    const GUARD_RELEASE = false;
+    invariants = [State::release_never_resurrects];
+    expect = invariant(State::release_never_resurrects);
+}
+
+// Pre-fix bug: an in-flight pin_demand carrying a closed app's route re-publishes
+// that dead route after forget_pin_route removed it.
+model stale_demand_repairs_dead_route {
+    ..fixed;
+    const CHECK_RETIRED = false;
+    invariants = [State::no_retired_route_published];
+    expect = invariant(State::no_retired_route_published);
+}

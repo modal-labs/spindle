@@ -18,15 +18,22 @@ async def touch_pin(registry, key, *, now, lease=None, release=False):
         if release:
             return  # Releasing an expired request must not resurrect demand.
         record = records[key] = {"last_used": now, "leases": {}}
-    record["last_used"] = now
-    leases = record["leases"] = {
+    leases = {
         k: expiry for k, expiry in record.get("leases", {}).items() if expiry > now
     }
-    if lease is not None:
-        if release:
-            leases.pop(lease, None)
-        else:
+    if release:
+        # Only releasing a still-active lease refreshes the idle window; a late
+        # release for an expired or unknown lease must not resurrect demand.
+        if lease is None or lease not in leases:
+            return
+        leases.pop(lease, None)
+        record["leases"] = leases
+        record["last_used"] = now
+    else:
+        record["last_used"] = now
+        if lease is not None:
             leases[lease] = now + PIN_LEASE_SECONDS
+        record["leases"] = leases
     await registry.put.aio("pin_records", records)
 
 
@@ -43,9 +50,15 @@ async def pin_demand(registry, *, now, routes=None):
         else:
             await registry.pop.aio(key, None)
     await registry.put.aio("pin_records", live)
-    # Repair a route lost during cleanup/RPC races without opening a duplicate app.
+    # Repair a route lost during cleanup/RPC races without opening a duplicate app,
+    # while refusing to re-publish a route already retired by forget_pin_route.
+    retired = await registry.get.aio("pin_retired") or {}
     for key, route in (routes or {}).items():
-        if key in live and not await registry.get.aio(key):
+        if (
+            key in live
+            and route not in retired.get(key, [])
+            and not await registry.get.aio(key)
+        ):
             await registry.put.aio(key, route)
     return live
 
@@ -62,3 +75,8 @@ async def forget_pin_route(registry, key, route):
     # A finishing old app must not remove a replacement's route or fresh demand.
     if await registry.get.aio(key) == route:
         await registry.pop.aio(key, None)
+    retired = await registry.get.aio("pin_retired") or {}
+    entries = [entry for entry in retired.get(key, []) if entry != route]
+    entries.append(route)
+    retired[key] = entries[-8:]
+    await registry.put.aio("pin_retired", retired)
