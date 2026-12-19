@@ -22,6 +22,7 @@ from spindle.control_plane.deployments import DeploymentRoutes, RegistryUnavaila
 from spindle.control_plane.keys import model_key, placement_key, trainer_demand_key
 from spindle.control_plane.queues import RECENT_WINDOW_S, prune_queue_events
 from spindle.control_plane.records import ModelRecord
+from spindle.errors import RequestRejected
 from spindle.inference.sampling import keepalive_transport, openai_task, sample_task
 from spindle.providers.contracts import (
     Parameterization,
@@ -79,7 +80,7 @@ from .lora_pool import (
 from .lora_pool import (
     stop_pool as stop_lora_pool,
 )
-from .sampling import ModalSamplingTaskPlatform
+from .sampling import ModalSamplingTaskPlatform, rejected_sample
 from .sampler_storage import BULLETIN_ROOT, ModalSamplerStorage
 from .usage import USAGE_ROOT, sample_meter, usage_sink, usage_volume
 from .router_image import with_router
@@ -503,20 +504,23 @@ async def _ready_lora_pool(spec: LoraPoolSpec) -> str:
 @modal.concurrent(max_inputs=128, target_inputs=16)
 async def execute_sample(task: dict) -> dict:
     stats: dict = {}
-    with sample_trace(task, stats):
-        pool = await _sampler_pool(task, stats)
-        result = await sample_task(
-            task,
-            pool.gateway,
-            data_parallel_size=pool.data_parallel_size,
-            headers=proxy_auth_headers(),
-            client=_pool_http_client(),
-            context_length=pool.definition.max_context_length,
-            stop_token_ids_only=pool.stop_token_ids_only,
-            router=pool.router,
-            on_wait=pool.on_wait,
-            stats=stats,
-        )
+    try:
+        with sample_trace(task, stats):
+            pool = await _sampler_pool(task, stats)
+            result = await sample_task(
+                task,
+                pool.gateway,
+                data_parallel_size=pool.data_parallel_size,
+                headers=proxy_auth_headers(),
+                client=_pool_http_client(),
+                context_length=pool.definition.max_context_length,
+                stop_token_ids_only=pool.stop_token_ids_only,
+                router=pool.router,
+                on_wait=pool.on_wait,
+                stats=stats,
+            )
+    except RequestRejected as error:
+        return rejected_sample(error)
     _meter_sample(task, stats)
     return result
 

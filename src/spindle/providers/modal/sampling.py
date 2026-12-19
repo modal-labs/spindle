@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable
 import modal
 
 from spindle.control_plane.deployments import RegistryUnavailable
+from spindle.errors import RequestRejected
 
 from ..contracts import (
     SamplingTask,
@@ -21,6 +22,14 @@ SpawnSamplingTask = Callable[[SamplingTask], Awaitable[str]]
 
 def call_key(request_id: str) -> str:
     return f"sampling_call:{request_id}"
+
+
+REJECTED = "sample_rejected"
+
+
+def rejected_sample(error: RequestRejected) -> dict[str, str]:
+    """The result of a request the sampler cannot serve; raising would make Modal retry it."""
+    return {"type": REJECTED, "error": str(error)}
 
 
 class ModalSamplingTaskPlatform:
@@ -70,4 +79,8 @@ class ModalSamplingTaskPlatform:
             return SamplingTaskState(SamplingTaskStatus.PENDING)
         except Exception as exc:  # noqa: BLE001
             return SamplingTaskState(SamplingTaskStatus.FAILED, error=str(exc))
+        if isinstance(result, dict) and result.get("type") == REJECTED:
+            return SamplingTaskState(
+                SamplingTaskStatus.FAILED, error=result["error"], category="user"
+            )
         return SamplingTaskState(SamplingTaskStatus.COMPLETE, result=result)
