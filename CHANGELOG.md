@@ -6,7 +6,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ### Added
 
-- `ergo-lora-256k`: experimental Amazon Ergo LoRA with 256K context on B300. Adapters train attention and the shared expert, and routed experts stay frozen. The BF16 trainer runs on four 8xB300 nodes, and each sampler replica runs on 8xB300 with routed experts quantized to MXFP8 at load.
+- `ergo-lora-256k`: experimental Amazon Ergo LoRA with 256K context on B300. Adapters train attention and the shared expert, and routed experts stay frozen. The BF16 trainer runs on four 8xB300 nodes, and each sampler replica runs on 8xB300 with routed experts quantized to MXFP8 at load. The recipe allows routed-expert capture for trainer replay and sampling mask and probability capture for [score centering](docs/sampler-replay.md).
 
 ## 0.2.0 - 2026-12-18
 

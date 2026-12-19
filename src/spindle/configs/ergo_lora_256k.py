@@ -6,6 +6,10 @@ class Config(BaseConfig):
 
     Adapters train attention and the shared expert. Routed experts stay frozen:
     BF16 on the trainer, quantized to MXFP8 at load on the sampler.
+
+    Sampler passes over the same tokens route some of them to different experts.
+    Clients can ask the sampler to record its routes and have the trainer replay
+    them, and can capture sampling probabilities for score centering.
     """
 
     name = "ergo-lora-256k"
@@ -48,7 +52,15 @@ class Config(BaseConfig):
             "recompute_method": "uniform",
             "recompute_num_layers": 1,
             "distributed_timeout_minutes": 120,
+            "use_rollout_routing_replay": True,
         },
+    }
+    stability_info = {
+        "routed_experts": "allowed",
+        "sampling_mask": "allowed",
+        "sampling_probabilities": "allowed",
+        # This sampler build cannot capture unfiltered sampling, so requests need a bounded top_k.
+        "sampling_probabilities_mode": "support",
     }
     trainer_env = {
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
@@ -82,6 +94,8 @@ class Config(BaseConfig):
         # Only the full-attention layers keep every token of a request.
         "swa_full_tokens_ratio": 0.05,
         "lora_backend": "csgmv",
+        "enable_return_routed_experts": True,
+        "disable_radix_cache": True,
         "chunked_prefill_size": 8192,
         # MXFP8 weights take 138 GiB a GPU; the rest caches about 10M tokens of context.
         "mem_fraction_static": 0.85,
