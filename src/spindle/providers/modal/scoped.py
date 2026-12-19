@@ -52,7 +52,7 @@ from .serve import run_engine_with_backend
 
 def control_image(*extra_packages):
     return (
-        modal.Image.debian_slim(python_version="3.12")
+        modal.Image.debian_slim()
         .apt_install("git")
         .pip_install(
             *CORE_PACKAGES,
@@ -63,6 +63,58 @@ def control_image(*extra_packages):
         )
         .add_local_python_source("spindle")
     )
+
+
+class _ScopedSampler:
+    sidecar = None
+    sglang = None
+    shutdown = None
+
+    @modal.enter()
+    def start(self) -> None:
+        self.shutdown = threading.Event()
+        settings = json.loads(os.environ["SPINDLE_SCOPED_SAMPLER"])
+        registry_name = settings["registry_name"]
+        slot = settings["slot"]
+        run_id = settings["model_id"]
+        if slot is not None:
+            run_id = modal.Dict.from_name(registry_name)[f"slot:{slot}"]
+        self.sglang = start_sglang(
+            settings["model_path"],
+            port=8001,
+            context_length=settings["context_length"],
+            max_loras_per_batch=1,
+            max_loaded_loras=1,
+            max_lora_rank=1,
+            parallel_world_size=settings["parallel_world_size"],
+            enable_lora=False,
+            weight_update_staging="cpu",
+            **settings["sampling"],
+        )
+        wait_http("http://127.0.0.1:8001/health", self.sglang, 1800)
+        self.sidecar = start_fft_sidecar(
+            port=8000,
+            sglang_port=8001,
+            bulletin_root="/bulletin",
+            bulletin_volume=settings["bulletin_volume"],
+            run_id=run_id,
+            pinned_version=settings["version"],
+            scoped_registry=registry_name if slot is not None else None,
+        )
+        self.supervisor = supervise_children(
+            self.sglang,
+            self.sidecar,
+            stop=self.shutdown,
+            on_exit=retire_container,
+        )
+        wait_http("http://127.0.0.1:8000/health", self.sidecar, 1800)
+
+    @modal.exit()
+    def stop(self) -> None:
+        if self.shutdown is not None:
+            self.shutdown.set()
+        terminate(self.sidecar)
+        terminate(self.sglang)
 
 
 def register_sampler(
@@ -80,17 +132,29 @@ def register_sampler(
     proxy_secret,
     name,
 ):
-    model_path = engine.training.hf_checkpoint
+    sampling = asdict(engine.sampling)
+    sampling.pop("target_concurrency")
+    settings = {
+        "model_path": engine.training.hf_checkpoint,
+        "context_length": engine.training.seq_length,
+        "parallel_world_size": gpu_count(engine.sampler_gpu),
+        "sampling": sampling,
+        "bulletin_volume": bulletin.name,
+        "registry_name": registry_name,
+        "slot": slot,
+        "model_id": model_id,
+        "version": version,
+    }
 
     # Latest min is activated only after its model has been assigned.
-    @app.server(
+    return app.server(
         name=name,
-        serialized=True,
+        include_source=False,
         image=image,
         gpu=engine.sampler_gpu,
         cpu=engine.sampler_cpu,
         memory=engine.sampler_memory,
-        env=SGLANG_ENV,
+        env={**SGLANG_ENV, "SPINDLE_SCOPED_SAMPLER": json.dumps(settings)},
         volumes={"/assets": assets, "/bulletin": bulletin},
         min_containers=0,
         max_containers=pool.max_containers,
@@ -99,58 +163,36 @@ def register_sampler(
         startup_timeout=1800,
         exit_grace_period=120,
         port=8000,
+    )(_ScopedSampler)
+
+
+def _run_trainer(instance_id: str) -> None:
+    settings = json.loads(os.environ["SPINDLE_SCOPED_TRAINER"])
+    revision = config["image_id"]
+    run_engine_with_backend(
+        shared_kv(),  # ty: ignore[invalid-argument-type]
+        "spindle.backends.megatron_fft:build_executor",
+        definition_id=settings["name"],
+        revision=revision,
+        instance_id=instance_id,
+        nproc=settings["nproc"],
+        max_models=1,
+        notify_reconciler=False,
+        backend_env={
+            **KERNEL_CACHE_ENV,
+            **settings["backend_env"],
+            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+            "TORCHINDUCTOR_COMPILE_THREADS": "1",
+            "SPINDLE_BACKEND_CONFIG": json.dumps(settings["backend_config"]),
+            "SPINDLE_BASE_MODEL": settings["model"],
+            "SPINDLE_DEFINITION_ID": settings["name"],
+            "SPINDLE_DEFINITION_REVISION": revision,
+            "SPINDLE_CHECKPOINT_VOLUME": settings["checkpoint_volume"],
+            "SPINDLE_BULLETIN_ROOT": "/bulletin",
+            "SPINDLE_BULLETIN_VOLUME": "spindle-snapshot-bulletin",
+            "SPINDLE_SCOPED_REGISTRY": os.environ["SPINDLE_SCOPED_REGISTRY"],
+        },
     )
-    class Sampler:
-        sidecar = None
-        sglang = None
-        shutdown = None
-
-        @modal.enter()
-        def start(self):
-            self.shutdown = threading.Event()
-            run_id = model_id
-            if slot is not None:
-                run_id = modal.Dict.from_name(registry_name)[f"slot:{slot}"]
-            settings = asdict(engine.sampling)
-            settings.pop("target_concurrency")
-            self.sglang = start_sglang(
-                model_path,
-                port=8001,
-                context_length=engine.training.seq_length,
-                max_loras_per_batch=1,
-                max_loaded_loras=1,
-                max_lora_rank=1,
-                parallel_world_size=gpu_count(engine.sampler_gpu),
-                enable_lora=False,
-                weight_update_staging="cpu",
-                **settings,
-            )
-            wait_http("http://127.0.0.1:8001/health", self.sglang, 1800)
-            self.sidecar = start_fft_sidecar(
-                port=8000,
-                sglang_port=8001,
-                bulletin_root="/bulletin",
-                bulletin_volume=bulletin.name,
-                run_id=run_id,
-                pinned_version=version,
-                scoped_registry=registry_name if slot is not None else None,
-            )
-            self.supervisor = supervise_children(
-                self.sglang,
-                self.sidecar,
-                stop=self.shutdown,
-                on_exit=retire_container,
-            )
-            wait_http("http://127.0.0.1:8000/health", self.sidecar, 1800)
-
-        @modal.exit()
-        def stop(self):
-            if self.shutdown is not None:
-                self.shutdown.set()
-            terminate(self.sidecar)
-            terminate(self.sglang)
-
-    return Sampler
 
 
 def build_app(
@@ -205,13 +247,27 @@ def build_app(
         )
         assets.commit()
 
-    @app.function(
+    trainer_settings = {
+        "name": engine.name,
+        "model": engine.model,
+        "nproc": gpu_count(engine.trainer_gpu),
+        "backend_env": engine.backend_env,
+        "backend_config": {
+            "megatron": asdict(engine.training),
+            "checkpoint_dir": "/checkpoints",
+        },
+        "checkpoint_volume": checkpoint_volume_name,
+    }
+    trainer = app.function(
         name="trainer",
         image=trainer_image,
-        serialized=True,
+        include_source=False,
         gpu=engine.trainer_gpu,
         cpu=engine.trainer_cpu,
-        env={"SPINDLE_SCOPED_REGISTRY": registry_name},
+        env={
+            "SPINDLE_SCOPED_REGISTRY": registry_name,
+            "SPINDLE_SCOPED_TRAINER": json.dumps(trainer_settings),
+        },
         memory=engine.trainer_memory,
         timeout=engine.trainer_timeout,
         min_containers=0,
@@ -225,36 +281,7 @@ def build_app(
             KERNEL_CACHE_ROOT: kernel_cache_volume,
         },
         secrets=[*telemetry_secrets, api_secret, proxy_secret],
-    )
-    def trainer(instance_id):
-        backend_config = {
-            "megatron": asdict(engine.training),
-            "checkpoint_dir": "/checkpoints",
-        }
-        run_engine_with_backend(
-            shared_kv(),  # ty: ignore[invalid-argument-type]
-            "spindle.backends.megatron_fft:build_executor",
-            definition_id=engine.name,
-            revision=config["image_id"],
-            instance_id=instance_id,
-            nproc=gpu_count(engine.trainer_gpu),
-            max_models=1,
-            notify_reconciler=False,
-            backend_env={
-                **KERNEL_CACHE_ENV,
-                **engine.backend_env,
-                "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
-                "TORCHINDUCTOR_COMPILE_THREADS": "1",
-                "SPINDLE_BACKEND_CONFIG": json.dumps(backend_config),
-                "SPINDLE_BASE_MODEL": engine.model,
-                "SPINDLE_DEFINITION_ID": engine.name,
-                "SPINDLE_DEFINITION_REVISION": config["image_id"],
-                "SPINDLE_CHECKPOINT_VOLUME": checkpoint_volume_name,
-                "SPINDLE_BULLETIN_ROOT": "/bulletin",
-                "SPINDLE_BULLETIN_VOLUME": "spindle-snapshot-bulletin",
-                "SPINDLE_SCOPED_REGISTRY": registry_name,
-            },
-        )
+    )(_run_trainer)
 
     servers = [
         register_sampler(

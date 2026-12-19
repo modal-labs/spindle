@@ -7,9 +7,9 @@ from rich.console import Console
 from spindle import deploy_wizard
 
 
-def test_bundled_presets_keep_one_config_per_model_mode_and_context():
+def test_bundled_presets_keep_one_config_per_model_mode_context_and_backend() -> None:
     presets = deploy_wizard.bundled_presets()
-    keys = [(p.model, p.mode, p.context) for p in presets]
+    keys = [(p.model, p.mode, p.context, p.backend) for p in presets]
     names = {p.name for p in presets}
     assert len(keys) == len(set(keys))
     assert "qwen35-9b-lora-16k" in names
@@ -28,6 +28,17 @@ def test_pick_uses_the_shortest_context_that_fits():
     assert (
         deploy_wizard.pick(presets, model, "lora", 262_144).name == "qwen35-9b-lora-64k"
     )
+
+
+def test_loom_requires_explicit_selection(monkeypatch: pytest.MonkeyPatch) -> None:
+    presets = [
+        p for p in deploy_wizard.bundled_presets() if p.name != "gpt-oss-20b-lora-32k"
+    ]
+    args = (presets, "openai/gpt-oss-20b", "lora", 32_768)
+    assert deploy_wizard.pick(*args).name == "gpt-oss-20b-lora-64k"
+    monkeypatch.setattr(deploy_wizard, "ask", lambda _: "loom")
+    chosen = deploy_wizard.pick(*args, prompt_backend=True)
+    assert chosen.name == "gpt-oss-20b-lora-32k-loom"
 
 
 def test_models_are_grouped_by_provider_smallest_trainer_first():

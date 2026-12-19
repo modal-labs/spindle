@@ -1,6 +1,6 @@
 # Working with Multi-LoRA
 
-Our multi-tenant Miles backend runs several LoRA adapters on a shared base model. Each Tinker
+Miles and [Loom](loom.md) run several LoRA adapters on a shared base model. Each Tinker
 training client has its own adapter, gradients, and optimizer state. On the inference side, we adapt the [stitch](https://github.com/modal-projects/stitch) protocol to have multi-lora inference replicas. 
 
 This doc assumes you've gone through the [README](README.md) and understand how to deploy the Tinker server and configure Tinker scripts to hit the server via TINKER_BASE_URL and TINKER_API_KEY, as well as the [Spindle design doc](design.md) to understand what terms such as "training engine" and "rollout pool" mean. 
@@ -48,7 +48,7 @@ When multiple clients hit the same training engine, the engine will try and batc
 
 The EngineServer's packing of ready batches scans all clients whose forward_backward requests are queued, and packs work up till a max token budget set by the compute configuration. The current greedily scheduler does not account for fairness across clients, so given large-enough client batches, the scheduler will effectively take one-client per engine forward_backward (which reduces to multi-tenant interleaving), whereas with small batches, we are still able to saturate trainer with packing multiple client batches into a single forward-backward (which is the multi-lora batching benefit). 
 
-Miles then packs the combined batch into microbatches using the deployment's token
+The trainer then packs the combined batch into microbatches using the deployment's token
 budget. Scheduling order depends on the queued operations, so clients can
 experience different wait times (WIP to figure out a better fair scheduler across clients). 
 
@@ -165,14 +165,16 @@ results tabluated:
 
 # Multiple target tokens per position
 
-The Miles backend supports `target_tokens` shaped `[sequence_length]` or
+Miles and Loom support `target_tokens` shaped `[sequence_length]` or
 `[sequence_length, num_choices]` and returns log probabilities with the same
 shape. Loss weights (and RL advantages/sampling log probabilities) must match
 that shape. Dense tensors and the sparse CSR encoding produced by the Tinker
 SDK are supported. The `megatron_lora` and `megatron_fft` backends do not support
 2D targets.
 
-The transformer evaluates each input sequence once. Candidate scoring takes one
+Loom groups documents by candidate count within each microbatch. Each input sequence runs once.
+
+On Miles, candidate scoring takes one
 softmax over the vocabulary per position, including in batches that mix candidate
 counts. Candidate columns are padded for scoring and trimmed back to each datum's
 original shape; vocabulary work does not grow with `num_choices`. Context

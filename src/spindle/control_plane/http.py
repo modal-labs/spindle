@@ -29,6 +29,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from spindle.backends.loom_config import check_lora_request as check_loom_request
 from spindle.backends.miles_config import check_lora_request
 from spindle.engine.api import JSON_OPERATIONS, OperationKind, submit_json_operation
 from spindle.engine.operations import parse_model_spec
@@ -691,8 +692,13 @@ def create_control_plane_app(
             "user_metadata": body.user_metadata,
         }
         # Reject before a trainer starts for a LoRA it would refuse.
-        miles = getattr(selected, "trainer_settings", {}).get("miles")
+        settings = getattr(selected, "trainer_settings", {})
+        miles = settings.get("miles")
         lora = parse_model_spec(spec).lora_config
+        if "loom" in settings and lora is not None:
+            check_loom_request(
+                lora, settings["loom"]["max_lora_rank"], settings["loom"]["preset"]
+            )
         if miles is not None and lora is not None:
             check_lora_request(
                 tuple(miles["target_modules"]),
@@ -796,6 +802,18 @@ def create_control_plane_app(
             )
             if plan is not None:
                 capture_plan = plan.to_wire_dict()
+                if (
+                    backend_name == "loom"
+                    and plan.sampling_probabilities_mode == "top_k"
+                ):
+                    # The pinned samplers return pre-temperature logprobs.
+                    params = request.get("sampling_params") or {}
+                    if params.get("temperature") not in (None, 1.0):
+                        raise ValueError(
+                            "Unfiltered Loom probability capture requires temperature=1. "
+                            "For other temperatures use bounded top_k sampling."
+                        )
+                    capture_plan["use_output_top_logprobs"] = True
         request_id = (
             await control_plane.submit_sample(request, capture_plan=capture_plan)
             if capture_plan is not None

@@ -59,7 +59,7 @@ Each parent's settings and overrides apply before its child's. Constructor field
 
 When several clients share a trainer, it trains all of their queued batches together by default, and each client waits for the whole step to finish. For RL, where clients sample at different times, set `trainer_max_clients_per_batch = 1`. The trainer then runs one client at a time, so each client can go back to sampling as soon as its own step is done.
 
-Checkpoint saves persist in the background on a single checkpoint I/O lane (`checkpoint_persistence_concurrency = 1` by default), keeping peak host memory at one snapshot. On Miles LoRA trainers with enough host RAM for several queued host snapshots, raise `checkpoint_persistence_concurrency` so additional models can capture snapshots and resume GPU training while earlier writes finish in sequence; Megatron full-parameter trainers require `1`.
+Checkpoint saves persist in the background on a single checkpoint I/O lane (`checkpoint_persistence_concurrency = 1` by default), keeping peak host memory at one snapshot. On Miles LoRA trainers with enough host RAM for several queued host snapshots, raise `checkpoint_persistence_concurrency` so additional models can capture snapshots and resume GPU training while earlier writes finish in sequence; Loom and Megatron full-parameter trainers require `1`.
 
 Sampler replicas scale between `inference_min_replicas` and `inference_max_replicas`. Each sampled sequence counts as one request, so `num_samples=4` counts four times. By default another replica starts once every replica holds `sglang_cfg.max_running_requests` requests. Set `inference_target_concurrency` lower to scale out earlier. Idle replicas stop after `inference_scaledown_window_s`, so replicas added in one sampling round stay up for the next.
 
@@ -133,6 +133,37 @@ class Config(Parent):
 
 config = Config()
 ```
+
+### Text-only Qwen3.5 checkpoints
+
+A Qwen3.5 checkpoint saved from `Qwen3_5ForCausalLM` has no vision tower and a flat config whose `model_type` is `qwen3_5_text`. The bundled Qwen3.5 recipes only load the multimodal layout. To train a text-only checkpoint, point `model` at it and use the `miles-v0.2.0-9231c96` and `sglang-v0.5.23-6ce41f3` images:
+
+```python
+from spindle.configs.qwen35_2b_lora_32k import Config as Parent
+
+
+class Config(Parent):
+    name = "my-qwen35-text-lora"
+    model = "my-org/my-qwen35-0.8b-text"
+    trainer_image = "miles-v0.2.0-9231c96"
+    inference_image = "sglang-v0.5.23-6ce41f3"
+    overrides = {
+        **Parent.overrides,
+        "miles_cfg.cli_options.hidden_size": 1024,
+        "miles_cfg.cli_options.ffn_hidden_size": 3584,
+        "miles_cfg.cli_options.vocab_size": 252416,
+        "sglang_cfg.dtype": "bfloat16",
+    }
+
+
+config = Config()
+```
+
+Set the model shape under `miles_cfg.cli_options` to match the checkpoint's `config.json`. `ffn_hidden_size` is its `intermediate_size`. The 2B parent sets 24 layers, 8 attention heads and 2 key-value heads, so override those too if your checkpoint differs. If you added tokens, set `vocab_size` to the checkpoint's `vocab_size`. Otherwise the trainer stops with `the model was built with fewer vocab rows`.
+
+The trainer runs in BF16 even if the checkpoint was saved in FP32. SGLang serves an FP32 checkpoint in FP16 by default, so `sglang_cfg.dtype` keeps the sampler in BF16 to match.
+
+The example trains with native LoRA, like its parent. To use Megatron Bridge instead, also set `"miles_cfg.megatron_to_hf_mode": "bridge"` and `"miles_cfg.lora_type": "lora"`.
 
 ## Image inputs
 
@@ -306,6 +337,7 @@ On a running server, add this as its own config with `spindle add` and pass its 
 | --- | --- |
 | `trainer_*`, `inference_*` | Modal GPU/CPU/memory allocation, scaling, timeouts and Spindle admission limits |
 | `megatron_cfg` | Existing Megatron `EngineModelConfig`; provider, optimizer and distributed options use its native dictionaries |
+| `loom_cfg` | [Loom LoRA](loom.md) rank limit, token budget, head chunk size, expert parallelism and FSDP |
 | `miles_cfg` | Existing `MilesBackendConfig`; `cli_options` supplies additional Miles arguments |
 | `sglang_cfg` | SGLang `ServerArgs` |
 
@@ -325,9 +357,9 @@ Native slots support dense projections, the output head and grouped expert proje
 
 ### Images
 
-`trainer_image` and `inference_image` select the trainer and sampler images. Each takes a built-in name or a `module:attribute` path to a `modal.Image`. The names are listed in [deployment_apps.py](../src/spindle/providers/modal/deployment_apps.py): `miles-v0.1.1-52a7a99`, `miles-v0.1.2-99e1ebe`, `miles-v0.1.2-99e1ebe-glm53`, `miles-v0.1.2-99e1ebe-kpool-glm53`, `miles-v0.2.0-8c5de26`, `miles-v0.2.0-e814245`, `miles-v0.2.0-9e5c16c`, `megatron-2d1fa8d` and `megatron-2d1fa8d-fla06` for trainers, and `sglang-v0.5.21-a3e0e17`, `sglang-v0.5.23-c4182b2`, `sglang-v0.5.23-c4182b2-glm53`, `sglang-v0.5.23-e003cf9`, `sglang-v0.5.23-3db151a`, `sglang-v0.5.23-a1e4ba6`, `sglang-v0.5.23-3bcc277`, `sglang-v0.5.23-bd07e3b`, `sglang-v0.5.23-0c95f1a` and `sglang-v0.5.23-0c95f1a-qwen4` for samplers. A name is the upstream release followed by the short commit of the Spindle fork that the image installs. A suffix such as `-glm53` marks extra model-specific build steps. The Megatron image has no release, so its name has only the Megatron-LM commit. `miles-v0.1.1-52a7a99`, `miles-v0.1.2-99e1ebe`, `miles-v0.1.2-99e1ebe-glm53`, `miles-v0.1.2-99e1ebe-kpool-glm53` and `miles-v0.2.0-8c5de26` support seeded LoRA initialization (`create_lora_training_client(seed=...)`), and `miles-v0.2.0-8c5de26` also adds Beam LoRA support. `miles-v0.1.1-fdd808c`, `miles-v0.1.2-f2f8447` (DeepSeek-V4.1) and `miles-v0.1.2-464efc9-glm53` (GLM-5.3 Flash) are the images Spindle 0.1.7 and earlier trained on. No bundled config uses them, and states saved on them restore on the newer image of the same release. Use a `module:attribute` path for an image you define in your own code.
+`trainer_image` and `inference_image` select the trainer and sampler images. Each takes a built-in name or a `module:attribute` path to a `modal.Image`. The names are listed in [deployment_apps.py](../src/spindle/providers/modal/deployment_apps.py): `loom-v0.2.0`, `miles-v0.1.1-52a7a99`, `miles-v0.1.2-99e1ebe`, `miles-v0.1.2-99e1ebe-glm53`, `miles-v0.1.2-99e1ebe-kpool-glm53`, `miles-v0.2.0-8c5de26`, `miles-v0.2.0-e814245`, `miles-v0.2.0-9e5c16c`, `miles-v0.2.0-9231c96`, `megatron-2d1fa8d` and `megatron-2d1fa8d-fla06` for trainers, and `sglang-v0.5.21-a3e0e17`, `sglang-v0.5.23-c4182b2`, `sglang-v0.5.23-c4182b2-glm53`, `sglang-v0.5.23-e003cf9`, `sglang-v0.5.23-3db151a`, `sglang-v0.5.23-a1e4ba6`, `sglang-v0.5.23-3bcc277`, `sglang-v0.5.23-bd07e3b`, `sglang-v0.5.23-0c95f1a`, `sglang-v0.5.23-0c95f1a-qwen4` and `sglang-v0.5.23-6ce41f3` for samplers. A name is the upstream release followed by the short commit of the Spindle fork that the image installs. A suffix such as `-glm53` marks extra model-specific build steps. The Megatron image has no release, so its name has only the Megatron-LM commit. `miles-v0.1.1-52a7a99`, `miles-v0.1.2-99e1ebe`, `miles-v0.1.2-99e1ebe-glm53`, `miles-v0.1.2-99e1ebe-kpool-glm53` and `miles-v0.2.0-8c5de26` support seeded LoRA initialization (`create_lora_training_client(seed=...)`), and `miles-v0.2.0-8c5de26` also adds Beam LoRA support. `miles-v0.1.1-fdd808c`, `miles-v0.1.2-f2f8447` (DeepSeek-V4.1) and `miles-v0.1.2-464efc9-glm53` (GLM-5.3 Flash) are the images Spindle 0.1.7 and earlier trained on. No bundled config uses them, and states saved on them restore on the newer image of the same release. Use a `module:attribute` path for an image you define in your own code.
 
-Every bundled config sets both images itself rather than inheriting them, so upgrading SGLang or Miles for one config doesn't change any other. If you leave a field empty in your own config, it uses the backend default (`miles-v0.1.1-52a7a99`, `megatron-2d1fa8d` or `sglang-v0.5.23-c4182b2`), and that default can change in a later Spindle release. Set both fields to keep a config on the images it was tested with.
+Every bundled config sets both images itself rather than inheriting them, so upgrading SGLang or Miles for one config doesn't change any other. If you leave a field empty in your own config, it uses the backend default (`miles-v0.1.1-52a7a99`, `megatron-2d1fa8d` or `sglang-v0.5.23-c4182b2`), and that default can change in a later Spindle release. Loom defaults to `loom-v0.2.0` and `sglang-v0.5.23-6ce41f3`. Set both fields to keep a config on the images it was tested with.
 
 #### Changing an image
 
@@ -378,7 +410,7 @@ spindle config validate my_model.py
 spindle deploy my_model.py
 ~~~
 
-Bundled configs deploy by name, e.g. `spindle deploy qwen35-9b-lora-16k gpt-oss-20b-lora-32k`, and `spindle deploy --all` deploys every bundled config. With no arguments in a terminal, `spindle deploy` asks which models to deploy; without a terminal it exits instead of deploying.
+Bundled configs deploy by name, e.g. `spindle deploy qwen35-9b-lora-16k gpt-oss-20b-lora-32k`, and `spindle deploy --all` deploys all bundled configs except the opt-in [Loom recipes](loom.md). With no arguments in a terminal, `spindle deploy` asks which models to deploy; without a terminal it exits instead of deploying.
 
 Validation loads the recipes and checks that they can share one frontend. Backend integration settings are checked when creating a DeploymentConfig at deploy time. Native backend options are checked at engine startup.
 

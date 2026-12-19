@@ -679,10 +679,8 @@ def test_batches_compatible_forward_backward_across_models() -> None:
         # Concurrent submissions alone need not finish decoding at the same time.
         await server.optim_step({"model_id": "model-a", "seq_id": 1, "adam_params": {}})
         await started.wait()
-        await asyncio.gather(
-            forward_backward(server, 2, model_id="model-a"),
-            forward_backward(server, 1, model_id="model-b"),
-        )
+        await forward_backward(server, 2, model_id="model-a")
+        await forward_backward(server, 1, model_id="model-b")
 
         release.set()
         for request_id in ("model-a:2", "model-b:1"):
@@ -1097,10 +1095,8 @@ def test_batches_forward_backward_buffered_during_previous_batch() -> None:
 
         await forward_backward(server, 1, model_id="model-a")
         await first_started.wait()
-        await asyncio.gather(
-            forward_backward(server, 1, model_id="model-b"),
-            forward_backward(server, 1, model_id="model-c"),
-        )
+        await forward_backward(server, 1, model_id="model-b")
+        await forward_backward(server, 1, model_id="model-c")
 
         release_first.set()
         await asyncio.wait_for(second_started.wait(), timeout=1.0)

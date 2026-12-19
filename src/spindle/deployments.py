@@ -18,6 +18,7 @@ from spindle.backends.deployment import (
     resolve_backend_settings,
     resolve_draft_asset_path,
 )
+from spindle.backends.loom_config import loom_revision
 from spindle.configuration import BaseConfig
 from spindle.stability import RecipeStabilityConfig
 
@@ -27,6 +28,14 @@ MIN_EPHEMERAL_DISK_MIB = 524_288
 
 def _jsonable(value):
     return json.loads(json.dumps(value))
+
+
+def _asset_path(recipe: BaseConfig) -> str:
+    repo = recipe.model_weights or recipe.model
+    # A pinned snapshot must not share a directory with recipes tracking the same repo's default branch.
+    if recipe.backend == "loom":
+        return f"/assets/.loom/{repo}/{recipe.weights_revision}"
+    return f"/assets/{repo}"
 
 
 def _validate_recipe(recipe: BaseConfig) -> None:
@@ -95,8 +104,12 @@ class DeploymentConfig(BaseModel):
         return BaseConfig(**value) if isinstance(value, dict) else value
 
     @field_serializer("recipe")
-    def serialize_recipe(self, recipe):
-        return vars(recipe)
+    def serialize_recipe(self, recipe: BaseConfig) -> dict[str, object]:
+        # Registry retries compare the raw recipe with deployments from earlier releases.
+        fields = vars(recipe).copy()
+        if recipe.backend != "loom" and not recipe.loom_cfg:
+            fields.pop("loom_cfg")
+        return fields
 
     @classmethod
     def from_registry(cls, row: object) -> DeploymentConfig:
@@ -112,6 +125,9 @@ class DeploymentConfig(BaseModel):
         """Copy the recipe and attach backend settings."""
         _validate_recipe(recipe)
         pinned = BaseConfig(**_jsonable(vars(recipe)))
+        if pinned.backend == "loom":
+            pinned.weights_revision = loom_revision(pinned)
+            pinned.inference_image = pinned.inference_image or "sglang-v0.5.23-6ce41f3"
         RecipeStabilityConfig.model_validate(pinned.stability_info)
         for field in ("trainer_disk_mib", "inference_disk_mib"):
             disk = getattr(pinned, field)
@@ -132,7 +148,7 @@ class DeploymentConfig(BaseModel):
                 "inference_routing_prefill_tokens_per_second must be positive"
             )
         trainer_settings, inference_settings = resolve_backend_settings(
-            pinned, f"/assets/{pinned.model_weights or pinned.model}"
+            pinned, _asset_path(pinned)
         )
         deployment = cls(
             recipe=pinned,
@@ -194,7 +210,7 @@ class DeploymentConfig(BaseModel):
 
     @property
     def asset_path(self) -> str:
-        return f"/assets/{self.weights_repo}"
+        return _asset_path(self.recipe)
 
     @property
     def draft_asset_path(self) -> str | None:

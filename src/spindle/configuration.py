@@ -91,6 +91,7 @@ class BaseConfig:
     inference_draft_model = ""
     inference_draft_model_revision = ""
 
+    loom_cfg = {}
     miles_cfg = {}
     megatron_cfg = {}
     sglang_cfg = {}
@@ -114,8 +115,17 @@ class BaseConfig:
                     }
                 )
             )
+            if cls is BaseConfig:
+                # Resolve this default after subclasses and overrides choose the backend.
+                values.pop("sampler_persistence_concurrency")
             _apply_overrides(values, vars(cls).get("overrides", {}))
         overrides = kwargs.pop("overrides", {})
         values.update(deepcopy(kwargs))
         _apply_overrides(values, overrides)
+        values.setdefault(
+            "sampler_persistence_concurrency",
+            1
+            if values["backend"] == "loom"
+            else BaseConfig.sampler_persistence_concurrency,
+        )
         self.__dict__.update(values)

@@ -154,6 +154,7 @@ class CapturePlan(BaseModel):
     sampling_mask: bool = False
     sampling_probabilities: bool = False
     sampling_probabilities_mode: SamplingProbabilitiesMode = "support"
+    use_output_top_logprobs: bool = False
     sampling_mask_top_k: int | None = None
     ttl_seconds: int = Field(default=DEFAULT_CAPTURE_TTL_SECONDS, ge=1)
 
@@ -172,6 +173,8 @@ class CapturePlan(BaseModel):
     def to_wire_dict(self) -> dict[str, Any]:
         """Serialize for internal task/sidecar wire payloads, omitting defaults."""
         exclude: set[str] = set()
+        if not self.use_output_top_logprobs:
+            exclude.add("use_output_top_logprobs")
         if self.routed_experts_start_len == 0:
             exclude.add("routed_experts_start_len")
         if self.sampling_probabilities_mode == "support":
