@@ -106,6 +106,75 @@ def backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[LoomBac
             yield trainer
 
 
+def _replica_worker(rank: int, root: Path) -> None:
+    testing = pytest.importorskip("loom._testing")
+    attention = pytest.importorskip("loom.kernels.attention._testing")
+
+    def item(model: str, lengths: tuple[int, ...]) -> ForwardItem:
+        return ForwardItem(
+            model,
+            tuple(
+                Datum(
+                    ModelInput.from_ints(list(range(1, n + 1))),
+                    {"target_tokens": list(range(2, n + 2)), "weights": [1.0] * n},
+                )
+                for n in lengths
+            ),
+        )
+
+    def run(world: int) -> list[float]:
+        torch.manual_seed(17)
+        model = testing.build_test_gpt_oss(num_adapters=2, max_lora_rank=4)
+        config = loom.TrainingConfig(
+            parallelism=loom.Parallelism(num_gpus=world),
+            microbatch_tokens=6,
+            head_chunk_size=2,
+            activation_checkpointing=None,
+        )
+        with closing(
+            LoomBackend(
+                model,
+                config,
+                base_model="tiny",
+                checkpoint_dir=root,
+                command_group=torch.distributed.group.WORLD if world > 1 else None,
+            )
+        ) as backend:
+            backend.accept_model("a", SPEC)
+            backend.accept_model("b", SPEC)
+            scores = []
+            for items in ((item("b", (3,)), item("a", (6, 2, 4))), (item("a", (5,)),)):
+                batch = ForwardBatch(items, "cross_entropy")
+                for output in backend.forward_backward(batch):
+                    for row in output.loss_fn_outputs:
+                        scores.extend(row["logprobs"].data)
+                for update in backend.optim_step(
+                    tuple(i.model_id for i in items), ADAM
+                ):
+                    scores.append(update.metrics["grad_norm:mean"])
+                for output in backend.forward_backward(
+                    replace(batch, forward_only=True)
+                ):
+                    scores.append(output.metrics["loss:sum"])
+            return scores
+
+    with attention.reference_attention():
+        serial = run(1)
+        torch.distributed.init_process_group(
+            "gloo", init_method=(root / "store").as_uri(), rank=rank, world_size=2
+        )
+        try:
+            assert run(2) == pytest.approx(serial, rel=1e-4, abs=1e-5)
+        finally:
+            torch.distributed.destroy_process_group()
+
+
+def test_two_replicas_match_serial_for_mixed_slots_and_idle_rank(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("loom._testing").run_cpu_workers(_replica_worker, tmp_path)
+
+
 def test_policy_update_isolates_slots_and_resumes(
     backend: LoomBackend, tmp_path: Path
 ) -> None:
@@ -285,3 +354,46 @@ def test_universal_peft_checkpoint_restores_across_max_lora_rank(
             assert actual_after.loss_fn_outputs[0]["logprobs"].data == pytest.approx(
                 expected_after.loss_fn_outputs[0]["logprobs"].data
             )
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_flat_qwen35_expanded_vocab(tmp_path: Path, sharded: bool) -> None:
+    transformers = pytest.importorskip("transformers")
+    adapters = pytest.importorskip("loom.adapters")
+    config = transformers.Qwen3_5TextConfig(
+        vocab_size=252416,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=16,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        layer_types=["linear_attention", "full_attention"],
+        tie_word_embeddings=True,
+        rope_parameters={
+            "rope_type": "default",
+            "rope_theta": 10000000,
+            "partial_rotary_factor": 0.25,
+        },
+    )
+    reference = transformers.Qwen3_5ForCausalLM(config)
+    reference.save_pretrained(tmp_path, max_shard_size="10MB" if sharded else "1GB")
+    recipe = load(config_path("qwen35-0-8b-lora-32k-loom"))
+    recipe.model = "example/custom-text"
+    recipe.weights_revision = "a" * 40
+    recipe.loom_cfg.update(preset="qwen3.5-text", max_lora_rank=4)
+    recipe.trainer_max_clients_per_instance = 1
+    spec = LoomBackendConfig.from_recipe(recipe, str(tmp_path))
+    model = _build_model(spec, loom.Parallelism(), torch.device("cpu"))
+    assert model.vocab_size == 252416
+    assert model.lm_head.weight is model.backbone.embed_tokens.weight
+    torch.testing.assert_close(
+        model.lm_head.weight[-1], reference.model.embed_tokens.weight[-1].bfloat16()
+    )
+    adapters.set_adapter_layout(model, (loom.LoRAConfig(4),))
+    assert model.lm_head.lora_B.weight.shape == (252416, 4)
+    assert "model.layers.0.linear_attn.in_proj_qkv.lora_A.weight" in model.state_dict()

@@ -6,10 +6,6 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ### Added
 
-- [Loom](docs/loom.md) adds long-context LoRA recipes for Qwen4, DeepSeek-V4.1-Flash-1214 and Inkling-2-Small.
-- Loom supports score centering and replay losses with sampling masks and probabilities.
-- Loom can publish sampler snapshots in parallel.
-- Loom saves Hugging Face PEFT checkpoints and restores compatible Miles v0.2.0 DCP checkpoints.
 - Add `qwen35-9b-vision-lora-16k`, a Qwen3.5-9B LoRA recipe that trains on prompts with images. Send images as `ImageChunk`s in `ModelInput`, for training and for sampling, or as base64 `image_url` parts in OpenAI chat messages; the vision tower stays frozen. See [Image inputs](docs/deployment-configs.md#image-inputs).
 - Add `qwen38-27b-vision-lora-16k`, the same image support on Qwen3.8-27B.
 
@@ -22,6 +18,22 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 - A sampling request the sampler cannot serve, such as a prompt over the context length or an image it cannot decode, now fails once with category `user`. Before, it ran three times and failed after about 10 seconds with category `server`.
 - On Miles LoRA recipes, a training request the trainer rejects before running it, such as a datum over the context length or with mismatched target lengths, no longer fails other clients' requests that were batched with it.
 - Training usage now counts image positions for an `ImageChunk` sent without `expected_tokens`.
+
+## 0.2.0 - 2026-12-18
+
+This release adds six Loom recipes, parallel sampler exports and support for resuming compatible Miles training runs on Loom.
+
+### Added
+
+- Loom can load [flat Qwen3.5 text checkpoints](docs/deployment-configs.md#text-only-qwen35-checkpoints) with a custom vocabulary when you set `"loom_cfg.preset": "qwen3.5-text"` in `overrides` and pin `weights_revision` to the full Hugging Face commit SHA.
+- The `qwen35-0-8b-lora-32k-loom` recipe trains Qwen3.5 0.8B on two B300s. Each GPU processes whole documents up to 32,768 tokens. The trainer supports eight LoRA adapters and up to eight simultaneous sampler exports across different adapters.
+- [Loom](docs/loom.md) adds Qwen4 recipes at 64K and 256K, DeepSeek-V4.1-Flash-1214 at 128K and 256K, and Inkling-2-Small at 128K. These recipes allow sampling mask and probability capture for [score centering and replay](docs/sampler-replay.md).
+- Loom can restore compatible Miles v0.2.0 distributed checkpoints.
+
+### Changed
+
+- New Loom training checkpoints store the adapter in Hugging Face PEFT format and optimizer state separately. Loom still reads earlier Loom checkpoints.
+- Loom serializes checkpoints and sampler weights in background processes after capture. Set `sampler_persistence_concurrency` to control how many different adapters can publish at once. Wait for each save future before using its output or stopping the trainer.
 
 ## 0.1.17 - 2026-12-18
 

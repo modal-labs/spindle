@@ -29,10 +29,12 @@ from .loom_config import (
     DEEPSEEK,
     DEEPSEEK_ATTENTION,
     DEEPSEEK_SHARED,
+    QWEN_TEXT,
     LoomBackendConfig,
     check_lora_request,
 )
 from .loom_publication import LoomSnapshots
+from .loom_qwen_text import build_qwen_text
 from .loom_replay import bind_replay_forward
 
 
@@ -62,8 +64,13 @@ class LoomBackend(Backend):
         uses_shared_outer_expert_loras: bool | None = None,
         sampler_persistence_concurrency: int = 1,
     ) -> None:
-        if config.parallelism.dp != 1:
-            raise ValueError("Loom requires one context-parallel group")
+        self.replica_group = None
+        if config.parallelism.dp > 1:
+            if command_group is None or command_group.size() != config.parallelism.dp:
+                raise ValueError(
+                    "Loom replicas require one command group spanning all GPUs"
+                )
+            self.replica_group = command_group
         self.base_model = base_model
         self.preset = preset
         budget = config.microbatch_tokens
@@ -152,7 +159,9 @@ class LoomBackend(Backend):
             self.max_context_length,
         )
         with self._mutation("batch"):
-            outputs = loom_batch.execute(self.trainer, batch, prepared, config)
+            outputs = loom_batch.execute(
+                self.trainer, batch, prepared, config, self.replica_group
+            )
         if not batch.forward_only:
             for item in batch.items:
                 self.adapters[item.model_id].pending = True
@@ -281,6 +290,16 @@ class LoomBackend(Backend):
 def _build_model(
     spec: LoomBackendConfig, layout: loom.Parallelism, device: torch.device
 ) -> Model:
+    if spec.preset == QWEN_TEXT:
+        text_model = build_qwen_text(
+            Path(spec.hf_checkpoint), device, spec.max_context_length
+        )
+        text_model.attach_adapters(
+            (loom.LoRAConfig(spec.max_lora_rank),) * spec.num_adapters
+        )
+        text_model.max_lora_rank = spec.max_lora_rank
+        set_adapter_layout(text_model, (None,) * spec.num_adapters)
+        return text_model.train()
     if spec.preset == DEEPSEEK:
         # Loom's default attachment also trains routed experts and wo_a, which the sampler cannot load.
         model = build_deepseek(
@@ -324,7 +343,7 @@ def build_executor() -> DistributedExecutor:
         resources.callback(dist.destroy_process_group)
         world_size = dist.get_world_size()
         layout = loom.Parallelism(
-            num_gpus=world_size, cp=spec.cp, ep=spec.ep, fsdp=spec.fsdp
+            num_gpus=spec.dp * spec.cp, cp=spec.cp, ep=spec.ep, fsdp=spec.fsdp
         )
         layout.validate_runtime(world_size)
         config = loom.TrainingConfig(
