@@ -137,10 +137,6 @@ def _datum_row(
             raise ValueError(
                 f"datum {datum_index}: {loss_fn} requires one target per position"
             )
-        if "weights" not in row:
-            row["weights"] = (
-                (row["sampling_logprobs"] != 0) | (row["advantages"] != 0)
-            ).astype(np.float32)
         validate_support(
             inputs,
             targets,

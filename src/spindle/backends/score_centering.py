@@ -1,4 +1,4 @@
-"""Exact score centering on the sampler's recorded (ragged) support.
+"""Shared score centering on exact or partial sampler support.
 
 The correction is E_q[w grad(log p)], including when the sampled token's
 importance weight is zero. See arXiv:2609.20807, equation 11. Both w and q*w
@@ -211,6 +211,38 @@ class _SumVocabShards(torch.autograd.Function):
         return grad, None
 
 
+def support_indices(
+    offsets: torch.Tensor, positions: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    starts = offsets[positions]
+    lengths = offsets[positions + 1] - starts
+    rows = torch.repeat_interleave(
+        torch.arange(len(positions), device=positions.device), lengths
+    )
+    local_offsets = lengths.cumsum(0) - lengths
+    cols = torch.arange(rows.numel(), device=positions.device) - local_offsets[rows]
+    return rows, cols, starts[rows] + cols, lengths
+
+
+def replay_diagnostics(
+    log_ratio: torch.Tensor,
+    name: str,
+    config: Mapping[str, float],
+    weight: torch.Tensor | None = None,
+) -> dict[str, torch.Tensor]:
+    if name == "score_centered_tis":
+        return {
+            "tis_clipped_fraction": (
+                log_ratio > math.log(config.get("tis_clip", 2.0))
+            ).float()
+        }
+    if weight is None or name != "score_centered_mis":
+        weight = mis_weights(
+            log_ratio, config.get("mis_low", 0.2), config.get("mis_high", 5.0)
+        )
+    return {"mis_masked_fraction": (weight == 0).float()}
+
+
 def replay_logprobs(logits, batch, *, tp_rank=0, tp_size=1, tp_group=None):
     """Return target logprobs and E_q[w log p] with detached q*w.
 
@@ -221,14 +253,7 @@ def replay_logprobs(logits, batch, *, tp_rank=0, tp_size=1, tp_group=None):
     logits = logits.reshape(-1, logits.shape[-1])
     positions = batch["token_indices"].to(logits.device)
     offsets = batch["sampling_mask_offsets"].to(logits.device)
-    starts = offsets[positions]
-    lengths = offsets[positions + 1] - starts
-    rows = torch.repeat_interleave(
-        torch.arange(len(positions), device=logits.device), lengths
-    )
-    local_offsets = lengths.cumsum(0) - lengths
-    flat = torch.arange(rows.numel(), device=logits.device)
-    source = starts[rows] + flat - local_offsets[rows]
+    rows, _, source, _ = support_indices(offsets, positions)
     ids = batch["sampling_mask_ids"].to(logits.device)[source]
     vocab_start = tp_rank * logits.shape[-1]
     local_ids = ids - vocab_start
@@ -286,16 +311,7 @@ def replay_logprobs(logits, batch, *, tp_rank=0, tp_size=1, tp_group=None):
             0, rows, coeff * torch.where(coeff != 0, logp, 0.0)
         )
     log_ratio = sampled.detach() - batch["sampling_logprobs"].reshape(-1)
-    if batch["loss_name"] == "score_centered_tis":
-        clip = batch["loss_config"].get("tis_clip", 2.0)
-        diagnostics["tis_clipped_fraction"] = (log_ratio > math.log(clip)).float()
-    else:
-        diagnostics["mis_masked_fraction"] = (
-            mis_weights(
-                log_ratio,
-                batch["loss_config"].get("mis_low", 0.2),
-                batch["loss_config"].get("mis_high", 5.0),
-            )
-            == 0
-        ).float()
+    diagnostics.update(
+        replay_diagnostics(log_ratio, batch["loss_name"], batch["loss_config"])
+    )
     return sampled, correction, diagnostics

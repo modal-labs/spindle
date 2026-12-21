@@ -24,7 +24,6 @@ from .lora_data import (
     build_outputs,
     datum_row,
     prepare_rows,
-    shaped_values,
 )
 from .losses import loss_config, policy_terms
 from .score_centering import REPLAY_LOSSES, is_head_tail, validate_support
@@ -92,7 +91,7 @@ def prepare(
     def convert(datum: Datum, index: int) -> dict[str, Any]:
         if not is_replay and REPLAY_FIELDS.intersection(datum.loss_fn_inputs):
             raise ValueError("replay inputs require a replay loss")
-        row = datum_row(datum, batch.loss_fn, index)
+        row = datum_row(datum, batch.loss_fn, index, weighted_rl=True)
         if row["target_len"] > max_length:
             raise ValueError(f"datum {index} exceeds the {max_length} token limit")
         ids, targets = row["tokens"], row["target_tokens"]
@@ -102,17 +101,6 @@ def prepare(
             targets >= vocab_size
         ).any():
             raise ValueError(f"datum {index}: target outside the vocabulary")
-        if "weights" not in row:
-            weights = datum.loss_fn_inputs.get("weights")
-            row["weights"] = (
-                shaped_values(
-                    weights, list(targets.shape), np.float32, index, "weights"
-                )
-                if weights is not None
-                else (
-                    (row["sampling_logprobs"] != 0) | (row["advantages"] != 0)
-                ).astype(np.float32)
-            )
         row["weights"][targets == loom.IGNORE_INDEX] = 0
         for key in ("weights", "advantages", "sampling_logprobs"):
             if key in row and not np.isfinite(row[key]).all():

@@ -16,6 +16,8 @@ from .score_centering import (
     mis_weights,
     policy_objective,
     replay_logprobs,
+    replay_diagnostics,
+    support_indices,
 )
 
 _ENTROPY_SUBCHUNK_ROWS = 512
@@ -92,18 +94,11 @@ def _head_tail_replay_chunk(
     assert support.logprobs is not None
     logits = chunk.logits
     num_tokens = logits.size(0)
-    starts = support.offsets[positions]
-    lengths = support.offsets[positions + 1] - starts
-    rows = torch.repeat_interleave(
-        torch.arange(num_tokens, device=logits.device), lengths
-    )
+    rows, cols, source, lengths = support_indices(support.offsets, positions)
     width = max(int(lengths.max().item()), 1)
     head_ids = support.ids.new_full((num_tokens, width), IGNORE_INDEX)
     head_logq = support.logprobs.new_zeros((num_tokens, width))
     if rows.numel():
-        local_offsets = lengths.cumsum(0) - lengths
-        cols = torch.arange(rows.numel(), device=logits.device) - local_offsets[rows]
-        source = starts[rows] + cols
         head_ids[rows, cols] = support.ids[source]
         head_logq[rows, cols] = support.logprobs[source]
 
@@ -180,20 +175,7 @@ def _head_tail_replay_chunk(
             "sc_rollout_head_mass": q_mass,
             "sc_tail_ratio": rho,
         }
-        if loss_fn == "score_centered_tis":
-            tis_clip = float(loss_config.get("tis_clip", 2.0))
-            diagnostics["tis_clipped_fraction"] = (
-                raw_log_ratio > math.log(tis_clip)
-            ).float()
-        elif loss_fn == "score_centered_mis":
-            diagnostics["mis_masked_fraction"] = (weight == 0).float()
-        else:
-            diagnostics["mis_masked_fraction"] = (
-                mis_weights(
-                    raw_log_ratio,
-                    float(loss_config.get("mis_low", 0.2)),
-                    float(loss_config.get("mis_high", 5.0)),
-                )
-                == 0
-            ).float()
+        diagnostics.update(
+            replay_diagnostics(raw_log_ratio, loss_fn, loss_config, weight)
+        )
     return sampled, token_losses, diagnostics
