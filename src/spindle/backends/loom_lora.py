@@ -28,14 +28,13 @@ from .contract import Backend, ForwardBatch, ModelSpec, SamplerPublication
 from .loom_config import (
     DEEPSEEK,
     DEEPSEEK_ATTENTION,
-    DEEPSEEK_SHARED,
+    INKLING,
     QWEN_TEXT,
     LoomBackendConfig,
     check_lora_request,
 )
 from .loom_publication import LoomSnapshots
 from .loom_qwen_text import build_qwen_text
-from .loom_replay import bind_replay_forward
 
 
 @dataclass
@@ -60,7 +59,6 @@ class LoomBackend(Backend):
         preset: str | None = None,
         hf_checkpoint: str | None = None,
         topology: Mapping[str, int] | None = None,
-        peft_target_modules: tuple[str, ...] = (),
         uses_shared_outer_expert_loras: bool | None = None,
         sampler_persistence_concurrency: int = 1,
     ) -> None:
@@ -90,11 +88,8 @@ class LoomBackend(Backend):
         model.base_model_revision = revision
         with ExitStack() as stack:
             self.trainer = stack.enter_context(
-                loom.Trainer[loom_batch.Pack](
-                    model, config, forward_fn=loom_batch.score, loss_reduction="sum"
-                )
+                loom.Trainer(model, config, loss_reduction=loom.LossReduction.SUM)
             )
-            bind_replay_forward(self.trainer.model)
             self.snapshots = LoomSnapshots(
                 self.trainer,
                 checkpoint_dir=checkpoint_dir,
@@ -104,7 +99,6 @@ class LoomBackend(Backend):
                 preset=preset,
                 hf_checkpoint=hf_checkpoint,
                 topology=topology,
-                peft_target_modules=peft_target_modules,
                 uses_shared_outer_expert_loras=uses_shared_outer_expert_loras,
                 sampler_persistence_concurrency=sampler_persistence_concurrency,
             )
@@ -205,12 +199,13 @@ class LoomBackend(Backend):
                 self.failed = True
                 raise BackendFailed(f"Loom optimizer failed: {exc}") from exc
             adapter.pending = False
-            adapter.step += 1
+            updated = adapter.slot in metrics.updated_slots
+            adapter.step += int(updated)
             results.append(
                 OptimStepResponse(
                     metrics={
                         "grad_norm:mean": metrics.grad_norm,
-                        "update_successful:mean": 1.0,
+                        "update_successful:mean": float(updated),
                     }
                 )
             )
@@ -269,7 +264,6 @@ class LoomBackend(Backend):
             capture_id,
             requested_version,
             slot=adapter.slot,
-            rank=adapter.config.rank,
             optimizer_step=adapter.step,
         )
 
@@ -290,46 +284,46 @@ class LoomBackend(Backend):
 def _build_model(
     spec: LoomBackendConfig, layout: loom.Parallelism, device: torch.device
 ) -> Model:
+    maximum = loom.LoRAConfig(
+        rank=spec.max_lora_rank,
+        train_mlp=spec.preset != INKLING,
+        train_unembed=spec.preset != DEEPSEEK,
+        attn_targets=DEEPSEEK_ATTENTION if spec.preset == DEEPSEEK else None,
+    )
+    directory = Path(spec.hf_checkpoint)
+    model: Model
     if spec.preset == QWEN_TEXT:
-        text_model = build_qwen_text(
-            Path(spec.hf_checkpoint), device, spec.max_context_length
-        )
-        text_model.attach_adapters(
-            (loom.LoRAConfig(spec.max_lora_rank),) * spec.num_adapters
-        )
-        text_model.max_lora_rank = spec.max_lora_rank
-        set_adapter_layout(text_model, (None,) * spec.num_adapters)
-        return text_model.train()
-    if spec.preset == DEEPSEEK:
-        # Loom's default attachment also trains routed experts and wo_a, which the sampler cannot load.
+        model = build_qwen_text(directory, device, spec.max_context_length)
+    elif spec.preset == DEEPSEEK:
+        # The sampler supports shared experts only, so skip Loom's routed expert banks.
         model = build_deepseek(
             DEEPSEEK_PRESETS[spec.preset],
             device,
             torch.bfloat16,
             "pretrained",
             layout,
-            directory=Path(spec.hf_checkpoint),
+            directory=directory,
         )
-        model.lora_attention_targets = DEEPSEEK_ATTENTION
-        model.lora_mlp_targets = DEEPSEEK_SHARED
-        adapter = loom.LoRAConfig(spec.max_lora_rank, train_unembed=False)
-        attach_configured_lora(model, (adapter,) * spec.num_adapters)
-        model.max_lora_rank = spec.max_lora_rank
-        set_adapter_layout(model, (None,) * spec.num_adapters)
-        return model.train()
-    model = build_model(
-        spec.preset,
-        device=device,
-        weights="pretrained",
-        directory=spec.hf_checkpoint,
-        max_lora_rank=spec.max_lora_rank,
-        num_adapters=spec.num_adapters,
-        parallelism=layout,
-        expert_weights=spec.expert_weights,
-    )
-    if not isinstance(model, Model):
-        raise TypeError("Loom presets must return a Model")
-    return model
+    else:
+        preset = build_model(
+            spec.preset,
+            device=device,
+            weights="pretrained",
+            directory=directory,
+            max_lora_config=maximum,
+            num_adapters=spec.num_adapters,
+            parallelism=layout,
+            expert_weights=spec.expert_weights,
+        )
+        if not isinstance(preset, Model):
+            raise TypeError("Loom presets must return a Model")
+        return preset
+
+    attach_configured_lora(model, (maximum,) * spec.num_adapters)
+    model.max_lora_config = maximum
+    model.max_lora_rank = maximum.rank
+    set_adapter_layout(model, (None,) * spec.num_adapters)
+    return model.train()
 
 
 def build_executor() -> DistributedExecutor:
@@ -377,7 +371,6 @@ def build_executor() -> DistributedExecutor:
                 "pipeline_model_parallel_size": 1,
                 "fsdp_size": spec.fsdp,
             },
-            peft_target_modules=spec.peft_target_modules,
             uses_shared_outer_expert_loras=spec.uses_shared_outer_expert_loras,
             sampler_persistence_concurrency=sampler_concurrency,
         )

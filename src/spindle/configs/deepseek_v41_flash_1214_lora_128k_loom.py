@@ -3,7 +3,7 @@ from spindle.configs._loom_lora import LargeMoeLoom
 
 class Config(LargeMoeLoom):
     name = "deepseek-v41-flash-1214-lora-128k-loom"
-    trainer_image = "loom-v0.2.0"
+    trainer_image = "loom-v0.3.0"
     inference_image = "sglang-v0.5.23-8426953"
     model = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
     trainer_gpus_per_node = 4

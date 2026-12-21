@@ -1,4 +1,4 @@
-"""Resolve Loom 0.2.0 presets without importing GPU dependencies on the client."""
+"""Resolve Loom presets without importing GPU dependencies on the client."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ QWEN_TEXT = "qwen3.5-text"
 DEEPSEEK = "deepseek-v4.1-flash-1214"
 INKLING = "inkling-2-small"
 INKLING_REPO = "thinkingmachines/Inkling-2-Small"
-DEEPSEEK_ATTENTION = ("attn.wq_a", "attn.wkv", "attn.wq_b", "attn.wo_b")
+DEEPSEEK_ATTENTION = ("wq_a", "wkv", "wq_b", "wo_b")
 DEEPSEEK_SHARED = tuple(f"ffn.shared_experts.w{i}" for i in (1, 2, 3))
 
 
@@ -220,7 +220,7 @@ class LoomBackendConfig(BaseModel):
     @property
     def peft_target_modules(self) -> tuple[str, ...]:
         if self.preset == DEEPSEEK:
-            return (*DEEPSEEK_ATTENTION, *DEEPSEEK_SHARED)
+            return (*(f"attn.{name}" for name in DEEPSEEK_ATTENTION), *DEEPSEEK_SHARED)
         if self.preset == INKLING:
             return tuple(
                 inkling_sampler_target(name)

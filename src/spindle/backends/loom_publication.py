@@ -13,50 +13,36 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import suppress
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import TYPE_CHECKING, Any
 
 import modal
 import torch
 import torch.distributed as dist
 from tinker import LoraConfig
-from torch import nn
 
 from spindle.control_plane.service import path_component
+from spindle.errors import BackendFailed
 from spindle.providers.modal.checkpoint_storage import RETIRING_PREFIX, STAGING_PREFIX
 
 from .contract import SamplerPublication
 from .loom_hf_checkpoint import (
     HF_CHECKPOINT_FORMAT,
-    LEGACY_LOOM_FORMAT,
-    load_universal_checkpoint,
-    stage_hf_peft_snapshot,
+    HF_WEIGHTS_FILENAME,
+    read_checkpoint,
+    write_checkpoint,
 )
 from .loom_sampler_publisher import (
     CapturedLoomSamplerSnapshot,
     SubprocessSamplerPublisher,
-    capture_sampler_snapshot,
-    gdn_dims,
-    slot_named_tensors,
 )
+
+if TYPE_CHECKING:
+    from loom import LoRASnapshot, Trainer
+
 
 SUPPORTED_CHECKPOINT_FORMATS = frozenset(
-    {HF_CHECKPOINT_FORMAT, LEGACY_LOOM_FORMAT, "miles_adapter_state"}
+    {HF_CHECKPOINT_FORMAT, "hf_peft_lora_v1", "miles_adapter_state"}
 )
-
-
-class _AdapterIO(Protocol):
-    model: nn.Module
-
-    @property
-    def optimizer(self) -> torch.optim.Optimizer: ...
-
-    def save_adapter(
-        self, directory: Path, /, *, slot: int, optimizer_state: bool
-    ) -> None: ...
-
-    def load_adapter(
-        self, directory: str, /, *, slot: int, optimizer_state: bool
-    ) -> None: ...
 
 
 def base_weights_digest(hf_checkpoint: str | Path | None) -> str | None:
@@ -93,7 +79,7 @@ def _refresh_checkpoint(root: Path, target: Path, volume: modal.Volume | None) -
 
 
 def _install_checkpoint(
-    source: Path | Callable[[Path], None],
+    write: Callable[[Path], None],
     target: Path,
     backup: Path,
     overwrite: bool,
@@ -102,10 +88,7 @@ def _install_checkpoint(
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target.parent, prefix=STAGING_PREFIX) as tmp:
         staged = Path(tmp) / "checkpoint"
-        if callable(source):
-            source(staged)
-        else:
-            shutil.copytree(source, staged)
+        write(staged)
         if target.exists():
             if not overwrite:
                 raise FileExistsError(f"checkpoint already exists: {target}")
@@ -148,6 +131,8 @@ def validate_checkpoint_metadata(
     saved_format = metadata.get("checkpoint_format")
     if saved_format is not None and saved_format not in SUPPORTED_CHECKPOINT_FORMATS:
         raise ValueError(f"checkpoint format {saved_format!r} is not supported by Loom")
+    if saved_format == "hf_peft_lora_v1" and restore_optimizer:
+        raise ValueError("Loom 0.2.0 checkpoints support weights-only restore")
     if metadata.get("base_model") != base_model:
         raise ValueError("checkpoint base model does not match the deployment")
     saved_weights_rev = metadata.get("weights_revision")
@@ -221,7 +206,7 @@ def validate_checkpoint_metadata(
 class LoomSnapshots:
     def __init__(
         self,
-        trainer: _AdapterIO,
+        trainer: Trainer,
         *,
         checkpoint_dir: Path,
         base_model: str,
@@ -230,7 +215,6 @@ class LoomSnapshots:
         preset: str | None = None,
         hf_checkpoint: str | None = None,
         topology: Mapping[str, int] | None = None,
-        peft_target_modules: tuple[str, ...] = (),
         uses_shared_outer_expert_loras: bool | None = None,
         sampler_persistence_concurrency: int = 1,
     ) -> None:
@@ -243,12 +227,10 @@ class LoomSnapshots:
         self.group = command_group
         self.writer = self.group is None or dist.get_rank(self.group) == 0
         self.volume = _volume("SPINDLE_CHECKPOINT_VOLUME") if self.writer else None
-        self.bulletin_volume_name = os.environ.get("SPINDLE_BULLETIN_VOLUME", "")
         bulletin_volume = _volume("SPINDLE_BULLETIN_VOLUME")
         self.loom_revision = os.environ.get("SPINDLE_SOURCE_LOOM") or None
         self.base_weights_digest = base_weights_digest(hf_checkpoint)
         self.topology = dict(topology) if topology is not None else {}
-        self.peft_target_modules = tuple(peft_target_modules)
         self.uses_shared_outer_expert_loras = uses_shared_outer_expert_loras
         self._capture_lock = threading.Lock()
         self.checkpoints: dict[str, tuple[Callable[[Path], None], Path]] = {}
@@ -267,15 +249,26 @@ class LoomSnapshots:
         """Agree on the path or failure before any rank enters a Loom collective."""
         if self.group is None:
             return prepare()
-        result: list[object] = [None]
+        result: list[tuple[T] | None] = [None]
         try:
             if self.writer:
-                result[0] = prepare()
+                result[0] = (prepare(),)
         finally:
             dist.broadcast_object_list(result, src=0, group=self.group)
         if result[0] is None:
             raise RuntimeError("rank zero failed to prepare the Loom snapshot")
-        return cast(T, result[0])
+        return result[0][0]
+
+    def _capture(
+        self, capture_id: str, slot: int, *, optimizer_state: bool = False
+    ) -> LoRASnapshot | None:
+        def check_unique() -> None:
+            with self._capture_lock:
+                if capture_id in self.checkpoints or capture_id in self.samplers:
+                    raise ValueError(f"snapshot already exists: {capture_id}")
+
+        self._on_writer(check_unique)
+        return self.trainer.capture_adapter(slot=slot, optimizer_state=optimizer_state)
 
     def capture_checkpoint(
         self,
@@ -294,13 +287,9 @@ class LoomSnapshots:
             / path_component(model_id, "model ID")
         )
 
-        def check_unique() -> bool:
-            with self._capture_lock:
-                if snapshot_id in self.checkpoints or snapshot_id in self.samplers:
-                    raise ValueError(f"snapshot already exists: {snapshot_id}")
-            return True
-
-        self._on_writer(check_unique)
+        snapshot = self._capture(snapshot_id, slot, optimizer_state=include_optimizer)
+        if snapshot is None:
+            return
 
         metadata: dict[str, Any] = {
             "schema_version": 1,
@@ -320,7 +309,6 @@ class LoomSnapshots:
                 "train_attn": lora_config.train_attn,
                 "train_mlp": lora_config.train_mlp,
                 "train_unembed": lora_config.train_unembed,
-                "target_modules": list(self.peft_target_modules),
                 "experts_shared_outer_loras": self.uses_shared_outer_expert_loras,
             },
             "optimizer_step": optimizer_step,
@@ -330,26 +318,11 @@ class LoomSnapshots:
         if self.base_weights_digest is not None:
             metadata["base_weights_digest"] = self.base_weights_digest
 
-        qk_dim, v_dim = gdn_dims(self.trainer.model)
-        write_peft = stage_hf_peft_snapshot(
-            self.trainer.model,
-            self.trainer.optimizer if include_optimizer else None,
-            named_params=slot_named_tensors(self.trainer.model, slot, active_only=True),
-            base_model=self.base_model,
-            rank=lora_config.rank,
-            qk_dim=qk_dim,
-            v_dim=v_dim,
-        )
-        if not self.writer or write_peft is None:
-            return
-
         def write_all(staged: Path) -> None:
             assert self._checkpoint_pool is not None
-            self._checkpoint_pool.submit(write_peft, staged).result()
-            (staged / "metadata.json").write_text(
-                json.dumps(metadata, sort_keys=True, indent=2) + "\n",
-                encoding="utf-8",
-            )
+            self._checkpoint_pool.submit(
+                write_checkpoint, staged, snapshot, metadata
+            ).result()
 
         with self._capture_lock:
             self.checkpoints[snapshot_id] = (write_all, target)
@@ -367,6 +340,21 @@ class LoomSnapshots:
         _install_checkpoint(write_all, target, backup, overwrite, self.volume)
         return str(target)
 
+    def _slot_layout(
+        self, slot: int, *, optimizer_state: bool
+    ) -> tuple[dict[str, Any], dict[str, torch.Size]]:
+        # Derive the layout from the destination slot so files cannot switch its targets.
+        template = self.trainer.capture_adapter(
+            slot=slot, optimizer_state=optimizer_state
+        )
+
+        def layout() -> tuple[dict[str, Any], dict[str, torch.Size]]:
+            assert template is not None
+            tensors = template.weights | (template.optimizer_state or {})
+            return template.config, {k: v.shape for k, v in tensors.items()}
+
+        return self._on_writer(layout)
+
     def load_checkpoint(
         self,
         uri: str,
@@ -375,8 +363,12 @@ class LoomSnapshots:
         lora_config: LoraConfig,
         restore_optimizer: bool = False,
     ) -> int:
+        # Loom is only installed on the trainer image.
+        from loom import LoRASnapshot
+
+        path = Path(uri)
+
         def prepare_load() -> tuple[bool, int | None]:
-            path = Path(uri)
             _refresh_checkpoint(self.checkpoint_dir, path, self.volume)
             meta_file = path / "metadata.json"
             step = None
@@ -399,30 +391,51 @@ class LoomSnapshots:
                 raise ValueError(
                     "restoring optimizer state requires checkpoint metadata.json"
                 )
-            is_legacy_native = (path / "loom_adapter.safetensors").is_file()
-            return is_legacy_native, step
+            return not (path / HF_WEIGHTS_FILENAME).is_file(), step
 
         # All ranks share one mount. A second reload can hide files during another rank's read.
-        is_legacy_native, meta_step = self._on_writer(prepare_load)
-        if is_legacy_native:
-            self.trainer.load_adapter(uri, slot=slot, optimizer_state=restore_optimizer)
-            return meta_step or 0
+        miles, expected_step = self._on_writer(prepare_load)
 
-        restored_step = load_universal_checkpoint(
-            self.trainer.model,
-            self.trainer.optimizer,
-            named_params=slot_named_tensors(self.trainer.model, slot, active_only=True),
-            path=Path(uri),
-            slot=slot,
-            rank=lora_config.rank,
-            train_attn=lora_config.train_attn,
-            train_mlp=lora_config.train_mlp,
-            train_unembed=lora_config.train_unembed,
-            restore_optimizer=restore_optimizer,
-            command_group=self.group,
-            expected_step=meta_step,
+        config, shapes = self._slot_layout(
+            slot, optimizer_state=miles and restore_optimizer
         )
-        return restored_step if restore_optimizer else 0
+        snapshot = None
+        try:
+            weights, state, step = read_checkpoint(
+                path,
+                shapes,
+                rank=lora_config.rank,
+                restore_optimizer=restore_optimizer,
+                miles=miles,
+            )
+            if (
+                restore_optimizer
+                and expected_step is not None
+                and expected_step != step
+            ):
+                raise ValueError(
+                    f"Optimizer step {step} does not match checkpoint metadata ({expected_step})"
+                )
+            snapshot = LoRASnapshot(config, weights, state)
+        finally:
+            # No rank can enter Loom's collective restore if another failed to read its files.
+            if self.group is not None:
+                ready = torch.tensor(int(snapshot is not None))
+                dist.all_reduce(ready, op=dist.ReduceOp.MIN, group=self.group)
+                if snapshot is not None and not ready.item():
+                    raise ValueError(
+                        "Another rank failed to read the adapter checkpoint"
+                    )
+
+        try:
+            self.trainer.restore_adapter(snapshot, slot=slot)
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise BackendFailed(
+                f"Loom failed to restore adapter slot {slot}: {exc}"
+            ) from exc
+        return step if restore_optimizer else 0
 
     def capture_sampler_snapshot(
         self,
@@ -431,29 +444,20 @@ class LoomSnapshots:
         requested_version: int,
         *,
         slot: int,
-        rank: int,
         optimizer_step: int,
     ) -> SamplerPublication:
-        def check_unique() -> bool:
+        snapshot = self._capture(capture_id, slot)
+        if snapshot is not None:
+            capture = CapturedLoomSamplerSnapshot(
+                model_id=model_id,
+                base_model=self.base_model,
+                rank=snapshot.config["r"],
+                publish_version=requested_version,
+                bulletin_root=os.environ["SPINDLE_BULLETIN_ROOT"],
+                weights=snapshot.weights,
+            )
             with self._capture_lock:
-                if capture_id in self.checkpoints or capture_id in self.samplers:
-                    raise ValueError(f"snapshot already exists: {capture_id}")
-            return True
-
-        self._on_writer(check_unique)
-        snapshot = capture_sampler_snapshot(
-            self.trainer.model,
-            base_model=self.base_model,
-            slot=slot,
-            model_id=model_id,
-            publish_version=requested_version,
-            rank=rank,
-            bulletin_root=os.environ["SPINDLE_BULLETIN_ROOT"],
-            bulletin_volume=self.bulletin_volume_name,
-        )
-        if self.writer and snapshot.writer:
-            with self._capture_lock:
-                self.samplers[capture_id] = snapshot
+                self.samplers[capture_id] = capture
         return SamplerPublication(requested_version, self.base_model, optimizer_step)
 
     def publish_sampler_snapshot(self, capture_id: str) -> None:

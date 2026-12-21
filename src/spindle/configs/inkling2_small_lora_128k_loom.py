@@ -3,7 +3,7 @@ from spindle.configs._loom_lora import LargeMoeLoom
 
 class Config(LargeMoeLoom):
     name = "inkling2-small-lora-128k-loom"
-    trainer_image = "loom-v0.2.0"
+    trainer_image = "loom-v0.3.0"
     inference_image = "sglang-inkling2-a2e3c49-head"
     model = "thinkingmachines/Inkling-2-Small"
     trainer_gpus_per_node = 8

@@ -3,7 +3,7 @@ from spindle.configs._loom_lora import LongContextLoom
 
 class Config(LongContextLoom):
     name = "qwen4-35b-a3b-lora-64k-loom"
-    trainer_image = "loom-v0.2.0"
+    trainer_image = "loom-v0.3.0"
     inference_image = "sglang-v0.5.23-0c95f1a-qwen4"
     model = "Qwen/Qwen4-35B-A3B"
     max_context_length = 65536

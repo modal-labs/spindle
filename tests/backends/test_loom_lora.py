@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 import torch
-from safetensors.torch import load_file
+from safetensors.torch import load_file, save_file
 from stitch.types import VersionRef
 from tinker import AdamParams, Datum, LoraConfig, ModelInput, TensorData
 
@@ -23,7 +23,6 @@ from spindle.inference.bulletin import SnapshotBulletin
 
 loom = pytest.importorskip("loom")
 
-from spindle.backends.loom_batch import _columns  # noqa: E402
 from spindle.backends.loom_lora import LoomBackend, _build_model  # noqa: E402
 
 SPEC = ModelSpec("tiny", "lora", LoraConfig(rank=4, seed=4))
@@ -76,12 +75,6 @@ def test_long_context_adapter_layout(
         assert any(".experts." in key for key in active)
 
 
-def test_context_parallel_targets_follow_each_document() -> None:
-    widths = (8, 4)
-    assert _columns(widths, cp=2, rank=0).tolist() == [0, 1, 6, 7, 8, 11]
-    assert _columns(widths, cp=2, rank=1).tolist() == [2, 3, 4, 5, 9, 10]
-
-
 @pytest.fixture
 def backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[LoomBackend]:
     testing = pytest.importorskip("loom._testing")
@@ -122,12 +115,12 @@ def _replica_worker(rank: int, root: Path) -> None:
             ),
         )
 
-    def run(world: int) -> list[float]:
+    def run(world: int, cp: int = 1) -> list[float]:
         torch.manual_seed(17)
         model = testing.build_test_gpt_oss(num_adapters=2, max_lora_rank=4)
         config = loom.TrainingConfig(
-            parallelism=loom.Parallelism(num_gpus=world),
-            microbatch_tokens=6,
+            parallelism=loom.Parallelism(num_gpus=world, cp=cp),
+            microbatch_tokens=8,
             head_chunk_size=2,
             activation_checkpointing=None,
         )
@@ -164,15 +157,50 @@ def _replica_worker(rank: int, root: Path) -> None:
             "gloo", init_method=(root / "store").as_uri(), rank=rank, world_size=2
         )
         try:
-            assert run(2) == pytest.approx(serial, rel=1e-4, abs=1e-5)
+            for cp in (1, 2):
+                assert run(2, cp) == pytest.approx(serial, rel=1e-4, abs=1e-5)
         finally:
             torch.distributed.destroy_process_group()
 
 
-def test_two_replicas_match_serial_for_mixed_slots_and_idle_rank(
+def test_data_and_context_parallel_batches_match_serial(
     tmp_path: Path,
 ) -> None:
     pytest.importorskip("loom._testing").run_cpu_workers(_replica_worker, tmp_path)
+
+
+def test_multi_target_loss_and_masked_step(backend: LoomBackend) -> None:
+    targets = [7, 7, loom.IGNORE_INDEX, *range(256)]
+
+    def batch(weight: float) -> ForwardBatch:
+        shape = [1, len(targets)]
+        datum = Datum(
+            ModelInput.from_ints([1]),
+            {
+                "target_tokens": TensorData(targets, "int64", shape),
+                "weights": TensorData([weight] * len(targets), "float32", shape),
+            },
+        )
+        return ForwardBatch((ForwardItem("a", (datum,)),), "cross_entropy")
+
+    (output,) = backend.forward_backward(batch(0.5))
+    scores = output.loss_fn_outputs[0]["logprobs"]
+    assert scores.shape == [1, len(targets)]
+    assert scores.data[0] == scores.data[1] < 0
+    assert scores.data[2] == 0
+    assert output.metrics["loss:sum"] == pytest.approx(-0.5 * sum(scores.data))
+    backend.optim_step(("a",), ADAM)
+
+    masked = batch(0.0)
+    (before,) = backend.forward_backward(masked)
+    (step,) = backend.optim_step(("a",), ADAM)
+    (after,) = backend.forward_backward(replace(masked, forward_only=True))
+    assert step.metrics["update_successful:mean"] == 0.0
+    assert backend.adapters["a"].step == 1
+    assert (
+        before.loss_fn_outputs[0]["logprobs"].data
+        == after.loss_fn_outputs[0]["logprobs"].data
+    )
 
 
 def test_policy_update_isolates_slots_and_resumes(
@@ -303,6 +331,34 @@ def test_score_centering_and_replay_losses_update_loom(
     assert step.metrics["grad_norm:mean"] > 0.0
 
 
+def test_invalid_optimizer_restore_preserves_live_slot(backend: LoomBackend) -> None:
+    backend.capture_checkpoint("a", "snap", destination="fresh", include_optimizer=True)
+    uri = backend.persist_checkpoint("snap", "fresh")
+    path = Path(uri) / "optimizer.safetensors"
+    saved = load_file(path)
+    key = next(k for k in saved if k.endswith(".exp_avg"))
+    datum = Datum(ModelInput.from_ints([1]), {"target_tokens": [7], "weights": [1.0]})
+    backend.forward_backward(
+        ForwardBatch((ForwardItem("a", (datum,)),), "cross_entropy")
+    )
+    backend.optim_step(("a",), ADAM)
+    before = backend.trainer.capture_adapter(slot=0, optimizer_state=True)
+    for field, message in (
+        ("step", "missing optimizer step"),
+        (key, "Optimizer state keys differ"),
+    ):
+        save_file({k: v for k, v in saved.items() if k != field}, path)
+        with pytest.raises(ValueError, match=message):
+            backend.load_checkpoint("a", uri, restore_optimizer=True)
+    after = backend.trainer.capture_adapter(slot=0, optimizer_state=True)
+    assert before is not None and after is not None
+    assert backend.adapters["a"].step == 1
+    torch.testing.assert_close(after.weights, before.weights, rtol=0, atol=0)
+    torch.testing.assert_close(
+        after.optimizer_state, before.optimizer_state, rtol=0, atol=0
+    )
+
+
 def test_universal_peft_checkpoint_restores_across_max_lora_rank(
     backend: LoomBackend, tmp_path: Path
 ) -> None:
@@ -319,7 +375,7 @@ def test_universal_peft_checkpoint_restores_across_max_lora_rank(
     assert (Path(uri) / "adapter_model.safetensors").is_file()
     assert (Path(uri) / "optimizer.safetensors").is_file()
     meta = json.loads((Path(uri) / "metadata.json").read_text())
-    assert meta["checkpoint_format"] == "hf_peft_lora_v1"
+    assert meta["checkpoint_format"] == "hf_peft_lora_v2"
 
     probe = replace(batch, forward_only=True)
     (expected_before,) = backend.forward_backward(probe)

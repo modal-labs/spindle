@@ -1,6 +1,6 @@
 # LoRA training with Loom
 
-[Loom 0.2.0](https://github.com/modal-labs/loom/tree/v0.2.0) runs the trainer in its own Python 3.13 image. SGLang serves the adapters. Clients use the stock Tinker SDK and need no Loom installation.
+[Loom 0.3.0](https://github.com/modal-labs/loom/tree/v0.3.0) runs the trainer in its own Python 3.13 image. SGLang serves the adapters. Clients use the stock Tinker SDK and need no Loom installation.
 
 ## Choose a recipe
 
@@ -86,6 +86,8 @@ sampler = trainer.save_weights_and_get_sampling_client()
 
 Use the new sampler for the next rollout. To resume training, save with `trainer.save_state(name)` and pass the resulting path to `service.create_training_client_from_state_with_optimizer(path)`. A Loom training checkpoint requires the same model revision and LoRA settings. A sampler export contains only the adapter weights and configuration.
 
+Training checkpoints store Hugging Face PEFT weights and Loom optimizer state separately (`hf_peft_lora_v2`). You can resume after increasing `max_lora_rank` or from compatible Miles v0.2.0 distributed checkpoints. For older `hf_peft_lora_v1` checkpoints, load the weights with `service.create_training_client_from_state(path)` to start with a fresh optimizer.
+
 See the [Qwen3.5-9B MATH comparison](lora_validation.md#qwen35-9b-on-math-with-loom-and-miles) for reward curves from Loom, Miles/Megatron and Tinker over 180 training batches.
 
 ## Configure a trainer
@@ -94,9 +96,9 @@ Set `backend = "loom"` and `parameterization = "lora"` in a [deployment config](
 
 - By default all trainer GPUs on one node form a context-parallel group. To distribute whole documents across replicas instead, set `loom_cfg.dp` to `trainer_gpus_per_node` and keep `ep` and `fsdp` at 1. A single document uses one replica. Spindle sets the slot count from `trainer_max_clients_per_instance`.
 - Set `loom_cfg.max_lora_rank` for adapter capacity. Each Tinker client must enable at least one supported training target.
-- `loom_cfg.microbatch_tokens` counts tokens across the group, including padding. It must fit the longest document. With multiple GPUs it must be a multiple of twice the GPU count. `loom_cfg.head_chunk_size` limits how many positions the output head scores at once.
+- `loom_cfg.microbatch_tokens` counts tokens across the group, including padding. It must fit the longest document. With context parallelism it must be a multiple of twice the context group size. `loom_cfg.head_chunk_size` limits how many positions the output head scores at once.
 - `loom_cfg.ep` and `loom_cfg.fsdp` control expert and parameter sharding. Both must divide the trainer GPU count. FSDP defaults to 1. The two-GPU 32K Qwen recipes with context parallelism set it to 2. GPT-OSS uses MXFP4 experts.
 - `loom_cfg.activation_checkpointing` defaults to `preact_mxfp8`. The DeepSeek recipes and Qwen4 at 256K use `layer` to recompute whole layers and reduce activation memory.
 - Keep checkpoint persistence concurrency at one. A separate process serializes and writes training checkpoints. Increase `sampler_persistence_concurrency` to publish multiple adapters in parallel. After all ranks capture a snapshot, rank zero sends the CPU copy to background workers and batches storage commits. Training can resume after capture. Wait for the save future before consuming the result or stopping the trainer.
 
-Loom accepts cross-entropy, importance sampling, PPO, CISPO, DRO and DPPO. It also supports [score centering and replay](sampler-replay.md) (`mis`, `score_centered`, `score_centered_tis`, `score_centered_mis`) with `sampling_mask` and `sampling_probabilities` stability capture. [Multiple targets per position](multi-lora.md#multiple-target-tokens-per-position) are supported. Checkpoints use the HF PEFT format (`hf_peft_lora_v1`). Loom can restore after an increase in `max_lora_rank` and from compatible Miles v0.2.0 DCP checkpoints. `routed_experts` capture, multi-node training and full fine-tuning are unavailable on this backend.
+Loom accepts cross-entropy, importance sampling, PPO, CISPO, DRO and DPPO. It also supports [score centering and replay](sampler-replay.md) (`mis`, `score_centered`, `score_centered_tis`, `score_centered_mis`) with `sampling_mask` and `sampling_probabilities` stability capture. [Multiple targets per position](multi-lora.md#multiple-target-tokens-per-position) are supported. `routed_experts` capture, multi-node training and full fine-tuning are unavailable on this backend.
