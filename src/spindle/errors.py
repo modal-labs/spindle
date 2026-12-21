@@ -1,3 +1,8 @@
+import re
+
+_IMAGE_DATA_URL = re.compile(r"data:image/[^,\s]+,[A-Za-z0-9+/=]*(?:\.\.\.)?")
+
+
 class TinkerModalError(Exception):
     pass
 
@@ -42,3 +47,12 @@ class BackendFailed(RuntimeError):
 
 class TrainerOutOfMemory(RuntimeError):
     """A training call ran out of GPU memory; the trainer skipped it and keeps serving."""
+
+
+class RequestRejected(ValueError):
+    """The backend refused a request before changing any state."""
+
+
+def without_image_data(message: str) -> str:
+    """Replaces the image data URLs that image processors quote in their errors."""
+    return _IMAGE_DATA_URL.sub("<image>", message)

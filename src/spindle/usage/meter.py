@@ -194,9 +194,18 @@ def meter_sample(
 
 def _input_tokens(payload: object) -> int:
     return sum(
+        _datum_tokens(example) for example in getattr(payload, "data", None) or ()
+    )
+
+
+def _datum_tokens(example: Any) -> int:
+    lengths = [
         len(tokens)
         if (tokens := getattr(chunk, "tokens", None)) is not None
-        else getattr(chunk, "expected_tokens", None) or 0
-        for example in getattr(payload, "data", None) or ()
+        else getattr(chunk, "expected_tokens", None)
         for chunk in example.model_input.chunks
-    )
+    ]
+    if None in lengths:
+        # An image sent without expected_tokens: a trained datum has one target per position.
+        return len(example.loss_fn_inputs["target_tokens"].data)
+    return sum(lengths)

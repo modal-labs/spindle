@@ -179,6 +179,54 @@ The trainer runs in BF16 even if the checkpoint was saved in FP32. SGLang serves
 
 The example trains with native LoRA, like its parent. To use Megatron Bridge instead, also set `"miles_cfg.megatron_to_hf_mode": "bridge"` and `"miles_cfg.lora_type": "lora"`.
 
+## Image inputs
+
+Three recipes train LoRA adapters on prompts that contain images: `qwen35-9b-vision-lora-16k` on `Qwen/Qwen3.5-9B`, `qwen38-27b-vision-lora-16k` on `Qwen/Qwen3.8-27B` and `qwen4-35b-a3b-vision-lora-16k` on `Qwen/Qwen4-35B-A3B`. Each loads the model with its vision tower. The tower stays frozen, and adapters attach to the language model only.
+
+Send each image as an `ImageChunk` with PNG or JPEG bytes, placed between the model's `<|vision_start|>` and `<|vision_end|>` tokens:
+
+```python
+from tinker.types import EncodedTextChunk, ImageChunk, ModelInput
+
+model_input = ModelInput(
+    chunks=[
+        EncodedTextChunk(tokens=tokens_up_to_vision_start),
+        ImageChunk(data=png_bytes, format="png"),
+        EncodedTextChunk(tokens=tokens_from_vision_end),
+    ]
+)
+```
+
+- An image takes one input position per image token. The trainer computes the count from the image size with the model's image processor.
+- `target_tokens` and `weights` need an entry for every image position. Set those weights to 0.
+- `expected_tokens` is optional. If it is set and differs from the trainer's count, the request fails with both numbers.
+- Text chunks cannot contain the model's image, video or audio placeholder tokens.
+- A request with an image the trainer cannot decode fails by itself. Other clients on the same trainer keep training.
+- Image positions count toward `max_context_length`.
+
+Sampling takes the same image chunks in the prompt, on the base model and on trained adapters:
+
+- Each image chunk in a sampling prompt needs `expected_tokens`. The tinker-cookbook renderers set it.
+- For Qwen4, build prompts with the model's own tokenizer, loaded with `trust_remote_code=True`, because tinker-cookbook 0.8.2 has no Qwen4 renderer. For `expected_tokens`, run the model's image processor on the image and divide the product of its `image_grid_thw` row by 4.
+- If `expected_tokens` differs from the sampler's count, the request fails with both prompt lengths.
+- Prompt logprobs have one entry per position, including image positions.
+
+The OpenAI-compatible API takes images in chat messages as `image_url` parts:
+
+```python
+{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png_base64}"}}
+```
+
+- Send each image as a base64 data URL. A link or a file path fails with a 400, because the sampler does not fetch images.
+- Other media parts, such as video and audio, fail with a 400.
+- `usage.prompt_tokens` includes the image positions.
+
+Every other bundled config rejects image chunks. If a text recipe for the same model is deployed on the same frontend, pass the vision recipe's name as `base_model`. A request by model name can go to the text recipe, which rejects the images.
+
+To accept images on your own Qwen3.5 or Qwen3.8 LoRA config, use `miles-v0.2.0-9e5c16c` with `megatron_to_hf_mode = "raw"`, add the three `miles_cfg.cli_options` overrides from a [vision recipe](../src/spindle/configs/qwen35_9b_vision_lora_16k.py), and set `image_token_id` to the id of the model's `<|image_pad|>` token. Start from a config that trains on one node without context parallel, as the vision recipes do.
+
+Qwen4 needs its own trainer image, sampler image and model provider. Inherit from [its vision recipe](../src/spindle/configs/qwen4_35b_a3b_vision_lora_16k.py) instead.
+
 ## Spec decoding
 
 We have certain configs with speculative decoding using public DFlash checkpoints, which we finds increases rollout tps by 2-3x depending on workload. Note that this throughput gain is dependent on accept length which can differ based on your training domain, # of steps in RL, and sampling params. 

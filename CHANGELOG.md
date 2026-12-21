@@ -4,8 +4,15 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ## Unreleased
 
+### Added
+
+- Add `qwen35-9b-vision-lora-16k`, a Qwen3.5-9B LoRA recipe that trains on prompts with images. Send images as `ImageChunk`s in `ModelInput`, for training and for sampling, or as base64 `image_url` parts in OpenAI chat messages; the vision tower stays frozen. See [Image inputs](docs/deployment-configs.md#image-inputs).
+- Add `qwen38-27b-vision-lora-16k`, the same image support on Qwen3.8-27B.
+- Add `qwen4-35b-a3b-vision-lora-16k`, the same image support on Qwen4-35B-A3B.
+
 ### Changed
 
+- The OpenAI-compatible chat API takes images only as base64 data URLs, and only on configs that accept image inputs. Image links, file paths, video parts and audio parts now fail with a 400. Before, Qwen3.5 samplers fetched the link or opened the path.
 - The opt-in [Loom recipes](docs/loom.md) now use `loom-v0.3.0`. Custom recipes pinned to `loom-v0.2.0` should switch to the new trainer image. The Tinker client API is unchanged.
 - Each Loom recipe now lists its parallelism and microbatch size in a typed `LoomConfig`. In custom recipes, remove `dp` and set `cp`, `ep` and `fsdp` only when greater than 1. Each GPU processes whole documents independently by default. To keep splitting documents across GPUs, set `cp` to the GPU count. Set `ep` explicitly to keep sharding experts.
 - For [custom Qwen3.5 text checkpoints](docs/deployment-configs.md#text-only-qwen35-checkpoints), remove `loom_cfg.preset` and keep the full commit SHA in `weights_revision`.
@@ -15,6 +22,9 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ### Fixed
 
+- A sampling request the sampler cannot serve, such as a prompt over the context length or an image it cannot decode, now fails once with category `user`. Before, it ran three times and failed after about 10 seconds with category `server`.
+- On Miles LoRA recipes, a training request the trainer rejects before running it, such as a datum over the context length or with mismatched target lengths, no longer fails other clients' requests that were batched with it.
+- Training usage now counts image positions for an `ImageChunk` sent without `expected_tokens`.
 - Loom now exports the correct sampler target names when an Inkling recipe uses a model alias.
 
 ## 0.2.0 - 2026-12-18

@@ -33,6 +33,7 @@ class SamplingTaskState:
     status: SamplingTaskStatus
     result: object | None = None
     error: str | None = None
+    category: str = "server"
 
 
 class SamplingTaskPlatform(Protocol):
