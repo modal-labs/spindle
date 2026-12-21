@@ -18,7 +18,7 @@ from stitch.types import VersionRef
 from tinker import AdamParams, ForwardBackwardOutput, OptimStepResponse
 
 from spindle.engine.spmd import DistributedExecutor
-from spindle.errors import BackendFailed
+from spindle.errors import BackendFailed, RequestRejected
 from spindle.inference.bulletin import SnapshotBulletin
 from spindle.providers.modal.checkpoint_storage import RETIRING_PREFIX, STAGING_PREFIX
 from spindle.startup_timing import BACKEND_COMPONENT, timeline
@@ -190,28 +190,32 @@ class MilesCommandBackend(Backend):
         ):
             self._stop_profiling()
         with self._timer.phase("prepare_batch", step, model_id=batch.items[0].model_id):
-            prepared = prepare_batch(
-                batch,
-                self.job_to_slot,
-                sequence_alignment=self.config.sequence_alignment,
-            )
+            try:
+                prepared = prepare_batch(
+                    batch,
+                    self.job_to_slot,
+                    sequence_alignment=self.config.sequence_alignment,
+                    images=self.runtime.images,
+                )
+            except ValueError as exc:
+                raise RequestRejected(str(exc)) from exc
             rows = [row for _, row in prepared.slot_rows]
             if any("routed_experts" in row for row in rows):
                 if not all("routed_experts" in row for row in rows):
-                    raise ValueError(
+                    raise RequestRejected(
                         "router replay is required for every datum in a batch"
                     )
                 if not self.config.cli_options.get(
                     "use_rollout_routing_replay",
                     "--use-rollout-routing-replay" in self.config.extra_args,
                 ):
-                    raise ValueError(
+                    raise RequestRejected(
                         "router replay requires --use-rollout-routing-replay in the Miles configuration"
                     )
             if any("sampling_mask_ids" in row for row in rows):
                 temperature = batch.loss_fn_config.get("sampling_temperature")
                 if temperature is None or not 0 < temperature < float("inf"):
-                    raise ValueError(
+                    raise RequestRejected(
                         "sampling replay requires a positive finite sampling_temperature in loss_fn_config"
                     )
         phase_name = "forward_only" if batch.forward_only else "forward_backward"

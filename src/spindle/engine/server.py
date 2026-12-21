@@ -16,6 +16,7 @@ from spindle.encoding import fingerprint
 from spindle.errors import (
     EngineSaturated,
     RecordNotFound,
+    RequestRejected,
     SequenceConflict,
     TrainerOutOfMemory,
 )
@@ -693,10 +694,10 @@ class Engine:
                 error = _failure(exc, f"{operation.kind.value} x{len(operations)}")  # ty: ignore[invalid-argument-type]
                 if len(operations) > 1 and (  # ty: ignore[invalid-argument-type]
                     operation.kind == OperationKind.FORWARD
-                    or isinstance(exc, TrainerOutOfMemory)
+                    or isinstance(exc, (TrainerOutOfMemory, RequestRejected))
                 ):
-                    # Forwards, and passes skipped after running out of memory, change no
-                    # state: retry alone so one client's request doesn't fail the others.
+                    # Forwards, rejected requests and passes skipped after running out of memory
+                    # change no state: retry alone so one client's request doesn't fail the others.
                     states = tuple(
                         [await self._execute_alone(item) for item in operations]  # ty: ignore[invalid-argument-type]
                     )

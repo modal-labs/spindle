@@ -30,7 +30,7 @@ from spindle.backends.miles_runtime.data import _datum_row, pad_slot_rows, prepa
 from spindle.configuration import BaseConfig
 from spindle.control_plane.service import ControlPlane
 from spindle.deployments import DeploymentConfig
-from spindle.errors import BackendFailed
+from spindle.errors import BackendFailed, RequestRejected
 from spindle.inference.bulletin import SnapshotBulletin
 from spindle.providers.modal.checkpoint_storage import ModalCheckpointStorage
 
@@ -40,6 +40,7 @@ class FakeMilesRuntime:
     supports_async_checkpoint = False
     revision = "a" * 40
     checkpoint_format = "miles_torch_dist"
+    images = None
 
     def __init__(self) -> None:
         self.calls = []
@@ -403,6 +404,31 @@ def test_default_unembed_request_is_frozen_without_an_unembed_target(tmp_path) -
     )
     with pytest.raises(ValueError, match="create the model with matching settings"):
         backend.accept_model("model-b", no_mlp)
+
+
+def test_bad_datum_is_rejected_before_the_trainer_runs(tmp_path) -> None:
+    runtime = FakeMilesRuntime()
+    backend = _backend(tmp_path, runtime)
+    backend.accept_model("model-a", _spec())
+    backend.accept_model("model-b", _spec())
+    calls = list(runtime.calls)
+    mismatched = _datum([4, 5], 6)
+    mismatched.loss_fn_inputs["target_tokens"] = TensorData(
+        data=[5], dtype="int64", shape=[1]
+    )
+
+    with pytest.raises(RequestRejected, match="does not match model_input length"):
+        backend.forward_backward(
+            ForwardBatch(
+                items=(
+                    ForwardItem("model-a", (_datum([1, 2, 3], 4),)),
+                    ForwardItem("model-b", (mismatched,)),
+                ),
+                loss_fn="cross_entropy",
+            )
+        )
+
+    assert runtime.calls == calls
 
 
 def test_backend_routes_batches_and_preserves_per_model_state(tmp_path) -> None:
