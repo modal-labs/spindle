@@ -300,10 +300,11 @@ def test_asset_paths_follow_the_model():
 
 
 @pytest.mark.parametrize(
-    "field", ["inference_target_concurrency", "inference_scaleup_window_s"]
+    "field",
+    ["inference_target_concurrency", "inference_scaleup_window_s", "image_token_id"],
 )
 @pytest.mark.parametrize("value", [0, "32", True])
-def test_autoscaling_settings_are_positive_integers_or_none(field, value):
+def test_settings_that_are_positive_integers_or_none(field, value):
     assert resolved(**{field: 48})
     with pytest.raises(ValueError, match=field):
         resolved(**{field: value})

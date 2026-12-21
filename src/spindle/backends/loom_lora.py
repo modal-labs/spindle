@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Generator, Mapping
+from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,6 +13,7 @@ import loom
 import torch
 import torch.distributed as dist
 from loom.adapters import set_adapter_layout
+from loom.cli import expert_formats
 from loom.layers.linear import attach_configured_lora
 from loom.models import Model, build_model
 from loom.models.deepseek_v41.checkpoint import PRESETS as DEEPSEEK_PRESETS
@@ -28,14 +29,13 @@ from .contract import Backend, ForwardBatch, ModelSpec, SamplerPublication
 from .loom_config import (
     DEEPSEEK,
     DEEPSEEK_ATTENTION,
-    DEEPSEEK_SHARED,
+    INKLING,
     QWEN_TEXT,
     LoomBackendConfig,
     check_lora_request,
 )
 from .loom_publication import LoomSnapshots
 from .loom_qwen_text import build_qwen_text
-from .loom_replay import bind_replay_forward
 
 
 @dataclass
@@ -59,8 +59,6 @@ class LoomBackend(Backend):
         max_context_length: int | None = None,
         preset: str | None = None,
         hf_checkpoint: str | None = None,
-        topology: Mapping[str, int] | None = None,
-        peft_target_modules: tuple[str, ...] = (),
         uses_shared_outer_expert_loras: bool | None = None,
         sampler_persistence_concurrency: int = 1,
     ) -> None:
@@ -90,11 +88,8 @@ class LoomBackend(Backend):
         model.base_model_revision = revision
         with ExitStack() as stack:
             self.trainer = stack.enter_context(
-                loom.Trainer[loom_batch.Pack](
-                    model, config, forward_fn=loom_batch.score, loss_reduction="sum"
-                )
+                loom.Trainer(model, config, loss_reduction=loom.LossReduction.SUM)
             )
-            bind_replay_forward(self.trainer.model)
             self.snapshots = LoomSnapshots(
                 self.trainer,
                 checkpoint_dir=checkpoint_dir,
@@ -103,8 +98,6 @@ class LoomBackend(Backend):
                 command_group=command_group,
                 preset=preset,
                 hf_checkpoint=hf_checkpoint,
-                topology=topology,
-                peft_target_modules=peft_target_modules,
                 uses_shared_outer_expert_loras=uses_shared_outer_expert_loras,
                 sampler_persistence_concurrency=sampler_persistence_concurrency,
             )
@@ -205,12 +198,13 @@ class LoomBackend(Backend):
                 self.failed = True
                 raise BackendFailed(f"Loom optimizer failed: {exc}") from exc
             adapter.pending = False
-            adapter.step += 1
+            updated = adapter.slot in metrics.updated_slots
+            adapter.step += int(updated)
             results.append(
                 OptimStepResponse(
                     metrics={
                         "grad_norm:mean": metrics.grad_norm,
-                        "update_successful:mean": 1.0,
+                        "update_successful:mean": float(updated),
                     }
                 )
             )
@@ -225,13 +219,10 @@ class LoomBackend(Backend):
         include_optimizer: bool,
     ) -> None:
         self._check_ready()
-        adapter = self.adapters[model_id]
         self.snapshots.capture_checkpoint(
             model_id,
             snapshot_id,
-            slot=adapter.slot,
-            lora_config=adapter.config,
-            optimizer_step=adapter.step,
+            self.adapters[model_id],
             destination=destination,
             include_optimizer=include_optimizer,
         )
@@ -249,10 +240,7 @@ class LoomBackend(Backend):
         self._check_ready()
         adapter = self.adapters[model_id]
         adapter.step = self.snapshots.load_checkpoint(
-            uri,
-            slot=adapter.slot,
-            lora_config=adapter.config,
-            restore_optimizer=restore_optimizer,
+            uri, adapter, restore_optimizer=restore_optimizer
         )
         adapter.pending = False
 
@@ -263,14 +251,8 @@ class LoomBackend(Backend):
         requested_version: int,
     ) -> SamplerPublication:
         self._check_ready()
-        adapter = self.adapters[model_id]
         return self.snapshots.capture_sampler_snapshot(
-            model_id,
-            capture_id,
-            requested_version,
-            slot=adapter.slot,
-            rank=adapter.config.rank,
-            optimizer_step=adapter.step,
+            model_id, capture_id, requested_version, self.adapters[model_id]
         )
 
     def publish_sampler_snapshot(self, capture_id: str) -> None:
@@ -288,54 +270,58 @@ class LoomBackend(Backend):
 
 
 def _build_model(
-    spec: LoomBackendConfig, layout: loom.Parallelism, device: torch.device
+    spec: LoomBackendConfig,
+    layout: loom.Parallelism,
+    device: torch.device,
+    *,
+    expert_weights: loom.DType | None,
 ) -> Model:
+    maximum = loom.LoRAConfig(
+        rank=spec.max_lora_rank,
+        train_mlp=spec.preset != INKLING,
+        train_unembed=spec.preset != DEEPSEEK,
+        attn_targets=DEEPSEEK_ATTENTION if spec.preset == DEEPSEEK else None,
+    )
+    directory = Path(spec.hf_checkpoint)
+    model: Model
     if spec.preset == QWEN_TEXT:
-        text_model = build_qwen_text(
-            Path(spec.hf_checkpoint), device, spec.max_context_length
-        )
-        text_model.attach_adapters(
-            (loom.LoRAConfig(spec.max_lora_rank),) * spec.num_adapters
-        )
-        text_model.max_lora_rank = spec.max_lora_rank
-        set_adapter_layout(text_model, (None,) * spec.num_adapters)
-        return text_model.train()
-    if spec.preset == DEEPSEEK:
-        # Loom's default attachment also trains routed experts and wo_a, which the sampler cannot load.
+        model = build_qwen_text(directory, device, spec.max_context_length)
+    elif spec.preset == DEEPSEEK:
+        # The sampler supports shared experts only, so skip Loom's routed expert banks.
         model = build_deepseek(
             DEEPSEEK_PRESETS[spec.preset],
             device,
             torch.bfloat16,
             "pretrained",
             layout,
-            directory=Path(spec.hf_checkpoint),
+            directory=directory,
         )
-        model.lora_attention_targets = DEEPSEEK_ATTENTION
-        model.lora_mlp_targets = DEEPSEEK_SHARED
-        adapter = loom.LoRAConfig(spec.max_lora_rank, train_unembed=False)
-        attach_configured_lora(model, (adapter,) * spec.num_adapters)
-        model.max_lora_rank = spec.max_lora_rank
-        set_adapter_layout(model, (None,) * spec.num_adapters)
-        return model.train()
-    model = build_model(
-        spec.preset,
-        device=device,
-        weights="pretrained",
-        directory=spec.hf_checkpoint,
-        max_lora_rank=spec.max_lora_rank,
-        num_adapters=spec.num_adapters,
-        parallelism=layout,
-        expert_weights=spec.expert_weights,
-    )
-    if not isinstance(model, Model):
-        raise TypeError("Loom presets must return a Model")
-    return model
+    else:
+        preset = build_model(
+            spec.preset,
+            device=device,
+            weights="pretrained",
+            directory=directory,
+            max_lora_config=maximum,
+            num_adapters=spec.num_adapters,
+            parallelism=layout,
+            expert_weights=expert_weights,
+        )
+        if not isinstance(preset, Model):
+            raise TypeError("Loom presets must return a Model")
+        return preset
+
+    attach_configured_lora(model, (maximum,) * spec.num_adapters)
+    model.max_lora_config = maximum
+    model.max_lora_rank = maximum.rank
+    set_adapter_layout(model, (None,) * spec.num_adapters)
+    return model.train()
 
 
 def build_executor() -> DistributedExecutor:
     settings = json.loads(os.environ["SPINDLE_BACKEND_CONFIG"])
     spec = LoomBackendConfig.model_validate(settings["loom"])
-    command, checkpoints, samplers = initialize_distributed_runtime()
+    command, _, _ = initialize_distributed_runtime(distributed_persistence=False)
     sampler_concurrency = int(
         os.environ.get("SPINDLE_SAMPLER_PERSISTENCE_CONCURRENCY", "1")
     )
@@ -346,17 +332,20 @@ def build_executor() -> DistributedExecutor:
             num_gpus=spec.dp * spec.cp, cp=spec.cp, ep=spec.ep, fsdp=spec.fsdp
         )
         layout.validate_runtime(world_size)
+        device = torch.device("cuda", torch.cuda.current_device())
+        expert_weights, expert_compute = expert_formats(
+            spec.preset, device, pretrained=True, lora_rank=spec.max_lora_rank
+        )
         config = loom.TrainingConfig(
             parallelism=layout,
+            expert_compute=expert_compute,
             microbatch_tokens=spec.microbatch_tokens,
             head_chunk_size=spec.head_chunk_size,
             activation_checkpointing=ActivationCheckpointing(
                 spec.activation_checkpointing
             ),
         )
-        model = _build_model(
-            spec, layout, torch.device("cuda", torch.cuda.current_device())
-        )
+        model = _build_model(spec, layout, device, expert_weights=expert_weights)
         backend = LoomBackend(
             model,
             config,
@@ -367,26 +356,9 @@ def build_executor() -> DistributedExecutor:
             max_context_length=spec.max_context_length,
             preset=spec.preset,
             hf_checkpoint=spec.hf_checkpoint,
-            topology={
-                "world_size": world_size,
-                "data_parallel_size": layout.dp,
-                "tensor_model_parallel_size": 1,
-                "context_parallel_size": spec.cp,
-                "expert_model_parallel_size": spec.ep,
-                "expert_tensor_parallel_size": 1,
-                "pipeline_model_parallel_size": 1,
-                "fsdp_size": spec.fsdp,
-            },
-            peft_target_modules=spec.peft_target_modules,
             uses_shared_outer_expert_loras=spec.uses_shared_outer_expert_loras,
             sampler_persistence_concurrency=sampler_concurrency,
         )
         resources.enter_context(backend.resources)
         backend.resources = resources.pop_all()
-    return DistributedExecutor(
-        backend,
-        command_group=command,
-        checkpoint_persistence_group=checkpoints,
-        sampler_persistence_group=samplers,
-        rank0_sampler_persistence=True,
-    )
+    return DistributedExecutor(backend, command_group=command)

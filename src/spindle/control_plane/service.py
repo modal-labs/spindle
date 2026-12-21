@@ -1349,6 +1349,7 @@ class ControlPlane:
             request_id,
             FutureResolutionStatus.FAILED,
             error=state.error,
+            category=state.category,
         )
 
     async def _sampler_starting(

@@ -18,7 +18,7 @@ from spindle.backends.deployment import (
     resolve_backend_settings,
     resolve_draft_asset_path,
 )
-from spindle.backends.loom_config import loom_revision
+from spindle.backends.loom_config import resolve_loom_checkpoint
 from spindle.configuration import BaseConfig
 from spindle.stability import RecipeStabilityConfig
 
@@ -61,7 +61,11 @@ def _validate_recipe(recipe: BaseConfig) -> None:
                 raise ValueError(
                     f"{field} must be a string or non-empty array of strings"
                 )
-        elif field in {"inference_target_concurrency", "inference_scaleup_window_s"}:
+        elif field in {
+            "inference_target_concurrency",
+            "inference_scaleup_window_s",
+            "image_token_id",
+        }:
             if value is not None and (type(value) is not int or value < 1):
                 raise ValueError(f"{field} must be a positive integer or None")
         elif isinstance(default, bool):
@@ -122,7 +126,7 @@ class DeploymentConfig(BaseModel):
         _validate_recipe(recipe)
         pinned = BaseConfig(**_jsonable(vars(recipe)))
         if pinned.backend == "loom":
-            pinned.weights_revision = loom_revision(pinned)
+            _, pinned.weights_revision = resolve_loom_checkpoint(pinned)
             pinned.inference_image = pinned.inference_image or "sglang-v0.5.23-6ce41f3"
         RecipeStabilityConfig.model_validate(pinned.stability_info)
         for field in ("trainer_disk_mib", "inference_disk_mib"):
@@ -183,6 +187,10 @@ class DeploymentConfig(BaseModel):
     @property
     def max_context_length(self) -> int:
         return self.recipe.max_context_length
+
+    @property
+    def image_token_id(self) -> int | None:
+        return self.recipe.image_token_id
 
     @property
     def definition_id(self) -> str:

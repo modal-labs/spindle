@@ -5,7 +5,7 @@ import logging
 import os
 import threading
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import asdict
 from datetime import timedelta
 from typing import Any
@@ -59,7 +59,11 @@ def _serialize_forward_output(output: ForwardBackwardOutput) -> dict[str, Any]:
     }
 
 
-def initialize_distributed_runtime() -> tuple[Any, Any, Any]:
+def initialize_distributed_runtime(
+    *, distributed_persistence: bool = True
+) -> tuple[Any, Any, Any]:
+    """Create the command group and, for distributed writes, two persistence groups."""
+    # Torch is only installed on trainer images.
     import torch
     import torch.distributed as dist
 
@@ -71,22 +75,15 @@ def initialize_distributed_runtime() -> tuple[Any, Any, Any]:
     os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
     os.environ.setdefault("MASTER_PORT", "29541")
     dist.init_process_group(backend="nccl", world_size=world_size, rank=rank)
-    command_group = (
-        dist.new_group(backend="gloo", timeout=COMMAND_LANE_TIMEOUT)
-        if world_size > 1
-        else None
-    )
-    checkpoint_persistence_group = (
-        dist.new_group(backend="gloo", timeout=COMMAND_LANE_TIMEOUT)
-        if world_size > 1
-        else None
-    )
-    sampler_persistence_group = (
-        dist.new_group(backend="gloo", timeout=COMMAND_LANE_TIMEOUT)
-        if world_size > 1
-        else None
-    )
-    return command_group, checkpoint_persistence_group, sampler_persistence_group
+    if world_size == 1:
+        return None, None, None
+
+    def new_group() -> dist.ProcessGroup:
+        return dist.new_group(backend="gloo", timeout=COMMAND_LANE_TIMEOUT)
+
+    if distributed_persistence:
+        return new_group(), new_group(), new_group()
+    return new_group(), None, None
 
 
 class DistributedExecutor:
@@ -97,13 +94,11 @@ class DistributedExecutor:
         command_group=None,
         checkpoint_persistence_group=None,
         sampler_persistence_group=None,
-        rank0_sampler_persistence: bool = False,
     ) -> None:
         self.backend = backend
         self.command_group = command_group
         self.checkpoint_persistence_group = checkpoint_persistence_group
         self.sampler_persistence_group = sampler_persistence_group
-        self._rank0_sampler_persistence = rank0_sampler_persistence
         self._closed = False
 
     async def accept_model(self, model_id: str, spec: ModelSpec) -> None:
@@ -293,18 +288,12 @@ class DistributedExecutor:
                 raise ValueError("sampler capture handle has no capture_id")
             if not isinstance(publication, Mapping):
                 raise ValueError("sampler capture handle has no publication")
-            if self._rank0_sampler_persistence:
-                await asyncio.to_thread(
-                    self.backend.publish_sampler_snapshot,
-                    capture_id,
-                )
-            else:
-                await asyncio.to_thread(
-                    self._dispatch,
-                    self.sampler_persistence_group,
-                    "publish_sampler_snapshot",
-                    (capture_id,),
-                )
+            await asyncio.to_thread(
+                self._dispatch,
+                self.sampler_persistence_group,
+                "publish_sampler_snapshot",
+                (capture_id,),
+            )
             return dict(publication)
         raise ValueError(f"{kind.value} has no persistence phase")
 
@@ -319,33 +308,33 @@ class DistributedExecutor:
     async def close(self) -> None:
         await asyncio.to_thread(self._shutdown)
 
-    def run_follower_loop(self, group=None) -> None:
-        """Block while receiving and executing rank-zero commands."""
-        checkpoint_persistence = None
-        sampler_persistence = None
-        if group is None:
-            if (
-                self.command_group is None
-                or self.checkpoint_persistence_group is None
-                or self.sampler_persistence_group is None
-            ):
-                raise RuntimeError(
-                    "run_follower_loop requires distributed command groups"
-                )
-            checkpoint_persistence = threading.Thread(
-                target=self.run_follower_loop,
-                args=(self.checkpoint_persistence_group,),
-                name="tinker-checkpoint-persistence-follower",
-            )
-            sampler_persistence = threading.Thread(
-                target=self.run_follower_loop,
-                args=(self.sampler_persistence_group,),
-                name="tinker-sampler-persistence-follower",
-            )
-            checkpoint_persistence.start()
-            sampler_persistence.start()
-            group = self.command_group
+    def _persistence_groups(self) -> Iterator[tuple[str, Any]]:
+        if self.checkpoint_persistence_group is not None:
+            yield "checkpoint", self.checkpoint_persistence_group
+        if self.sampler_persistence_group is not None:
+            yield "sampler", self.sampler_persistence_group
 
+    def run_follower_loop(self) -> None:
+        """Block while receiving and executing rank-zero commands."""
+        if self.command_group is None:
+            raise RuntimeError("run_follower_loop requires a distributed command group")
+        followers = []
+        for name, group in self._persistence_groups():
+            thread = threading.Thread(
+                target=self._follow,
+                args=(group,),
+                name=f"tinker-{name}-persistence-follower",
+            )
+            thread.start()
+            followers.append(thread)
+        try:
+            self._follow(self.command_group)
+        finally:
+            for thread in followers:
+                thread.join()
+
+    def _follow(self, group: Any) -> None:
+        # Torch is only installed on trainer images.
         import torch.distributed as dist
 
         try:
@@ -363,11 +352,6 @@ class DistributedExecutor:
                 "follower %s exited", threading.current_thread().name
             )
             raise
-        finally:
-            if checkpoint_persistence is not None:
-                checkpoint_persistence.join()
-            if sampler_persistence is not None:
-                sampler_persistence.join()
 
     def _persist_checkpoint(
         self,
@@ -396,22 +380,11 @@ class DistributedExecutor:
         if self._closed:
             return
         self._closed = True
-        if self.checkpoint_persistence_group is not None:
+        for _, group in self._persistence_groups():
+            # Torch is only installed on trainer images.
             import torch.distributed as dist
 
-            dist.broadcast_object_list(
-                [("_stop", (), {})],
-                src=0,
-                group=self.checkpoint_persistence_group,
-            )
-        if self.sampler_persistence_group is not None:
-            import torch.distributed as dist
-
-            dist.broadcast_object_list(
-                [("_stop", (), {})],
-                src=0,
-                group=self.sampler_persistence_group,
-            )
+            dist.broadcast_object_list([("_stop", (), {})], src=0, group=group)
         self._dispatch(self.command_group, "close", ())
 
     def _dispatch(

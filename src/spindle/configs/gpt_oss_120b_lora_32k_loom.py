@@ -1,13 +1,23 @@
-from spindle.configs._loom_lora import LoomLora32k
+from spindle.configuration import BaseConfig, LoomConfig
 
 
-class Config(LoomLora32k):
+class Config(BaseConfig):
     name = "gpt-oss-120b-lora-32k-loom"
-    trainer_image = "loom-v0.2.0"
-    inference_image = "sglang-v0.5.23-6ce41f3"
     model = "openai/gpt-oss-120b"
-    inference_gpu = "H200"
+    max_context_length = 32768
+
+    backend = "loom"
+    trainer_image = "loom-v0.3.0"
+    trainer_gpu = "B300"
+    trainer_gpus_per_node = 2
+    loom_cfg = LoomConfig(cp=2, ep=2, microbatch_tokens=131072)
+
+    trainer_max_clients_per_instance = 2
+    trainer_cpu = 32
     trainer_memory_mib = 262144
+
+    inference_image = "sglang-v0.5.23-6ce41f3"
+    inference_gpu = "H200"
     inference_memory_mib = 262144
 
 

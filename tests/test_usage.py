@@ -68,13 +68,18 @@ def shared_pool_rows():
     return rows
 
 
-def test_trained_tokens_include_image_chunks() -> None:
+@pytest.mark.parametrize("expected_tokens", [10, None])
+def test_trained_tokens_include_image_chunks(expected_tokens: int | None) -> None:
     added = []
     meter = SimpleNamespace(add=lambda **values: added.append(values))
     usage = ContainerUsage(meter, app_name=TRAINER, base_model="m", started_at=0)  # ty: ignore[invalid-argument-type]
-    image = types.ImageChunk(data=b"x", format="png", expected_tokens=10)
+    image = types.ImageChunk(data=b"x", format="png", expected_tokens=expected_tokens)
     chunks = [types.EncodedTextChunk(tokens=[1, 2, 3]), image]
-    datum = types.Datum(model_input=types.ModelInput(chunks=chunks), loss_fn_inputs={})
+    targets = types.TensorData(data=[0] * 13, dtype="int64", shape=[13])
+    datum = types.Datum(
+        model_input=types.ModelInput(chunks=chunks),
+        loss_fn_inputs={"target_tokens": targets},
+    )
 
     usage.trained(
         "m-1", types.ForwardBackwardInput(data=[datum], loss_fn="cross_entropy")

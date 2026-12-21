@@ -1,6 +1,6 @@
 # Python deployment configs
 
-A recipe subclasses `BaseConfig` and exports `config = Config()`. Settings are flat, untyped Python attributes. Backend options are ordinary dictionaries.
+A recipe subclasses `BaseConfig` and exports `config = Config()`. Settings are flat Python attributes. Backend options are dictionaries. For Loom, use [`LoomConfig`](loom.md#configure-a-trainer) to type-check the keys and values.
 
 ```python
 from spindle.configuration import BaseConfig
@@ -136,7 +136,7 @@ config = Config()
 
 ### Text-only Qwen3.5 checkpoints
 
-A Qwen3.5 checkpoint saved from `Qwen3_5ForCausalLM` has no vision tower and a flat config whose `model_type` is `qwen3_5_text`. For dense Qwen3.5 text checkpoints, Loom reads the vocabulary size, tied embeddings and decoder dimensions from the checkpoint. Pin the full Hugging Face commit SHA so both workers use the same files. Include the tokenizer with any added tokens in the repository.
+A Qwen3.5 checkpoint saved from `Qwen3_5ForCausalLM` has no vision tower and a flat config whose `model_type` is `qwen3_5_text`. For dense Qwen3.5 text checkpoints, Loom reads the vocabulary size, tied embeddings and decoder dimensions from the checkpoint. For repositories outside the built-in presets, pin the full Hugging Face commit SHA. The trainer checks the model type when it loads the checkpoint. Include the tokenizer with any added tokens in the repository.
 
 ```python
 from spindle.configs.qwen35_0_8b_lora_32k_loom import Config
@@ -145,7 +145,6 @@ config = Config(overrides={
     "name": "my-qwen35-text-loom",
     "model": "my-org/my-qwen35-0.8b-text",
     "weights_revision": "<40-character commit SHA>",
-    "loom_cfg.preset": "qwen3.5-text",
 })
 ```
 
@@ -179,6 +178,54 @@ Set the model shape under `miles_cfg.cli_options` to match the checkpoint's `con
 The trainer runs in BF16 even if the checkpoint was saved in FP32. SGLang serves an FP32 checkpoint in FP16 by default, so `sglang_cfg.dtype` keeps the sampler in BF16 to match.
 
 The example trains with native LoRA, like its parent. To use Megatron Bridge instead, also set `"miles_cfg.megatron_to_hf_mode": "bridge"` and `"miles_cfg.lora_type": "lora"`.
+
+## Image inputs
+
+Three recipes train LoRA adapters on prompts that contain images: `qwen35-9b-vision-lora-16k` on `Qwen/Qwen3.5-9B`, `qwen38-27b-vision-lora-16k` on `Qwen/Qwen3.8-27B` and `qwen4-35b-a3b-vision-lora-16k` on `Qwen/Qwen4-35B-A3B`. Each loads the model with its vision tower. The tower stays frozen, and adapters attach to the language model only.
+
+Send each image as an `ImageChunk` with PNG or JPEG bytes, placed between the model's `<|vision_start|>` and `<|vision_end|>` tokens:
+
+```python
+from tinker.types import EncodedTextChunk, ImageChunk, ModelInput
+
+model_input = ModelInput(
+    chunks=[
+        EncodedTextChunk(tokens=tokens_up_to_vision_start),
+        ImageChunk(data=png_bytes, format="png"),
+        EncodedTextChunk(tokens=tokens_from_vision_end),
+    ]
+)
+```
+
+- An image takes one input position per image token. The trainer computes the count from the image size with the model's image processor.
+- `target_tokens` and `weights` need an entry for every image position. Set those weights to 0.
+- `expected_tokens` is optional. If it is set and differs from the trainer's count, the request fails with both numbers.
+- Text chunks cannot contain the model's image, video or audio placeholder tokens.
+- A request with an image the trainer cannot decode fails by itself. Other clients on the same trainer keep training.
+- Image positions count toward `max_context_length`.
+
+Sampling takes the same image chunks in the prompt, on the base model and on trained adapters:
+
+- Each image chunk in a sampling prompt needs `expected_tokens`. The tinker-cookbook renderers set it.
+- For Qwen4, build prompts with the model's own tokenizer, loaded with `trust_remote_code=True`, because tinker-cookbook 0.8.2 has no Qwen4 renderer. For `expected_tokens`, run the model's image processor on the image and divide the product of its `image_grid_thw` row by 4.
+- If `expected_tokens` differs from the sampler's count, the request fails with both prompt lengths.
+- Prompt logprobs have one entry per position, including image positions.
+
+The OpenAI-compatible API takes images in chat messages as `image_url` parts:
+
+```python
+{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png_base64}"}}
+```
+
+- Send each image as a base64 data URL. A link or a file path fails with a 400, because the sampler does not fetch images.
+- Other media parts, such as video and audio, fail with a 400.
+- `usage.prompt_tokens` includes the image positions.
+
+Every other bundled config rejects image chunks. If a text recipe for the same model is deployed on the same frontend, pass the vision recipe's name as `base_model`. A request by model name can go to the text recipe, which rejects the images.
+
+To accept images on your own Qwen3.5 or Qwen3.8 LoRA config, use `miles-v0.2.0-9e5c16c` with `megatron_to_hf_mode = "raw"`, add the three `miles_cfg.cli_options` overrides from a [vision recipe](../src/spindle/configs/qwen35_9b_vision_lora_16k.py), and set `image_token_id` to the id of the model's `<|image_pad|>` token. Start from a config that trains on one node without context parallel, as the vision recipes do.
+
+Qwen4 needs its own trainer image, sampler image and model provider. Inherit from [its vision recipe](../src/spindle/configs/qwen4_35b_a3b_vision_lora_16k.py) instead.
 
 ## Spec decoding
 
@@ -307,7 +354,7 @@ On a running server, add this as its own config with `spindle add` and pass its 
 | --- | --- |
 | `trainer_*`, `inference_*` | Modal GPU/CPU/memory allocation, scaling, timeouts and Spindle admission limits |
 | `megatron_cfg` | Existing Megatron `EngineModelConfig`; provider, optimizer and distributed options use its native dictionaries |
-| `loom_cfg` | [Loom LoRA](loom.md) rank limit, token budget, head chunk size, expert parallelism and FSDP |
+| `loom_cfg` | [LoomConfig](loom.md#configure-a-trainer) for parallelism, microbatch size, activation checkpointing, rank limit and head chunk size. `cp`, `ep` and `fsdp` default to 1. |
 | `miles_cfg` | Existing `MilesBackendConfig`; `cli_options` supplies additional Miles arguments |
 | `sglang_cfg` | SGLang `ServerArgs` |
 
@@ -327,9 +374,12 @@ Native slots support dense projections, the output head and grouped expert proje
 
 ### Images
 
-`trainer_image` and `inference_image` select the trainer and sampler images. Each takes a built-in name or a `module:attribute` path to a `modal.Image`. The names are listed in [deployment_apps.py](../src/spindle/providers/modal/deployment_apps.py): `loom-v0.2.0`, `miles-v0.1.1-52a7a99`, `miles-v0.1.2-99e1ebe`, `miles-v0.1.2-99e1ebe-glm53`, `miles-v0.1.2-99e1ebe-kpool-glm53`, `miles-v0.2.0-8c5de26`, `miles-v0.2.0-e814245`, `miles-v0.2.0-9e5c16c`, `miles-v0.2.0-9231c96`, `megatron-2d1fa8d` and `megatron-2d1fa8d-fla06` for trainers, and `sglang-v0.5.21-a3e0e17`, `sglang-v0.5.23-c4182b2`, `sglang-v0.5.23-c4182b2-glm53`, `sglang-v0.5.23-e003cf9`, `sglang-v0.5.23-3db151a`, `sglang-v0.5.23-a1e4ba6`, `sglang-v0.5.23-3bcc277`, `sglang-v0.5.23-bd07e3b`, `sglang-v0.5.23-0c95f1a`, `sglang-v0.5.23-0c95f1a-qwen4` and `sglang-v0.5.23-6ce41f3` for samplers. A name is the upstream release followed by the short commit of the Spindle fork that the image installs. A suffix such as `-glm53` marks extra model-specific build steps. The Megatron image has no release, so its name has only the Megatron-LM commit. `miles-v0.1.1-52a7a99`, `miles-v0.1.2-99e1ebe`, `miles-v0.1.2-99e1ebe-glm53`, `miles-v0.1.2-99e1ebe-kpool-glm53` and `miles-v0.2.0-8c5de26` support seeded LoRA initialization (`create_lora_training_client(seed=...)`), and `miles-v0.2.0-8c5de26` also adds Beam LoRA support. `miles-v0.1.1-fdd808c`, `miles-v0.1.2-f2f8447` (DeepSeek-V4.1) and `miles-v0.1.2-464efc9-glm53` (GLM-5.3 Flash) are the images Spindle 0.1.7 and earlier trained on. No bundled config uses them, and states saved on them restore on the newer image of the same release. Use a `module:attribute` path for an image you define in your own code.
+`trainer_image` and `inference_image` select the trainer and sampler images.
+Use a [built-in image name](../src/spindle/providers/modal/deployment_apps.py)
+or a `module:attribute` path to your own `modal.Image`.
 
-Every bundled config sets both images itself rather than inheriting them, so upgrading SGLang or Miles for one config doesn't change any other. If you leave a field empty in your own config, it uses the backend default (`miles-v0.1.1-52a7a99`, `megatron-2d1fa8d` or `sglang-v0.5.23-c4182b2`), and that default can change in a later Spindle release. Loom defaults to `loom-v0.2.0` and `sglang-v0.5.23-6ce41f3`. Set both fields to keep a config on the images it was tested with.
+Bundled recipes pin both images for reproducibility. Custom recipes can omit
+either field to use the backend default, which may change between Spindle releases.
 
 #### Changing an image
 
