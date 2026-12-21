@@ -13,6 +13,7 @@ import loom
 import torch
 import torch.distributed as dist
 from loom.adapters import set_adapter_layout
+from loom.cli import expert_formats
 from loom.layers.linear import attach_configured_lora
 from loom.models import Model, build_model
 from loom.models.deepseek_v41.checkpoint import PRESETS as DEEPSEEK_PRESETS
@@ -280,7 +281,11 @@ class LoomBackend(Backend):
 
 
 def _build_model(
-    spec: LoomBackendConfig, layout: loom.Parallelism, device: torch.device
+    spec: LoomBackendConfig,
+    layout: loom.Parallelism,
+    device: torch.device,
+    *,
+    expert_weights: loom.DType | None,
 ) -> Model:
     maximum = loom.LoRAConfig(
         rank=spec.max_lora_rank,
@@ -311,7 +316,7 @@ def _build_model(
             max_lora_config=maximum,
             num_adapters=spec.num_adapters,
             parallelism=layout,
-            expert_weights=spec.expert_weights,
+            expert_weights=expert_weights,
         )
         if not isinstance(preset, Model):
             raise TypeError("Loom presets must return a Model")
@@ -338,17 +343,20 @@ def build_executor() -> DistributedExecutor:
             num_gpus=spec.dp * spec.cp, cp=spec.cp, ep=spec.ep, fsdp=spec.fsdp
         )
         layout.validate_runtime(world_size)
+        device = torch.device("cuda", torch.cuda.current_device())
+        expert_weights, expert_compute = expert_formats(
+            spec.preset, device, pretrained=True, lora_rank=spec.max_lora_rank
+        )
         config = loom.TrainingConfig(
             parallelism=layout,
+            expert_compute=expert_compute,
             microbatch_tokens=spec.microbatch_tokens,
             head_chunk_size=spec.head_chunk_size,
             activation_checkpointing=ActivationCheckpointing(
                 spec.activation_checkpointing
             ),
         )
-        model = _build_model(
-            spec, layout, torch.device("cuda", torch.cuda.current_device())
-        )
+        model = _build_model(spec, layout, device, expert_weights=expert_weights)
         backend = LoomBackend(
             model,
             config,

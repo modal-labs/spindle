@@ -17,7 +17,6 @@ class Config(BaseConfig):
     loom_cfg = LoomConfig(
         cp=8,
         ep=8,
-        fsdp=1,
         microbatch_tokens=262144,
         activation_checkpointing="layer",
     )

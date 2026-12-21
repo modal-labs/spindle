@@ -28,7 +28,8 @@ def build_qwen_text(directory: Path, device: torch.device, context: int) -> Qwen
     raw = json.loads((directory / "config.json").read_text())
     if raw.get("model_type") != "qwen3_5_text":
         raise ValueError(
-            "The qwen3.5-text preset requires a flat qwen3_5_text checkpoint"
+            "Custom Loom checkpoints must have model_type='qwen3_5_text', "
+            f"got {raw.get('model_type')!r}"
         )
     config = Qwen3_5TextConfig.from_dict(raw)
     if config.max_position_embeddings < context:

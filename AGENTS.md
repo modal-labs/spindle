@@ -19,7 +19,7 @@ These rules apply to everyone who changes this repo, people and coding agents al
 
 ## Bundled Loom recipes
 
-Subclass `BaseConfig` directly so readers can see the full trainer layout in one file. Put `trainer_gpus_per_node` next to a single `loom_cfg = LoomConfig(...)` call. Set `cp`, `ep`, `fsdp` and `microbatch_tokens` explicitly. Include any other Loom settings in that call without inheritance or dotted overrides. Omit `activation_checkpointing` for the default `preact_mxfp8`.
+Subclass `BaseConfig` directly so readers can see the full trainer layout in one file. Put `trainer_gpus_per_node` next to a single `loom_cfg = LoomConfig(...)` call. Set `microbatch_tokens` explicitly. Omit `cp`, `ep` or `fsdp` when the value is 1. Include any other Loom settings in that call without inheritance or dotted overrides. Omit `activation_checkpointing` for the default `preact_mxfp8`.
 
 ## Tests
 

@@ -240,13 +240,14 @@ def resolve_backend_settings(spec, asset_path):
             inference.setdefault("max_loaded_loras", 8)
             inference.setdefault("max_loras_per_batch", 4)
             # The MXFP4 experts require SGLang's Marlin path with legacy Triton LoRA.
-            mxfp4 = lora.expert_weights == "mxfp4"
-            inference.setdefault("lora_backend", "triton" if mxfp4 else "triton_v2")
+            inference.setdefault(
+                "lora_backend", "triton" if lora.is_gpt_oss else "triton_v2"
+            )
             if lora.has_experts:
                 reject_managed_options(spec.sglang_cfg, {"experts_shared_outer_loras"})
             if lora.uses_shared_outer_expert_loras:
                 inference.setdefault(
-                    "moe_runner_backend", "marlin" if mxfp4 else "lora_triton"
+                    "moe_runner_backend", "marlin" if lora.is_gpt_oss else "lora_triton"
                 )
                 inference["experts_shared_outer_loras"] = True
         else:

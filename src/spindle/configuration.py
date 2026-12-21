@@ -4,10 +4,16 @@ from copy import deepcopy
 from typing import Literal, TypedDict
 
 
+LoomActivationCheckpointing = Literal[
+    "preact_mxfp8", "preact_bf16", "layer", "layer_offload"
+]
+
+
 class LoomConfig(TypedDict, total=False):
     """Configure a Loom trainer in a Spindle recipe.
 
-    By default all GPUs split each document. Set `cp=1` for independent replicas.
+    `cp`, `ep` and `fsdp` default to 1. Each GPU processes whole documents
+    independently unless you set `cp` to the number of trainer GPUs.
     Each group packs up to `microbatch_tokens` tokens, including padding.
     Activation checkpointing defaults to `preact_mxfp8`.
     """
@@ -16,10 +22,9 @@ class LoomConfig(TypedDict, total=False):
     ep: int
     fsdp: int
     microbatch_tokens: int
-    activation_checkpointing: Literal["preact_mxfp8", "layer"]
+    activation_checkpointing: LoomActivationCheckpointing
     max_lora_rank: int
     head_chunk_size: int
-    preset: Literal["qwen3.5-text"]
 
 
 def _apply_overrides(values, overrides):

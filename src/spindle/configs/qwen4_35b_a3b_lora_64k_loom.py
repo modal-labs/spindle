@@ -14,7 +14,7 @@ class Config(BaseConfig):
     trainer_image = "loom-v0.3.0"
     trainer_gpu = "B300"
     trainer_gpus_per_node = 2
-    loom_cfg = LoomConfig(cp=2, ep=2, fsdp=1, microbatch_tokens=65536, max_lora_rank=64)
+    loom_cfg = LoomConfig(cp=2, ep=2, microbatch_tokens=65536, max_lora_rank=64)
 
     trainer_max_clients_per_instance = 4
     sampler_persistence_concurrency = 4

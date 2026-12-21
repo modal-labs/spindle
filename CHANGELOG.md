@@ -7,9 +7,15 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 ### Changed
 
 - The opt-in [Loom recipes](docs/loom.md) now use `loom-v0.3.0`. Custom recipes pinned to `loom-v0.2.0` should switch to the new trainer image. The Tinker client API is unchanged.
-- Each Loom recipe now lists its parallelism and microbatch size in a typed `LoomConfig`. Spindle derives data parallelism from the GPU count and `cp`. In custom recipes, replace `dp=trainer_gpus_per_node` with `cp=1` and remove any `dp=1` setting.
+- Each Loom recipe now lists its parallelism and microbatch size in a typed `LoomConfig`. In custom recipes, remove `dp` and set `cp`, `ep` and `fsdp` only when greater than 1. Each GPU processes whole documents independently by default. To keep splitting documents across GPUs, set `cp` to the GPU count. Set `ep` explicitly to keep sharding experts.
+- For [custom Qwen3.5 text checkpoints](docs/deployment-configs.md#text-only-qwen35-checkpoints), remove `loom_cfg.preset` and keep the full commit SHA in `weights_revision`.
+- On B300, Loom now uses W4A4 kernels for GPT-OSS routed experts. This changes training numerics. Sampler settings are unchanged.
 - Loom skips optimizer updates for adapters with no active targets. A fully masked batch leaves the weights, Adam moments and step counter unchanged.
 - Loom training checkpoints now save Adam state for each adapter parameter. Load weights from `hf_peft_lora_v1` checkpoints with `create_training_client_from_state` to start with a fresh optimizer. The earlier `loom.native.v1` format is no longer supported.
+
+### Fixed
+
+- Loom now exports the correct sampler target names when an Inkling recipe uses a model alias.
 
 ## 0.2.0 - 2026-12-18
 

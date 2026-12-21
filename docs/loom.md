@@ -10,28 +10,30 @@ Follow the [server setup](../README.md#set-up-the-server), then select Loom in t
 uv run spindle deploy gpt-oss-20b-lora-32k-loom qwen35-9b-instruct-lora-32k-loom
 ```
 
-The 32K recipes support 32,768 tokens per document and LoRA ranks from 1 through 32. The Qwen3.5 0.8B trainer supports eight concurrent adapters and eight parallel sampler exports. It uses two data-parallel replicas. Each GPU packs up to 32,768 tokens per microbatch and processes whole documents. The other 32K trainers support two concurrent adapters.
+The 32K recipes support 32,768 tokens per document and LoRA ranks from 1 through 32. The microbatch column shows how many tokens the trainer can pack together across documents. The Qwen3.5 0.8B trainer supports eight concurrent adapters and eight parallel sampler exports. It uses two data-parallel replicas. Each GPU packs up to 32,768 tokens per microbatch and processes whole documents. The other 32K trainers support two concurrent adapters.
 
-| Recipe | Base model | Trainer | Per sampler |
-| --- | --- | --- | --- |
-| `gpt-oss-20b-lora-32k-loom` | openai/gpt-oss-20b | 2 × B300 | H200 |
-| `gpt-oss-120b-lora-32k-loom` | openai/gpt-oss-120b | 2 × B300 | H200 |
-| `qwen3-4b-lora-32k-loom` | Qwen/Qwen3-4B | B300 | B200 |
-| `qwen3-8b-lora-32k-loom` | Qwen/Qwen3-8B | 2 × B300 | B200 |
-| `qwen35-0-8b-lora-32k-loom` | Qwen/Qwen3.5-0.8B | 2 × B300 | B200 |
-| `qwen35-4b-lora-32k-loom` | Qwen/Qwen3.5-4B | 2 × B300 | B200 |
-| `qwen35-9b-instruct-lora-32k-loom` | Qwen/Qwen3.5-9B | 2 × B300 | B200 |
-| `qwen35-35b-a3b-lora-32k-loom` | Qwen/Qwen3.5-35B-A3B | 2 × B300 | 2 × B200 |
+| Recipe | Base model | Trainer | Microbatch | Per sampler |
+| --- | --- | --- | ---: | --- |
+| `gpt-oss-20b-lora-32k-loom` | openai/gpt-oss-20b | 2 × B300 | 128K | H200 |
+| `gpt-oss-120b-lora-32k-loom` | openai/gpt-oss-120b | 2 × B300 | 128K | H200 |
+| `qwen3-4b-lora-32k-loom` | Qwen/Qwen3-4B | B300 | 32K | B200 |
+| `qwen3-8b-lora-32k-loom` | Qwen/Qwen3-8B | 2 × B300 | 64K | B200 |
+| `qwen35-0-8b-lora-32k-loom` | Qwen/Qwen3.5-0.8B | 2 × B300 | 32K | B200 |
+| `qwen35-4b-lora-32k-loom` | Qwen/Qwen3.5-4B | 2 × B300 | 64K | B200 |
+| `qwen35-9b-instruct-lora-32k-loom` | Qwen/Qwen3.5-9B | 2 × B300 | 32K | B200 |
+| `qwen35-35b-a3b-lora-32k-loom` | Qwen/Qwen3.5-35B-A3B | 2 × B300 | 64K | 2 × B200 |
+
+On B300, GPT-OSS uses MXFP4 for both weights and activations (W4A4) in the routed expert forward pass. Loom uses MXFP8 to compute input gradients for those experts.
 
 The long-context recipes support four concurrent adapters per trainer and four parallel sampler exports. They allow sampling mask and probability capture for score centering. For unfiltered probability capture use `temperature=1`. The sampler returns the 32 most likely tokens and the sampled token without changing the distribution. For other temperatures use greedy sampling or set `top_k` between 1 and 4096.
 
-| Recipe | Trainer | Per sampler | Max rank | Tinker LoRA settings |
-| --- | --- | --- | --- | --- |
-| `qwen4-35b-a3b-lora-64k-loom` | 2 × B300 | B300 | 64 | Defaults |
-| `qwen4-35b-a3b-lora-256k-loom` | 2 × B300 | B300 | 64 | Defaults |
-| `deepseek-v41-flash-1214-lora-128k-loom` | 4 × B300 | 4 × B300 | 32 | `train_unembed=False` |
-| `deepseek-v41-flash-1214-lora-256k-loom` | 8 × B300 | 4 × B300 | 32 | `train_unembed=False` |
-| `inkling2-small-lora-128k-loom` | 8 × B300 | 4 × B300 | 32 | `train_mlp=False` |
+| Recipe | Trainer | Microbatch | Per sampler | Max rank | Tinker LoRA settings |
+| --- | --- | ---: | --- | --- | --- |
+| `qwen4-35b-a3b-lora-64k-loom` | 2 × B300 | 64K | B300 | 64 | Defaults |
+| `qwen4-35b-a3b-lora-256k-loom` | 2 × B300 | 256K | B300 | 64 | Defaults |
+| `deepseek-v41-flash-1214-lora-128k-loom` | 4 × B300 | 128K | 4 × B300 | 32 | `train_unembed=False` |
+| `deepseek-v41-flash-1214-lora-256k-loom` | 8 × B300 | 256K | 4 × B300 | 32 | `train_unembed=False` |
+| `inkling2-small-lora-128k-loom` | 8 × B300 | 128K | 4 × B300 | 32 | `train_mlp=False` |
 
 Pass the settings in the last column to `service.create_lora_training_client`. DeepSeek trains attention and shared experts. Inkling trains attention and the output head. Both leave routed experts frozen.
 
@@ -94,19 +96,19 @@ See the [Qwen3.5-9B MATH comparison](lora_validation.md#qwen35-9b-on-math-with-l
 
 Start with a [bundled recipe](../src/spindle/configs/qwen35_35b_a3b_lora_32k_loom.py) or set `backend = "loom"` and `parameterization = "lora"` in a [deployment config](deployment-configs.md). Spindle pins the trainer and sampler to the same [checkpoint revision](../src/spindle/backends/loom_config.py).
 
-The Qwen3.5 35B recipe uses two GPUs. They share the work on each document and split the experts and model parameters between them. The three parallelism settings all refer to the same two GPUs.
+The Qwen3.5 35B recipe uses two GPUs. They share the work on each document and split the experts and model parameters between them. The three parallelism settings all refer to the same two GPUs. A 64K microbatch can fit two 32K documents or several shorter ones. A 64K microbatch can fit two 32K documents or several shorter ones.
 
 ```python
 from spindle.configuration import LoomConfig
 
 trainer_gpus_per_node = 2
-loom_cfg = LoomConfig(cp=2, ep=2, fsdp=2, microbatch_tokens=32768)
+loom_cfg = LoomConfig(cp=2, ep=2, fsdp=2, microbatch_tokens=65536)
 ```
 
-- By default, all trainer GPUs form one context-parallel group (`cp=trainer_gpus_per_node`). The other supported layout uses independent replicas (`cp=1`, `ep=1`, `fsdp=1`). Each GPU then processes whole documents.
-- `ep` shards experts and `fsdp` shards parameters. Both must divide the GPU count. By default, MoE models use `ep=cp`, dense models use `ep=1` and all models use `fsdp=1`. GPT-OSS uses MXFP4 experts.
+- `cp`, `ep` and `fsdp` each default to 1, so each GPU processes whole documents independently. To split each document across all trainer GPUs, set `cp` to `trainer_gpus_per_node`.
+- With context parallelism, you can also shard experts with `ep` and parameters with `fsdp`. Both must divide the GPU count.
 - `microbatch_tokens` is the token budget per group, including padding. It must fit the longest document. With context parallelism it must be a multiple of twice the group size. Increase it above `max_context_length` to pack more documents together.
-- `activation_checkpointing` defaults to `preact_mxfp8`. The DeepSeek recipes and Qwen4 at 256K use `layer` to save memory by recomputing whole layers.
+- `activation_checkpointing` saves preactivations in MXFP8 by default (`preact_mxfp8`). Use `preact_bf16` to store them in BF16. To save GPU memory, `layer` recomputes whole layers and `layer_offload` also moves layer inputs to host memory.
 - `head_chunk_size` limits how many positions the output head scores at once. It defaults to 4096.
 - `trainer_max_clients_per_instance` sets the number of adapter slots. `loom_cfg.max_lora_rank` sets the rank limit for both trainer and sampler and defaults to 32. Each Tinker client must enable at least one supported training target.
 - Keep checkpoint persistence concurrency at one. A separate process serializes and writes training checkpoints. Increase `sampler_persistence_concurrency` to publish multiple adapters in parallel. After all ranks capture a snapshot, rank zero sends the CPU copy to background workers and batches storage commits. Training can resume after capture. Wait for the save future before consuming the result or stopping the trainer.

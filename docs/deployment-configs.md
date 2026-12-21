@@ -136,7 +136,7 @@ config = Config()
 
 ### Text-only Qwen3.5 checkpoints
 
-A Qwen3.5 checkpoint saved from `Qwen3_5ForCausalLM` has no vision tower and a flat config whose `model_type` is `qwen3_5_text`. For dense Qwen3.5 text checkpoints, Loom reads the vocabulary size, tied embeddings and decoder dimensions from the checkpoint. Pin the full Hugging Face commit SHA so both workers use the same files. Include the tokenizer with any added tokens in the repository.
+A Qwen3.5 checkpoint saved from `Qwen3_5ForCausalLM` has no vision tower and a flat config whose `model_type` is `qwen3_5_text`. For dense Qwen3.5 text checkpoints, Loom reads the vocabulary size, tied embeddings and decoder dimensions from the checkpoint. For repositories outside the built-in presets, pin the full Hugging Face commit SHA. The trainer checks the model type when it loads the checkpoint. Include the tokenizer with any added tokens in the repository.
 
 ```python
 from spindle.configs.qwen35_0_8b_lora_32k_loom import Config
@@ -145,7 +145,6 @@ config = Config(overrides={
     "name": "my-qwen35-text-loom",
     "model": "my-org/my-qwen35-0.8b-text",
     "weights_revision": "<40-character commit SHA>",
-    "loom_cfg.preset": "qwen3.5-text",
 })
 ```
 
@@ -307,7 +306,7 @@ On a running server, add this as its own config with `spindle add` and pass its 
 | --- | --- |
 | `trainer_*`, `inference_*` | Modal GPU/CPU/memory allocation, scaling, timeouts and Spindle admission limits |
 | `megatron_cfg` | Existing Megatron `EngineModelConfig`; provider, optimizer and distributed options use its native dictionaries |
-| `loom_cfg` | [LoomConfig](loom.md#configure-a-trainer) for parallelism, microbatch size, activation checkpointing, rank limit and head chunk size |
+| `loom_cfg` | [LoomConfig](loom.md#configure-a-trainer) for parallelism, microbatch size, activation checkpointing, rank limit and head chunk size. `cp`, `ep` and `fsdp` default to 1. |
 | `miles_cfg` | Existing `MilesBackendConfig`; `cli_options` supplies additional Miles arguments |
 | `sglang_cfg` | SGLang `ServerArgs` |
 

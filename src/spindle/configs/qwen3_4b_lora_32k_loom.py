@@ -10,7 +10,7 @@ class Config(BaseConfig):
     trainer_image = "loom-v0.3.0"
     trainer_gpu = "B300"
     trainer_gpus_per_node = 1
-    loom_cfg = LoomConfig(cp=1, ep=1, fsdp=1, microbatch_tokens=32768)
+    loom_cfg = LoomConfig(microbatch_tokens=32768)
 
     trainer_max_clients_per_instance = 2
     trainer_cpu = 32

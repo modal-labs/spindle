@@ -22,7 +22,7 @@ def test_long_context_loom_deployments(
     sampler = deployment.inference_settings
     assert trainer["cp"] == trainer["ep"] == cp
     assert trainer["fsdp"] == 1
-    assert trainer["microbatch_tokens"] == sampler["context_length"] == context
+    assert trainer["max_context_length"] == sampler["context_length"] == context
     assert trainer["max_lora_rank"] == sampler["max_lora_rank"] == rank
     assert trainer["activation_checkpointing"] == checkpointing
     assert sampler["tp_size"] == tp
@@ -45,8 +45,23 @@ def test_long_context_loom_deployments(
         assert sampler["lora_backend"] == "triton"
 
 
+@pytest.mark.parametrize("mode", ["preact_bf16", "layer_offload"])
+def test_loom_checkpointing_override(mode: str) -> None:
+    recipe = Qwen35Loom(overrides={"loom_cfg.activation_checkpointing": mode})
+    deployment = DeploymentConfig.create(recipe)
+    assert deployment.trainer_settings["loom"]["activation_checkpointing"] == mode
+
+
+def test_context_parallelism_does_not_enable_expert_parallelism() -> None:
+    recipe = load(config_path("gpt-oss-20b-lora-32k-loom"))
+    recipe.loom_cfg = {"cp": 2}
+    trainer = DeploymentConfig.create(recipe).trainer_settings["loom"]
+    assert trainer["cp"] == 2
+    assert trainer["ep"] == 1
+
+
 def test_fsdp_is_opt_in_and_only_changes_the_trainer() -> None:
-    default = DeploymentConfig.create(Qwen35Loom(loom_cfg={}))
+    default = DeploymentConfig.create(Qwen35Loom(loom_cfg={"cp": 2}))
     sharded = DeploymentConfig.create(Qwen35Loom())
     assert default.trainer_settings["loom"]["cp"] == 2
     assert default.trainer_settings["loom"]["fsdp"] == 1
@@ -84,6 +99,8 @@ def test_loom_allows_parallel_sampler_persistence_and_sampling_stability() -> No
         ({"stability_info.routed_experts": "allowed"}, "routed_experts"),
         ({"trainer_gpus_per_node": 4, "loom_cfg.cp": 2}, "cp must be"),
         ({"loom_cfg.dp": 2}, "managed"),
+        ({"loom_cfg.preset": "qwen3.5-text"}, "managed"),
+        ({"loom_cfg.activation_checkpointing": "off"}, "activation_checkpointing"),
         ({"loom_cfg.cp": 1}, "requires cp=ep=fsdp=1"),
         ({"loom_cfg.ep": 2}, "experts"),
         ({"loom_cfg.fsdp": 3}, "must divide"),
@@ -118,12 +135,12 @@ def test_qwen35_08b_loom_deployment() -> None:
 def test_custom_qwen35_text_pins_both_workers() -> None:
     recipe = load(config_path("qwen35-0-8b-lora-32k-loom"))
     recipe.model = "example/custom-text"
-    recipe.loom_cfg["preset"] = "qwen3.5-text"
     with pytest.raises(ValueError, match="weights_revision"):
         DeploymentConfig.create(recipe)
     recipe.weights_revision = "a" * 40
     deployment = DeploymentConfig.create(recipe)
     trainer = deployment.trainer_settings["loom"]
+    assert trainer["preset"] == "qwen3.5-text"
     assert trainer["hf_checkpoint"] == deployment.asset_path
     assert deployment.asset_path.endswith(f"/{recipe.model}/{recipe.weights_revision}")
     assert trainer["dp"] == 2 and trainer["cp"] == 1
