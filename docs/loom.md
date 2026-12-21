@@ -34,6 +34,7 @@ The long-context recipes support four concurrent adapters per trainer and four p
 | `deepseek-v41-flash-1214-lora-128k-loom` | 4 × B300 | 128K | 4 × B300 | 32 | `train_unembed=False` |
 | `deepseek-v41-flash-1214-lora-256k-loom` | 8 × B300 | 256K | 4 × B300 | 32 | `train_unembed=False` |
 | `inkling2-small-lora-128k-loom` | 8 × B300 | 128K | 4 × B300 | 32 | `train_mlp=False` |
+| `inkling2-small-lora-256k-loom` | 8 × B300 | 256K | 4 × B300 | 32 | `train_mlp=False` |
 
 Pass the settings in the last column to `service.create_lora_training_client`. DeepSeek trains attention and shared experts. Inkling trains attention and the output head. Both leave routed experts frozen.
 

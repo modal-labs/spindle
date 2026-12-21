@@ -9,6 +9,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 - Add `qwen35-9b-vision-lora-16k`, a Qwen3.5-9B LoRA recipe that trains on prompts with images. Send images as `ImageChunk`s in `ModelInput`, for training and for sampling, or as base64 `image_url` parts in OpenAI chat messages; the vision tower stays frozen. See [Image inputs](docs/deployment-configs.md#image-inputs).
 - Add `qwen38-27b-vision-lora-16k`, the same image support on Qwen3.8-27B.
 - Add `qwen4-35b-a3b-vision-lora-16k`, the same image support on Qwen4-35B-A3B.
+- Add `inkling2-small-lora-256k-loom`, an opt-in [Loom recipe](docs/loom.md) that trains Inkling-2-Small on documents up to 262,144 tokens. It uses the same eight-B300 trainer and four-B300 sampler as the 128K recipe.
 
 ### Changed
 
