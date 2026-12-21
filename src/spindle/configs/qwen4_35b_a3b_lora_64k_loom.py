@@ -20,11 +20,7 @@ class Config(BaseConfig):
     sampler_persistence_concurrency = 4
     trainer_cpu = 32
     trainer_memory_mib = 262144
-    trainer_env = {
-        "HF_MODULES_CACHE": "/tmp/huggingface/modules",
-        "TORCHINDUCTOR_COMPILE_THREADS": "2",
-        "CUBLAS_WORKSPACE_CONFIG": ":4096:8",
-    }
+    trainer_env = {"CUBLAS_WORKSPACE_CONFIG": ":4096:8"}
 
     inference_image = "sglang-v0.5.23-0c95f1a-qwen4"
     inference_gpu = "B300"

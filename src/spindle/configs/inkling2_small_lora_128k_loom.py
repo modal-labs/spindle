@@ -21,10 +21,6 @@ class Config(BaseConfig):
     trainer_cpu = 32
     trainer_memory_mib = 393216
     trainer_disk_mib = 600_000
-    trainer_env = {
-        "HF_MODULES_CACHE": "/tmp/huggingface/modules",
-        "TORCHINDUCTOR_COMPILE_THREADS": "2",
-    }
 
     inference_image = "sglang-inkling2-a2e3c49-head"
     inference_gpu = "B300"

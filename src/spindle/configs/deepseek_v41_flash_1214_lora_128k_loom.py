@@ -27,10 +27,6 @@ class Config(BaseConfig):
     # The Engram tables stay in pinned host memory while loading the other weights.
     trainer_memory_mib = 524288
     trainer_disk_mib = 600_000
-    trainer_env = {
-        "HF_MODULES_CACHE": "/tmp/huggingface/modules",
-        "TORCHINDUCTOR_COMPILE_THREADS": "2",
-    }
 
     inference_image = "sglang-v0.5.23-8426953"
     inference_gpu = "B300"
