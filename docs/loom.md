@@ -86,7 +86,7 @@ sampler = trainer.save_weights_and_get_sampling_client()
 
 Use the new sampler for the next rollout. To resume training, save with `trainer.save_state(name)` and pass the resulting path to `service.create_training_client_from_state_with_optimizer(path)`. A Loom training checkpoint requires the same model revision and LoRA settings. A sampler export contains only the adapter weights and configuration.
 
-Training checkpoints store Hugging Face PEFT weights and Loom optimizer state separately (`hf_peft_lora_v2`). You can resume after increasing `max_lora_rank` or from compatible Miles v0.2.0 distributed checkpoints. For older `hf_peft_lora_v1` checkpoints, load the weights with `service.create_training_client_from_state(path)` to start with a fresh optimizer.
+Training checkpoints store Hugging Face PEFT weights and Loom optimizer state separately (`hf_peft_lora_v2`). You can resume after increasing `max_lora_rank` or from compatible Miles v0.2.0 distributed checkpoints. For older `hf_peft_lora_v1` checkpoints, load the weights with `service.create_training_client_from_state(path)` to start with a fresh optimizer. The earlier `loom.native.v1` format is no longer supported.
 
 See the [Qwen3.5-9B MATH comparison](lora_validation.md#qwen35-9b-on-math-with-loom-and-miles) for reward curves from Loom, Miles/Megatron and Tinker over 180 training batches.
 

@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -17,6 +18,7 @@ from tinker import AdamParams, Datum, LoraConfig, ModelInput, TensorData
 
 from spindle.backends.contract import ForwardBatch, ForwardItem, ModelSpec
 from spindle.backends.loom_config import LoomBackendConfig
+from spindle.backends.loom_hf_checkpoint import peft_tensors
 from spindle.deployments import DeploymentConfig, config_path, load
 from spindle.errors import BackendFailed, EngineSaturated
 from spindle.inference.bulletin import SnapshotBulletin
@@ -167,6 +169,59 @@ def test_data_and_context_parallel_batches_match_serial(
     tmp_path: Path,
 ) -> None:
     pytest.importorskip("loom._testing").run_cpu_workers(_replica_worker, tmp_path)
+
+
+def _restore_worker(rank: int, root: Path) -> None:
+    testing = pytest.importorskip("loom._testing")
+    torch.distributed.init_process_group(
+        "gloo", init_method=(root / "store").as_uri(), rank=rank, world_size=2
+    )
+    try:
+        config = loom.TrainingConfig(
+            parallelism=loom.Parallelism(num_gpus=2, cp=2, ep=2),
+            microbatch_tokens=8,
+            head_chunk_size=2,
+        )
+        with (
+            testing.reference_ep(),
+            closing(
+                LoomBackend(
+                    testing.build_test_gpt_oss(max_lora_rank=4, num_adapters=2),
+                    config,
+                    base_model="tiny",
+                    checkpoint_dir=root,
+                    command_group=torch.distributed.group.WORLD,
+                )
+            ) as backend,
+        ):
+            backend.accept_model("a", SPEC)
+            snapshot = backend.trainer.capture_adapter(slot=0)
+            target = root / "step" / "a"
+
+            def refresh() -> None:
+                assert rank == 0 and snapshot is not None
+                weights = peft_tensors(snapshot.weights)
+                if not target.exists():
+                    target.mkdir(parents=True)
+                    # Only rank 1 owns the corrupt expert.
+                    key = next(
+                        k for k, v in weights.items() if v.ndim == 3 and v.size(0) == 4
+                    )
+                    weights[key] = weights[key].clone()
+                    weights[key][-1].fill_(float("nan"))
+                save_file(weights, target / "adapter_model.safetensors")
+
+            backend.snapshots.volume = Mock(reload=refresh)
+            message = "Nonfinite" if rank else "could not agree"
+            with pytest.raises(ValueError, match=message):
+                backend.load_checkpoint("a", str(target))
+            backend.load_checkpoint("a", str(target))
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+def test_shared_mount_refresh_and_retry_after_invalid_expert(tmp_path: Path) -> None:
+    pytest.importorskip("loom._testing").run_cpu_workers(_restore_worker, tmp_path)
 
 
 def test_multi_target_loss_and_masked_step(backend: LoomBackend) -> None:

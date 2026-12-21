@@ -432,6 +432,11 @@ class LoomSnapshots:
         except ValueError:
             raise
         except Exception as exc:
+            # Loom rejects the restore on every rank before writing any weights.
+            if str(exc).startswith("Inconsistent adapter load request"):
+                raise ValueError(
+                    "Loom ranks could not agree on the checkpoint"
+                ) from exc
             raise BackendFailed(
                 f"Loom failed to restore adapter slot {slot}: {exc}"
             ) from exc

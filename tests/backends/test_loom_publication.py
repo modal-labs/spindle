@@ -14,7 +14,6 @@ from safetensors.torch import load_file, save_file
 from stitch.types import VersionRef
 from tinker import LoraConfig
 
-from spindle.backends import loom_publication as publication
 from spindle.backends.loom_hf_checkpoint import peft_tensors, read_checkpoint
 from spindle.backends.loom_publication import (
     _install_checkpoint,
@@ -315,60 +314,3 @@ def test_peft_import_rejoins_gdn_and_rejects_independent_a_factors(
     save_file(hf, path)
     with pytest.raises(ValueError, match="independent GDN"):
         read_checkpoint(tmp_path, shapes, rank=4, restore_optimizer=False, miles=False)
-
-
-def test_shared_checkpoint_mount_is_refreshed_before_readers_start(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    loom = pytest.importorskip("loom")
-    target = tmp_path / "step" / "adapter"
-    target.mkdir(parents=True)
-    volume = Mock()
-    events: list[str] = []
-
-    def refresh() -> None:
-        events.append("reload")
-        save_file(
-            {"layer.lora_A.weight": torch.ones(4, 2)},
-            target / "adapter_model.safetensors",
-        )
-
-    volume.reload.side_effect = refresh
-    monkeypatch.setattr(publication, "_volume", lambda name: volume)
-    decisions: list[list[object]] = []
-
-    def broadcast(values: list[object], **kwargs: object) -> None:
-        if values[0] is None:
-            values[:] = decisions.pop(0)
-        else:
-            decisions.append(values.copy())
-
-    monkeypatch.setattr(publication.dist, "broadcast_object_list", broadcast)
-    monkeypatch.setattr(publication.dist, "get_rank", Mock(side_effect=[0, 1]))
-    monkeypatch.setattr(publication.dist, "all_reduce", Mock())
-
-    def restore(snapshot: loom.LoRASnapshot, *, slot: int) -> None:
-        assert snapshot.weights["layer.lora_A.weight"].sum() == 8
-        events.append("restore")
-
-    trainer = Mock()
-    trainer.capture_adapter.side_effect = [
-        loom.LoRASnapshot({}, {"layer.lora_A.weight": torch.zeros(4, 2)}),
-        None,
-    ]
-    trainer.restore_adapter.side_effect = restore
-    for _ in range(2):
-        snapshots = publication.LoomSnapshots(
-            trainer,
-            checkpoint_dir=tmp_path,
-            base_model="tiny",
-            revision=None,
-            command_group=Mock(),
-        )
-        try:
-            snapshots.load_checkpoint(
-                str(target), slot=0, lora_config=LoraConfig(rank=4)
-            )
-        finally:
-            snapshots.close()
-    assert events == ["reload", "restore", "restore"]
