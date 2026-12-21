@@ -18,7 +18,7 @@ from torch import Tensor
 from spindle.stability.codec import REPLAY_FIELDS
 
 from .contract import ForwardBatch
-from .loom_replay import compute_replay_loss_chunk
+from .loom_replay import ReplaySupport, compute_replay_loss_chunk
 from .lora_data import (
     PreparedBatch,
     build_outputs,
@@ -31,20 +31,13 @@ from .score_centering import REPLAY_LOSSES, is_head_tail, validate_support
 
 
 @dataclass
-class _Replay:
-    mask_ids: Tensor
-    mask_offsets: Tensor
-    mask_logprobs: Tensor
-
-
-@dataclass
 class _Loss:
     weights: Tensor
     advantages: Tensor | None
     sampling: Tensor | None
     loss: str
     config: dict[str, float]
-    replay: _Replay | None
+    replay: ReplaySupport | None
 
     def __call__(self, chunk: loom.LossChunk) -> tuple[Tensor, dict[str, Tensor]]:
         weights = chunk.gather(self.weights).masked_fill_(~chunk.mask, 0)
@@ -57,17 +50,13 @@ class _Loss:
             advantages = chunk.gather(self.advantages)
             if self.replay is not None:
                 sampled, losses, diagnostics = compute_replay_loss_chunk(
-                    chunk.logits,
-                    positions=chunk.row_indices + 1,
-                    labels=chunk.target_ids,
-                    weights=weights,
-                    sampling_logprobs=sampling,
-                    advantages=advantages,
-                    sampling_mask_ids=self.replay.mask_ids,
-                    sampling_mask_offsets=self.replay.mask_offsets,
-                    sampling_mask_logprobs=self.replay.mask_logprobs,
-                    loss_fn=self.loss,
-                    loss_config=self.config,
+                    chunk,
+                    self.replay,
+                    weights,
+                    sampling,
+                    advantages,
+                    self.loss,
+                    self.config,
                 )
                 # Replay uses the sampler temperature and support.
                 return losses.sum(), {
@@ -165,16 +154,18 @@ def _packs(prepared: PreparedBatch, cp: int, budget: int) -> Iterator[slice]:
     yield slice(start, len(widths))
 
 
-def _pack_replay(rows: tuple[dict[str, Any], ...], device: torch.device) -> _Replay:
+def _pack_replay(
+    rows: tuple[dict[str, Any], ...], device: torch.device, *, centered: bool
+) -> ReplaySupport:
     lengths = torch.cat([row["sampling_mask_offsets"].diff() for row in rows])
     # Offset zero is empty support for Loom padding (row_indices == -1).
     offsets = torch.cat((lengths.new_zeros(2), lengths)).cumsum(0)
-    return _Replay(
-        mask_ids=torch.cat([row["sampling_mask_ids"] for row in rows]).to(device),
-        mask_offsets=offsets.to(device),
-        mask_logprobs=torch.cat([row["sampling_mask_logprobs"] for row in rows]).to(
-            device
-        ),
+    return ReplaySupport(
+        ids=torch.cat([row["sampling_mask_ids"] for row in rows]).to(device),
+        offsets=offsets.to(device),
+        logprobs=torch.cat([row["sampling_mask_logprobs"] for row in rows]).to(device)
+        if centered
+        else None,
     )
 
 
@@ -209,7 +200,9 @@ def _pack(
         field("sampling_logprobs") if rl else None,
         loss,
         config,
-        _pack_replay(rows, device) if loss in REPLAY_LOSSES else None,
+        _pack_replay(rows, device, centered=loss != "mis")
+        if loss in REPLAY_LOSSES
+        else None,
     )
 
 
@@ -231,23 +224,22 @@ def _execute_local(
         metrics = {k: v[0].cpu() for k, v in result.metrics.items()}
         losses = metrics.pop("losses")
         scores = metrics.pop("sampled") if loss.replay else result.logprobs[0].cpu()
-        trained = loss.weights[0].ne(0).cpu() if loss.replay else None
         del result, micro, loss
         start = 0
-        for n in prepared.target_lengths[selection]:
-            span = slice(start, start + n)
+        for _, row in prepared.slot_rows[selection]:
+            span = slice(start, start + row["target_len"])
             record: dict[str, Any] = {
                 "logprobs": scores[span].numpy(),
                 "loss": float(losses[span].sum()),
             }
-            if trained is not None:
-                active = trained[span]
+            if metrics:
+                active = torch.from_numpy(row["weights"]).ne(0)
                 summary = {"tokens": float(active.sum())}
                 for key, values in metrics.items():
                     summary[key] = float(values[span][active].sum())
                 record["metrics"] = summary
             outputs.append(record)
-            start += n
+            start = span.stop
     return outputs
 
 
