@@ -3,6 +3,7 @@ import os
 import sys
 import threading
 from datetime import timedelta
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -347,7 +348,10 @@ def test_checkpoint_persist_failure_is_returned() -> None:
     asyncio.run(run())
 
 
-def test_initializes_distributed_runtime_from_environment(monkeypatch) -> None:
+@pytest.mark.parametrize("rank_zero_only", [False, True])
+def test_initializes_distributed_runtime_from_environment(
+    monkeypatch: pytest.MonkeyPatch, rank_zero_only: bool
+) -> None:
     calls = []
     distributed = ModuleType("torch.distributed")
     distributed.init_process_group = lambda **kwargs: calls.append(("init", kwargs))
@@ -361,19 +365,15 @@ def test_initializes_distributed_runtime_from_environment(monkeypatch) -> None:
     monkeypatch.setenv("LOCAL_RANK", "3")
     monkeypatch.setenv("WORLD_SIZE", "2")
 
-    (
-        command_group,
-        checkpoint_persistence_group,
-        sampler_persistence_group,
-    ) = initialize_distributed_runtime()
-
-    assert command_group == "gloo"
-    assert checkpoint_persistence_group == "gloo"
-    assert sampler_persistence_group == "gloo"
+    if rank_zero_only:
+        groups = initialize_distributed_runtime(distributed_persistence=False)
+        assert groups == ("gloo", None, None)
+    else:
+        assert initialize_distributed_runtime() == ("gloo", "gloo", "gloo")
     assert calls[0] == ("device", 3)
     # Compute collectives retain their own timeout policy.
     assert calls[1] == ("init", {"backend": "nccl", "world_size": 2, "rank": 1})
-    assert len(calls[2:]) == 3
+    assert len(calls[2:]) == (1 if rank_zero_only else 3)
     for kind, options in calls[2:]:
         assert kind == "group"
         assert options["backend"] == "gloo"
@@ -382,55 +382,58 @@ def test_initializes_distributed_runtime_from_environment(monkeypatch) -> None:
         assert options["timeout"] > timedelta(hours=24)
 
 
-def test_persistence_operations_use_separate_groups(monkeypatch) -> None:
-    calls = []
-    executor = DistributedExecutor(
-        RecordingBackend(),
-        checkpoint_persistence_group="checkpoints",
-        sampler_persistence_group="samplers",
+def _check_snapshot_ranks(rank: int, rendezvous: str) -> None:
+    # The subprocess starts only when the test host has Torch.
+    import torch.distributed as dist
+
+    async def save(executor: DistributedExecutor) -> None:
+        writes = []
+        for kind, fields in (
+            (OperationKind.SAVE_WEIGHTS, {"name": "step-1"}),
+            (OperationKind.SAVE_WEIGHTS_FOR_SAMPLER, {"publish_version": 1}),
+        ):
+            payload = parse_operation_payload(kind, fields)
+            capture = await executor.capture_snapshot("model-a", kind, payload)
+            writes.append(executor.persist_snapshot("model-a", kind, payload, capture))
+        await asyncio.gather(*writes)
+        await executor.close()
+
+    timeout = timedelta(seconds=30)
+    dist.init_process_group(
+        "gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timeout
     )
+    try:
+        for distributed in (True, False):
+            backend = RecordingBackend()
+            executor = DistributedExecutor(
+                backend,
+                command_group=dist.group.WORLD,
+                checkpoint_persistence_group=dist.new_group(timeout=timeout)
+                if distributed
+                else None,
+                sampler_persistence_group=dist.new_group(timeout=timeout)
+                if distributed
+                else None,
+            )
+            if rank == 0:
+                asyncio.run(save(executor))
+            else:
+                executor.run_follower_loop()
 
-    def dispatch(group, method, args, kwargs=None):
-        calls.append((group, method))
-        return "/checkpoints/step-1" if method == "persist_checkpoint" else None
+            methods = [call[0] for call in backend.calls]
+            assert methods[:2] == ["capture_checkpoint", "capture_sampler_snapshot"]
+            writes = ["persist_checkpoint", "publish_sampler_snapshot"]
+            assert sorted(methods[2:-1]) == (writes if distributed or rank == 0 else [])
+            assert methods[-1] == "close"
+    finally:
+        dist.destroy_process_group()
 
-    monkeypatch.setattr(executor, "_dispatch", dispatch)
 
-    async def run() -> None:
-        checkpoint_payload = parse_operation_payload(
-            OperationKind.SAVE_WEIGHTS,
-            {"name": "step-1"},
-        )
-        await executor.persist_snapshot(
-            "model-a",
-            OperationKind.SAVE_WEIGHTS,
-            checkpoint_payload,
-            {
-                "model_id": "model-a",
-                "snapshot_id": "snapshot-1",
-                "destination": "step-1",
-            },
-        )
-        sampler_payload = parse_operation_payload(
-            OperationKind.SAVE_WEIGHTS_FOR_SAMPLER,
-            {"publish_version": 1},
-        )
-        await executor.persist_snapshot(
-            "model-a",
-            OperationKind.SAVE_WEIGHTS_FOR_SAMPLER,
-            sampler_payload,
-            {
-                "capture_id": "capture-1",
-                "publication": {"publish_version": 1},
-            },
-        )
-
-    asyncio.run(run())
-
-    assert calls == [
-        ("checkpoints", "persist_checkpoint"),
-        ("samplers", "publish_sampler_snapshot"),
-    ]
+def test_snapshot_capture_persistence_and_shutdown_across_ranks(tmp_path: Path) -> None:
+    mp = pytest.importorskip("torch.multiprocessing")
+    mp.spawn(
+        _check_snapshot_ranks, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2
+    )
 
 
 def test_initializes_single_process_runtime_without_launcher_env(
@@ -587,9 +590,7 @@ def test_parse_forward_backward_accepts_spindle_loss_fns() -> None:
         )
 
 
-def test_rank0_sampler_persistence_runs_concurrently_without_group(
-    monkeypatch,
-) -> None:
+def test_rank0_sampler_persistence_runs_concurrently_without_group() -> None:
     entered = threading.Barrier(2, timeout=2.0)
     published: list[str] = []
 
@@ -598,16 +599,7 @@ def test_rank0_sampler_persistence_runs_concurrently_without_group(
             entered.wait()
             published.append(capture_id)
 
-    executor = DistributedExecutor(
-        ParallelSamplerBackend(),
-        sampler_persistence_group="samplers",
-        rank0_sampler_persistence=True,
-    )
-
-    def fail_dispatch(*_args, **_kwargs):
-        raise AssertionError("rank0_sampler_persistence must bypass _dispatch")
-
-    monkeypatch.setattr(executor, "_dispatch", fail_dispatch)
+    executor = DistributedExecutor(ParallelSamplerBackend(), command_group="commands")
 
     async def run() -> None:
         payload = parse_operation_payload(

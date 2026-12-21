@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Generator, Mapping
+from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -58,7 +58,6 @@ class LoomBackend(Backend):
         max_context_length: int | None = None,
         preset: str | None = None,
         hf_checkpoint: str | None = None,
-        topology: Mapping[str, int] | None = None,
         uses_shared_outer_expert_loras: bool | None = None,
         sampler_persistence_concurrency: int = 1,
     ) -> None:
@@ -98,7 +97,6 @@ class LoomBackend(Backend):
                 command_group=command_group,
                 preset=preset,
                 hf_checkpoint=hf_checkpoint,
-                topology=topology,
                 uses_shared_outer_expert_loras=uses_shared_outer_expert_loras,
                 sampler_persistence_concurrency=sampler_persistence_concurrency,
             )
@@ -329,7 +327,7 @@ def _build_model(
 def build_executor() -> DistributedExecutor:
     settings = json.loads(os.environ["SPINDLE_BACKEND_CONFIG"])
     spec = LoomBackendConfig.model_validate(settings["loom"])
-    command, checkpoints, samplers = initialize_distributed_runtime()
+    command, _, _ = initialize_distributed_runtime(distributed_persistence=False)
     sampler_concurrency = int(
         os.environ.get("SPINDLE_SAMPLER_PERSISTENCE_CONCURRENCY", "1")
     )
@@ -361,25 +359,9 @@ def build_executor() -> DistributedExecutor:
             max_context_length=spec.max_context_length,
             preset=spec.preset,
             hf_checkpoint=spec.hf_checkpoint,
-            topology={
-                "world_size": world_size,
-                "data_parallel_size": layout.dp,
-                "tensor_model_parallel_size": 1,
-                "context_parallel_size": spec.cp,
-                "expert_model_parallel_size": spec.ep,
-                "expert_tensor_parallel_size": 1,
-                "pipeline_model_parallel_size": 1,
-                "fsdp_size": spec.fsdp,
-            },
             uses_shared_outer_expert_loras=spec.uses_shared_outer_expert_loras,
             sampler_persistence_concurrency=sampler_concurrency,
         )
         resources.enter_context(backend.resources)
         backend.resources = resources.pop_all()
-    return DistributedExecutor(
-        backend,
-        command_group=command,
-        checkpoint_persistence_group=checkpoints,
-        sampler_persistence_group=samplers,
-        rank0_sampler_persistence=True,
-    )
+    return DistributedExecutor(backend, command_group=command)

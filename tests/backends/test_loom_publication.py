@@ -4,6 +4,7 @@ import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -16,6 +17,7 @@ from tinker import LoraConfig
 
 from spindle.backends.loom_hf_checkpoint import peft_tensors, read_checkpoint
 from spindle.backends.loom_publication import (
+    LoomSnapshots,
     _install_checkpoint,
     _refresh_checkpoint,
     base_weights_digest,
@@ -25,7 +27,6 @@ from spindle.backends.loom_sampler_publisher import (
     CapturedLoomSamplerSnapshot,
     CoalescedCommitter,
     SubprocessSamplerPublisher,
-    publish_sampler_snapshot,
 )
 from spindle.inference.bulletin import SnapshotBulletin
 from spindle.providers.modal.checkpoint_storage import RETIRING_PREFIX
@@ -67,49 +68,23 @@ def test_base_weights_digest_hashes_manifest_files(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("overrides", "kwargs", "match"),
+    ("overrides", "restore_optimizer", "match"),
     [
-        ({"schema_version": 2}, {}, "schema"),
-        ({"backend": "megatron"}, {}, "backend"),
-        ({"checkpoint_format": "unknown_v9"}, {}, "format"),
-        (
-            {"checkpoint_format": "hf_peft_lora_v1"},
-            {"restore_optimizer": True},
-            "weights-only",
-        ),
-        ({"base_model": "other/model"}, {}, "base model"),
-        (
-            {"base_weights_digest": "aaa"},
-            {"deployment_weights_digest": "bbb"},
-            "other base weights",
-        ),
-        (
-            {"lora_config": {"lora_type": "dora", "rank": 8}},
-            {},
-            "LoRA layout",
-        ),
-        (
-            {"lora_config": {"rank": 16, "alpha": 16.0}},
-            {},
-            "rank",
-        ),
-        (
-            {"lora_config": {"rank": 8, "alpha": 16.0}},
-            {},
-            "configuration",
-        ),
-        (
-            {"lora_config": {"rank": 8, "alpha": 8.0, "train_mlp": False}},
-            {},
-            "train_mlp",
-        ),
-        ({"has_optimizer": False}, {"restore_optimizer": True}, "optimizer"),
+        ({"schema_version": 2}, False, "schema"),
+        ({"backend": "megatron"}, False, "backend"),
+        ({"checkpoint_format": "unknown_v9"}, False, "format"),
+        ({"checkpoint_format": "hf_peft_lora_v1"}, True, "weights-only"),
+        ({"base_model": "other/model"}, False, "base model"),
+        ({"base_weights_digest": "aaa"}, False, "other base weights"),
+        ({"lora_config": {"lora_type": "dora", "rank": 8}}, False, "LoRA layout"),
+        ({"lora_config": {"rank": 16, "alpha": 16.0}}, False, "rank"),
+        ({"lora_config": {"rank": 8, "alpha": 16.0}}, False, "configuration"),
+        ({"lora_config": {"train_mlp": False}}, False, "train_mlp"),
+        ({"has_optimizer": False}, True, "optimizer"),
     ],
 )
 def test_validate_checkpoint_metadata_rejects_incompatibilities(
-    overrides: dict[str, object],
-    kwargs: dict[str, object],
-    match: str,
+    overrides: dict[str, object], restore_optimizer: bool, match: str
 ) -> None:
     base_meta: dict[str, object] = {
         "schema_version": 1,
@@ -129,8 +104,6 @@ def test_validate_checkpoint_metadata_rejects_incompatibilities(
         "has_optimizer": True,
     }
     base_meta.update(overrides)
-    params = dict(kwargs)
-    restore_optimizer = bool(params.pop("restore_optimizer", False))
     with pytest.raises(ValueError, match=match):
         validate_checkpoint_metadata(
             base_meta,
@@ -138,7 +111,7 @@ def test_validate_checkpoint_metadata_rejects_incompatibilities(
             revision="rev-1",
             lora_config=LoraConfig(rank=8),
             restore_optimizer=restore_optimizer,
-            **params,
+            deployment_weights_digest="bbb",
         )
 
 
@@ -233,25 +206,37 @@ def test_subprocess_sampler_publisher_splits_gdn_and_unsqueezes_experts(
         assert torch.equal(weights[key], expected.bfloat16())
 
 
-def test_inkling_sampler_rewrites_only_the_selected_targets(tmp_path: Path) -> None:
+def test_inkling_sampler_preserves_model_alias_and_rewrites_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SPINDLE_BULLETIN_ROOT", str(tmp_path))
+    monkeypatch.delenv("SPINDLE_BULLETIN_VOLUME", raising=False)
     prefix = "base_model.model.model.llm"
-    snapshot = CapturedLoomSamplerSnapshot(
-        model_id="inkling",
-        base_model="thinkingmachines/Inkling-2-Small",
-        rank=1,
-        publish_version=1,
-        bulletin_root=str(tmp_path),
-        weights={
-            f"{prefix}.layers.0.attn.gate_attn.lora_A.weight": torch.ones(1, 1),
-            f"{prefix}.unembed.lora_A.weight": torch.ones(1, 1),
-        },
-    )
-    assert publish_sampler_snapshot(snapshot)
+    weights = {
+        f"{prefix}.layers.0.attn.gate_attn.lora_A.weight": torch.ones(1, 1),
+        f"{prefix}.unembed.lora_A.weight": torch.ones(1, 1),
+    }
+    trainer = Mock()
+    trainer.capture_adapter.return_value = Mock(config={"r": 1}, weights=weights)
+    with closing(
+        LoomSnapshots(
+            trainer,
+            base_model="my-inkling",
+            preset="inkling-2-small",
+            revision=None,
+            checkpoint_dir=tmp_path,
+        )
+    ) as snapshots:
+        snapshots.capture_sampler_snapshot("inkling", "id", 1, slot=0, optimizer_step=0)
+        with pytest.raises(ValueError, match="already exists"):
+            snapshots.capture_sampler_snapshot(
+                "inkling", "id", 2, slot=0, optimizer_step=0
+            )
+        snapshots.publish_sampler_snapshot("id")
     path = SnapshotBulletin(tmp_path).resolve(VersionRef("inkling", 1))
-    assert (
-        load_file(path / "adapter_model.safetensors").keys() == snapshot.weights.keys()
-    )
+    assert load_file(path / "adapter_model.safetensors").keys() == weights.keys()
     config = json.loads((path / "adapter_config.json").read_text())
+    assert config["base_model_name_or_path"] == "my-inkling"
     assert config["target_modules"] == ["model.llm.layers.*.attn.gate_attn", "lm_head"]
 
 

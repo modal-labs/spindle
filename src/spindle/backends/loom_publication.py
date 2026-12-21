@@ -37,7 +37,7 @@ from .loom_sampler_publisher import (
 )
 
 if TYPE_CHECKING:
-    from loom import LoRASnapshot, Trainer
+    from loom import Trainer
 
 
 SUPPORTED_CHECKPOINT_FORMATS = frozenset(
@@ -120,9 +120,8 @@ def validate_checkpoint_metadata(
     deployment_weights_digest: str | None = None,
     loom_revision: str | None = None,
     uses_shared_outer_expert_loras: bool | None = None,
-    is_writer: bool = True,
-) -> int:
-    """Validate Miles-consistent checkpoint metadata and return restored optimizer step."""
+) -> int | None:
+    """Return the expected optimizer step when resuming a checkpoint that records one."""
     if metadata.get("schema_version") != 1:
         raise ValueError("not a supported Loom checkpoint schema")
     saved_backend = metadata.get("backend")
@@ -150,12 +149,11 @@ def validate_checkpoint_metadata(
                 "checkpoint was trained on other base weights than the deployment "
                 f"loaded: checkpoint {saved_digest}, deployment {deployment_weights_digest}"
             )
-        if is_writer:
-            print(
-                f"spindle_checkpoint_base_weights_unchecked recorded={saved_digest}: "
-                "the deployment's weights have no manifest, so base weights are unchecked",
-                flush=True,
-            )
+        print(
+            f"spindle_checkpoint_base_weights_unchecked recorded={saved_digest}: "
+            "the deployment's weights have no manifest, so base weights are unchecked",
+            flush=True,
+        )
 
     saved_lora = metadata.get("lora_config")
     if isinstance(saved_lora, Mapping):
@@ -193,14 +191,15 @@ def validate_checkpoint_metadata(
         saved_loom_rev is not None
         and loom_revision is not None
         and saved_loom_rev != loom_revision
-        and is_writer
     ):
         print(
             f"spindle_checkpoint_loom_revision_changed recorded={saved_loom_rev} "
             f"current={loom_revision}",
             flush=True,
         )
-    return int(metadata.get("optimizer_step", 0)) if restore_optimizer else 0
+    if restore_optimizer and "optimizer_step" in metadata:
+        return int(metadata["optimizer_step"])
+    return None
 
 
 class LoomSnapshots:
@@ -214,7 +213,6 @@ class LoomSnapshots:
         command_group: dist.ProcessGroup | None = None,
         preset: str | None = None,
         hf_checkpoint: str | None = None,
-        topology: Mapping[str, int] | None = None,
         uses_shared_outer_expert_loras: bool | None = None,
         sampler_persistence_concurrency: int = 1,
     ) -> None:
@@ -226,19 +224,18 @@ class LoomSnapshots:
         self.preset = preset
         self.group = command_group
         self.writer = self.group is None or dist.get_rank(self.group) == 0
-        self.volume = _volume("SPINDLE_CHECKPOINT_VOLUME") if self.writer else None
+        if not self.writer:
+            return
+        self.volume = _volume("SPINDLE_CHECKPOINT_VOLUME")
         bulletin_volume = _volume("SPINDLE_BULLETIN_VOLUME")
         self.loom_revision = os.environ.get("SPINDLE_SOURCE_LOOM") or None
         self.base_weights_digest = base_weights_digest(hf_checkpoint)
-        self.topology = dict(topology) if topology is not None else {}
         self.uses_shared_outer_expert_loras = uses_shared_outer_expert_loras
         self._capture_lock = threading.Lock()
         self.checkpoints: dict[str, tuple[Callable[[Path], None], Path]] = {}
         self.samplers: dict[str, CapturedLoomSamplerSnapshot] = {}
-        self._checkpoint_pool = (
-            ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn"))
-            if self.writer
-            else None
+        self._checkpoint_pool = ProcessPoolExecutor(
+            max_workers=1, mp_context=mp.get_context("spawn")
         )
         self._sampler_publisher = SubprocessSamplerPublisher(
             max_workers=sampler_persistence_concurrency,
@@ -249,26 +246,21 @@ class LoomSnapshots:
         """Agree on the path or failure before any rank enters a Loom collective."""
         if self.group is None:
             return prepare()
-        result: list[tuple[T] | None] = [None]
+        result: list[T | None] = [None]
         try:
             if self.writer:
-                result[0] = (prepare(),)
+                result[0] = prepare()
         finally:
             dist.broadcast_object_list(result, src=0, group=self.group)
         if result[0] is None:
             raise RuntimeError("rank zero failed to prepare the Loom snapshot")
-        return result[0][0]
+        return result[0]
 
-    def _capture(
-        self, capture_id: str, slot: int, *, optimizer_state: bool = False
-    ) -> LoRASnapshot | None:
-        def check_unique() -> None:
-            with self._capture_lock:
-                if capture_id in self.checkpoints or capture_id in self.samplers:
-                    raise ValueError(f"snapshot already exists: {capture_id}")
-
-        self._on_writer(check_unique)
-        return self.trainer.capture_adapter(slot=slot, optimizer_state=optimizer_state)
+    def _store[T](self, captures: dict[str, T], capture_id: str, capture: T) -> None:
+        with self._capture_lock:
+            if capture_id in self.checkpoints or capture_id in self.samplers:
+                raise ValueError(f"snapshot already exists: {capture_id}")
+            captures[capture_id] = capture
 
     def capture_checkpoint(
         self,
@@ -287,7 +279,9 @@ class LoomSnapshots:
             / path_component(model_id, "model ID")
         )
 
-        snapshot = self._capture(snapshot_id, slot, optimizer_state=include_optimizer)
+        snapshot = self.trainer.capture_adapter(
+            slot=slot, optimizer_state=include_optimizer
+        )
         if snapshot is None:
             return
 
@@ -302,30 +296,23 @@ class LoomSnapshots:
             "engine_definition_id": os.environ.get("SPINDLE_DEFINITION_ID") or None,
             "parameterization": {"type": "lora"},
             "lora_config": {
+                **lora_config.model_dump(),
                 "lora_type": "canonical_lora",
-                "rank": lora_config.rank,
                 "alpha": float(lora_config.rank),
-                "seed": lora_config.seed,
-                "train_attn": lora_config.train_attn,
-                "train_mlp": lora_config.train_mlp,
-                "train_unembed": lora_config.train_unembed,
                 "experts_shared_outer_loras": self.uses_shared_outer_expert_loras,
             },
             "optimizer_step": optimizer_step,
             "has_optimizer": include_optimizer,
-            "topology": dict(self.topology),
         }
         if self.base_weights_digest is not None:
             metadata["base_weights_digest"] = self.base_weights_digest
 
         def write_all(staged: Path) -> None:
-            assert self._checkpoint_pool is not None
             self._checkpoint_pool.submit(
                 write_checkpoint, staged, snapshot, metadata
             ).result()
 
-        with self._capture_lock:
-            self.checkpoints[snapshot_id] = (write_all, target)
+        self._store(self.checkpoints, snapshot_id, (write_all, target))
 
     def persist_checkpoint(
         self, snapshot_id: str, destination: str, *, overwrite: bool = False
@@ -374,7 +361,7 @@ class LoomSnapshots:
             step = None
             if meta_file.is_file():
                 metadata = json.loads(meta_file.read_text(encoding="utf-8"))
-                validated_step = validate_checkpoint_metadata(
+                step = validate_checkpoint_metadata(
                     metadata,
                     base_model=self.base_model,
                     revision=self.revision,
@@ -383,10 +370,7 @@ class LoomSnapshots:
                     deployment_weights_digest=self.base_weights_digest,
                     loom_revision=self.loom_revision,
                     uses_shared_outer_expert_loras=self.uses_shared_outer_expert_loras,
-                    is_writer=self.writer,
                 )
-                if "optimizer_step" in metadata:
-                    step = validated_step
             elif restore_optimizer:
                 raise ValueError(
                     "restoring optimizer state requires checkpoint metadata.json"
@@ -408,11 +392,7 @@ class LoomSnapshots:
                 restore_optimizer=restore_optimizer,
                 miles=miles,
             )
-            if (
-                restore_optimizer
-                and expected_step is not None
-                and expected_step != step
-            ):
+            if expected_step is not None and expected_step != step:
                 raise ValueError(
                     f"Optimizer step {step} does not match checkpoint metadata ({expected_step})"
                 )
@@ -440,7 +420,7 @@ class LoomSnapshots:
             raise BackendFailed(
                 f"Loom failed to restore adapter slot {slot}: {exc}"
             ) from exc
-        return step if restore_optimizer else 0
+        return step
 
     def capture_sampler_snapshot(
         self,
@@ -451,18 +431,18 @@ class LoomSnapshots:
         slot: int,
         optimizer_step: int,
     ) -> SamplerPublication:
-        snapshot = self._capture(capture_id, slot)
+        snapshot = self.trainer.capture_adapter(slot=slot)
         if snapshot is not None:
             capture = CapturedLoomSamplerSnapshot(
                 model_id=model_id,
                 base_model=self.base_model,
+                preset=self.preset,
                 rank=snapshot.config["r"],
                 publish_version=requested_version,
                 bulletin_root=os.environ["SPINDLE_BULLETIN_ROOT"],
                 weights=snapshot.weights,
             )
-            with self._capture_lock:
-                self.samplers[capture_id] = capture
+            self._store(self.samplers, capture_id, capture)
         return SamplerPublication(requested_version, self.base_model, optimizer_step)
 
     def publish_sampler_snapshot(self, capture_id: str) -> None:
@@ -473,9 +453,10 @@ class LoomSnapshots:
         self._sampler_publisher.publish(snapshot)
 
     def close(self) -> None:
+        if not self.writer:
+            return
         self._sampler_publisher.close()
-        if self._checkpoint_pool is not None:
-            self._checkpoint_pool.shutdown(wait=True, cancel_futures=True)
+        self._checkpoint_pool.shutdown(wait=True, cancel_futures=True)
         with self._capture_lock:
             self.checkpoints.clear()
             self.samplers.clear()

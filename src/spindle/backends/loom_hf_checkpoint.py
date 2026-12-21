@@ -13,8 +13,6 @@ from safetensors.torch import load_file, save_file
 from torch import Tensor
 from torch.distributed.checkpoint.metadata import TensorStorageMetadata
 
-from .loom_config import INKLING_REPO, inkling_sampler_target
-
 if TYPE_CHECKING:
     from loom import LoRASnapshot
 
@@ -53,8 +51,6 @@ def peft_config(
     weights: Mapping[str, Tensor], *, base_model: str, rank: int, inference_mode: bool
 ) -> dict[str, Any]:
     targets = sorted({key.rsplit(".", 3)[-3] for key in weights})
-    if inference_mode and base_model == INKLING_REPO:
-        targets = [inkling_sampler_target(name) for name in targets]
     return {
         "base_model_name_or_path": base_model,
         "bias": "none",

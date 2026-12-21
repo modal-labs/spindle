@@ -15,6 +15,7 @@ from stitch.types import VersionRef
 
 from spindle.inference.bulletin import SnapshotBulletin
 
+from .loom_config import INKLING, inkling_sampler_target
 from .loom_hf_checkpoint import (
     HF_CONFIG_FILENAME,
     HF_WEIGHTS_FILENAME,
@@ -31,6 +32,7 @@ class CapturedLoomSamplerSnapshot:
     publish_version: int
     bulletin_root: str
     weights: dict[str, torch.Tensor]
+    preset: str | None = None
 
 
 def publish_sampler_snapshot(snapshot: CapturedLoomSamplerSnapshot) -> bool:
@@ -42,6 +44,10 @@ def publish_sampler_snapshot(snapshot: CapturedLoomSamplerSnapshot) -> bool:
         rank=snapshot.rank,
         inference_mode=True,
     )
+    if snapshot.preset == INKLING:
+        config["target_modules"] = [
+            inkling_sampler_target(name) for name in config["target_modules"]
+        ]
     return SnapshotBulletin(snapshot.bulletin_root).publish_bytes(
         VersionRef(snapshot.model_id, snapshot.publish_version),
         {
