@@ -13,7 +13,7 @@ from .image_dependencies import (
 from .rollout_image import CORE_SAMPLER_PACKAGES
 
 BASE_IMAGE = "radixark/miles:ergo@sha256:497f5cba3a8dc6151affa6cd80d9f6f8ff69db7a16798ebb5d4aa52a4b400ac0"
-MILES_COMMIT = "d3e5d83ccdc71c419922e4481e66663fcd1a7b3b"
+MILES_COMMIT = "fef0326b340f830c40fc43725dd8627483f27849"
 MILES_REPOSITORY = "https://github.com/modal-projects/miles.git"
 
 runtime_image = (
