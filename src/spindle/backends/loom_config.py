@@ -141,15 +141,15 @@ class LoomBackendConfig(BaseModel):
             )
         revision = loom_revision(recipe)
         repo = recipe.model_weights or recipe.model
-        settings = dict(recipe.loom_cfg)
+        settings = recipe.loom_cfg.copy()
         if settings.get("preset") == QWEN_TEXT:
             preset = settings.pop("preset")
         else:
             preset = repo.split("/")[1].lower()
-        dp = settings.get("dp", 1)
-        if dp not in (1, recipe.trainer_gpus_per_node):
-            raise ValueError("Loom dp must be 1 or trainer_gpus_per_node")
-        cp = recipe.trainer_gpus_per_node if dp == 1 else 1
+        gpus = recipe.trainer_gpus_per_node
+        cp = settings.setdefault("cp", gpus)
+        if cp not in (1, gpus):
+            raise ValueError("Loom cp must be 1 or trainer_gpus_per_node")
         reject_managed_options(
             settings,
             {
@@ -158,21 +158,23 @@ class LoomBackendConfig(BaseModel):
                 "weights_revision",
                 "max_context_length",
                 "num_adapters",
-                "cp",
+                "dp",
             },
         )
         settings.setdefault(
             "ep", cp if preset != QWEN_TEXT and _PRESETS[preset].experts else 1
         )
         settings.setdefault("microbatch_tokens", max(2, recipe.max_context_length))
-        return cls(
-            preset=preset,
-            hf_checkpoint=asset_path,
-            weights_revision=revision,
-            max_context_length=recipe.max_context_length,
-            num_adapters=recipe.trainer_max_clients_per_instance,
-            cp=cp,
-            **settings,
+        return cls.model_validate(
+            {
+                **settings,
+                "preset": preset,
+                "hf_checkpoint": asset_path,
+                "weights_revision": revision,
+                "max_context_length": recipe.max_context_length,
+                "num_adapters": recipe.trainer_max_clients_per_instance,
+                "dp": gpus if cp == 1 else 1,
+            }
         )
 
     @model_validator(mode="after")

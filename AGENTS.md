@@ -17,6 +17,10 @@ These rules apply to everyone who changes this repo, people and coding agents al
 - Type every function you add or move. The per-file `ANN` ignores in `pyproject.toml` only shrink: never add a file to them, including a new, moved or renamed one.
 - Don't delete existing comments or docstrings that a change doesn't touch.
 
+## Bundled Loom recipes
+
+Subclass `BaseConfig` directly so readers can see the full trainer layout in one file. Put `trainer_gpus_per_node` next to a single `loom_cfg = LoomConfig(...)` call. Set `cp`, `ep`, `fsdp` and `microbatch_tokens` explicitly. Include any other Loom settings in that call without inheritance or dotted overrides. Omit `activation_checkpointing` for the default `preact_mxfp8`.
+
 ## Tests
 
 Add a test for each behavior that would hurt users if it broke: races, failure and restart paths, version compatibility, and messages users read. Skip tests that:

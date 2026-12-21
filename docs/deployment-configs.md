@@ -1,6 +1,6 @@
 # Python deployment configs
 
-A recipe subclasses `BaseConfig` and exports `config = Config()`. Settings are flat, untyped Python attributes. Backend options are ordinary dictionaries.
+A recipe subclasses `BaseConfig` and exports `config = Config()`. Settings are flat Python attributes. Backend options are dictionaries. For Loom, use [`LoomConfig`](loom.md#configure-a-trainer) to type-check the keys and values.
 
 ```python
 from spindle.configuration import BaseConfig
@@ -307,7 +307,7 @@ On a running server, add this as its own config with `spindle add` and pass its 
 | --- | --- |
 | `trainer_*`, `inference_*` | Modal GPU/CPU/memory allocation, scaling, timeouts and Spindle admission limits |
 | `megatron_cfg` | Existing Megatron `EngineModelConfig`; provider, optimizer and distributed options use its native dictionaries |
-| `loom_cfg` | [Loom LoRA](loom.md) rank limit, token budget, head chunk size, expert parallelism and FSDP |
+| `loom_cfg` | [LoomConfig](loom.md#configure-a-trainer) for parallelism, microbatch size, activation checkpointing, rank limit and head chunk size |
 | `miles_cfg` | Existing `MilesBackendConfig`; `cli_options` supplies additional Miles arguments |
 | `sglang_cfg` | SGLang `ServerArgs` |
 

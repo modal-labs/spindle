@@ -20,8 +20,10 @@ Lanes: GPU ops serialize; `capture_*` runs on the GPU lane, `persist_*`/`publish
 
 ## Add a model config
 
-1. `src/spindle/configs/<name>.py`: `Config(BaseConfig)` or subclass a bundled config; export `config = Config()`. Flat attributes + backend dicts (`loom_cfg`/`miles_cfg`/`megatron_cfg`/`sglang_cfg`) + dotted `overrides`. No registry. Set `trainer_image` and `inference_image` in the file itself, even when subclassing; a test rejects inherited pins. Named images are frozen: to change one, add a new name and move configs to it (docs/deployment-configs.md, "Changing an image").
-2. For a standard recipe, add its path to `scripts/deploy_models.sh` and run it. Keep opt-in Loom recipes out of this script and `spindle deploy --all`.
+1. Define `Config(BaseConfig)` in `src/spindle/configs/<name>.py` and export `config = Config()`. No registry is needed.
+2. For Loom, follow “Bundled Loom recipes” in `AGENTS.md`. Write the entire `loom_cfg` in one `LoomConfig(cp=..., ep=..., fsdp=..., microbatch_tokens=...)` call. Other backends can subclass a bundled config and use dotted `overrides`.
+3. Set `trainer_image` and `inference_image` in the file itself. A test rejects inherited pins. Named images are frozen. To change one, add a new name and move configs to it (docs/deployment-configs.md, "Changing an image").
+4. For a standard recipe, add its path to `scripts/deploy_models.sh` and run it. Keep opt-in Loom recipes out of this script and `spindle deploy --all`.
 - Limits: `trainer.max_instances`, `inference.min_replicas`/`max_replicas`. Platform settings must match across the config set.
 - Verify: `uv run --no-sync pytest -q` (preset resolution + JSON round-trip) and `spindle config validate`; live-check on an isolated frontend per docs/deployment-validation.md.
 

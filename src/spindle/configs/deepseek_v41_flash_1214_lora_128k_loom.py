@@ -1,15 +1,48 @@
-from spindle.configs._loom_lora import LargeMoeLoom
+from spindle.configuration import BaseConfig, LoomConfig
 
 
-class Config(LargeMoeLoom):
+class Config(BaseConfig):
     name = "deepseek-v41-flash-1214-lora-128k-loom"
-    trainer_image = "loom-v0.3.0"
-    inference_image = "sglang-v0.5.23-8426953"
     model = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+    max_context_length = 131072
+    stability_info = {
+        "sampling_mask": "allowed",
+        "sampling_probabilities": "allowed",
+    }
+
+    backend = "loom"
+    trainer_image = "loom-v0.3.0"
+    trainer_gpu = "B300"
     trainer_gpus_per_node = 4
+    loom_cfg = LoomConfig(
+        cp=4,
+        ep=4,
+        fsdp=1,
+        microbatch_tokens=131072,
+        activation_checkpointing="layer",
+    )
+
+    trainer_max_clients_per_instance = 4
+    sampler_persistence_concurrency = 4
+    trainer_cpu = 32
     # The Engram tables stay in pinned host memory while loading the other weights.
     trainer_memory_mib = 524288
-    loom_cfg = {"activation_checkpointing": "layer"}
+    trainer_disk_mib = 600_000
+    trainer_env = {
+        "HF_MODULES_CACHE": "/tmp/huggingface/modules",
+        "TORCHINDUCTOR_COMPILE_THREADS": "2",
+    }
+
+    inference_image = "sglang-v0.5.23-8426953"
+    inference_gpu = "B300"
+    inference_gpus_per_node = 4
+    inference_cpu = 32
+    inference_memory_mib = 1_048_576
+    inference_disk_mib = 600_000
+    inference_max_replicas = 1
+    inference_startup_timeout_s = 7200
+    inference_target_concurrency = 64
+    inference_lora_routing = "affinity"
     inference_env = {
         "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE": "0",
         "SGLANG_OPT_DSV41_ENGRAM_PEER_SHARDS": "1",
@@ -20,7 +53,14 @@ class Config(LargeMoeLoom):
         "SGLANG_CACHE_DIR": "/root/.cache/kernel-cache/sglang-0.5.23",
     }
     sglang_cfg = {
-        **LargeMoeLoom.sglang_cfg,
+        "ep_size": 4,
+        "mem_fraction_static": 0.85,
+        "chunked_prefill_size": 16384,
+        "max_running_requests": 128,
+        "max_queued_requests": 16,
+        "enable_hierarchical_cache": True,
+        "hicache_ratio": 0.75,
+        "lora_strict_loading": True,
         "attention_backend": "dsv4",
         "dsv4_attn_backend": "trtllm",
         "trust_remote_code": True,

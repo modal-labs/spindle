@@ -7,6 +7,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 ### Changed
 
 - The opt-in [Loom recipes](docs/loom.md) now use `loom-v0.3.0`. Custom recipes pinned to `loom-v0.2.0` should switch to the new trainer image. The Tinker client API is unchanged.
+- Each Loom recipe now lists its parallelism and microbatch size in a typed `LoomConfig`. Spindle derives data parallelism from the GPU count and `cp`. In custom recipes, replace `dp=trainer_gpus_per_node` with `cp=1` and remove any `dp=1` setting.
 - Loom skips optimizer updates for adapters with no active targets. A fully masked batch leaves the weights, Adam moments and step counter unchanged.
 - Loom training checkpoints now save Adam state for each adapter parameter. Load weights from `hf_peft_lora_v1` checkpoints with `create_training_client_from_state` to start with a fresh optimizer. The earlier `loom.native.v1` format is no longer supported.
 

@@ -92,13 +92,23 @@ See the [Qwen3.5-9B MATH comparison](lora_validation.md#qwen35-9b-on-math-with-l
 
 ## Configure a trainer
 
-Set `backend = "loom"` and `parameterization = "lora"` in a [deployment config](deployment-configs.md), or subclass a bundled recipe. Spindle pins both workers to the same [checkpoint revision](../src/spindle/backends/loom_config.py). That file also lists the additional checkpoints available for custom recipes. Size the trainer and sampler for the chosen model.
+Start with a [bundled recipe](../src/spindle/configs/qwen35_35b_a3b_lora_32k_loom.py) or set `backend = "loom"` and `parameterization = "lora"` in a [deployment config](deployment-configs.md). Spindle pins the trainer and sampler to the same [checkpoint revision](../src/spindle/backends/loom_config.py).
 
-- By default all trainer GPUs on one node form a context-parallel group. To distribute whole documents across replicas instead, set `loom_cfg.dp` to `trainer_gpus_per_node` and keep `ep` and `fsdp` at 1. A single document uses one replica. Spindle sets the slot count from `trainer_max_clients_per_instance`.
-- Set `loom_cfg.max_lora_rank` for adapter capacity. Each Tinker client must enable at least one supported training target.
-- `loom_cfg.microbatch_tokens` counts tokens across the group, including padding. It must fit the longest document. With context parallelism it must be a multiple of twice the context group size. `loom_cfg.head_chunk_size` limits how many positions the output head scores at once.
-- `loom_cfg.ep` and `loom_cfg.fsdp` control expert and parameter sharding. Both must divide the trainer GPU count. FSDP defaults to 1. The two-GPU 32K Qwen recipes with context parallelism set it to 2. GPT-OSS uses MXFP4 experts.
-- `loom_cfg.activation_checkpointing` defaults to `preact_mxfp8`. The DeepSeek recipes and Qwen4 at 256K use `layer` to recompute whole layers and reduce activation memory.
+The Qwen3.5 35B recipe uses two GPUs. They share the work on each document and split the experts and model parameters between them. The three parallelism settings all refer to the same two GPUs.
+
+```python
+from spindle.configuration import LoomConfig
+
+trainer_gpus_per_node = 2
+loom_cfg = LoomConfig(cp=2, ep=2, fsdp=2, microbatch_tokens=32768)
+```
+
+- By default, all trainer GPUs form one context-parallel group (`cp=trainer_gpus_per_node`). The other supported layout uses independent replicas (`cp=1`, `ep=1`, `fsdp=1`). Each GPU then processes whole documents.
+- `ep` shards experts and `fsdp` shards parameters. Both must divide the GPU count. By default, MoE models use `ep=cp`, dense models use `ep=1` and all models use `fsdp=1`. GPT-OSS uses MXFP4 experts.
+- `microbatch_tokens` is the token budget per group, including padding. It must fit the longest document. With context parallelism it must be a multiple of twice the group size. Increase it above `max_context_length` to pack more documents together.
+- `activation_checkpointing` defaults to `preact_mxfp8`. The DeepSeek recipes and Qwen4 at 256K use `layer` to save memory by recomputing whole layers.
+- `head_chunk_size` limits how many positions the output head scores at once. It defaults to 4096.
+- `trainer_max_clients_per_instance` sets the number of adapter slots. `loom_cfg.max_lora_rank` sets the rank limit for both trainer and sampler and defaults to 32. Each Tinker client must enable at least one supported training target.
 - Keep checkpoint persistence concurrency at one. A separate process serializes and writes training checkpoints. Increase `sampler_persistence_concurrency` to publish multiple adapters in parallel. After all ranks capture a snapshot, rank zero sends the CPU copy to background workers and batches storage commits. Training can resume after capture. Wait for the save future before consuming the result or stopping the trainer.
 
 Loom accepts cross-entropy, importance sampling, PPO, CISPO, DRO and DPPO. It also supports [score centering and replay](sampler-replay.md) (`mis`, `score_centered`, `score_centered_tis`, `score_centered_mis`) with `sampling_mask` and `sampling_probabilities` stability capture. [Multiple targets per position](multi-lora.md#multiple-target-tokens-per-position) are supported. `routed_experts` capture, multi-node training and full fine-tuning are unavailable on this backend.

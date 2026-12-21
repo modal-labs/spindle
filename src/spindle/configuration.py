@@ -1,6 +1,25 @@
 """Flat Python recipes. Modal and the backend validate their own options."""
 
 from copy import deepcopy
+from typing import Literal, TypedDict
+
+
+class LoomConfig(TypedDict, total=False):
+    """Configure a Loom trainer in a Spindle recipe.
+
+    By default all GPUs split each document. Set `cp=1` for independent replicas.
+    Each group packs up to `microbatch_tokens` tokens, including padding.
+    Activation checkpointing defaults to `preact_mxfp8`.
+    """
+
+    cp: int
+    ep: int
+    fsdp: int
+    microbatch_tokens: int
+    activation_checkpointing: Literal["preact_mxfp8", "layer"]
+    max_lora_rank: int
+    head_chunk_size: int
+    preset: Literal["qwen3.5-text"]
 
 
 def _apply_overrides(values, overrides):
@@ -89,7 +108,7 @@ class BaseConfig:
     inference_draft_model = ""
     inference_draft_model_revision = ""
 
-    loom_cfg = {}
+    loom_cfg: LoomConfig = {}
     miles_cfg = {}
     megatron_cfg = {}
     sglang_cfg = {}
