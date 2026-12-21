@@ -219,13 +219,10 @@ class LoomBackend(Backend):
         include_optimizer: bool,
     ) -> None:
         self._check_ready()
-        adapter = self.adapters[model_id]
         self.snapshots.capture_checkpoint(
             model_id,
             snapshot_id,
-            slot=adapter.slot,
-            lora_config=adapter.config,
-            optimizer_step=adapter.step,
+            self.adapters[model_id],
             destination=destination,
             include_optimizer=include_optimizer,
         )
@@ -243,10 +240,7 @@ class LoomBackend(Backend):
         self._check_ready()
         adapter = self.adapters[model_id]
         adapter.step = self.snapshots.load_checkpoint(
-            uri,
-            slot=adapter.slot,
-            lora_config=adapter.config,
-            restore_optimizer=restore_optimizer,
+            uri, adapter, restore_optimizer=restore_optimizer
         )
         adapter.pending = False
 
@@ -257,13 +251,8 @@ class LoomBackend(Backend):
         requested_version: int,
     ) -> SamplerPublication:
         self._check_ready()
-        adapter = self.adapters[model_id]
         return self.snapshots.capture_sampler_snapshot(
-            model_id,
-            capture_id,
-            requested_version,
-            slot=adapter.slot,
-            optimizer_step=adapter.step,
+            model_id, capture_id, requested_version, self.adapters[model_id]
         )
 
     def publish_sampler_snapshot(self, capture_id: str) -> None:

@@ -227,11 +227,9 @@ def test_inkling_sampler_preserves_model_alias_and_rewrites_targets(
             checkpoint_dir=tmp_path,
         )
     ) as snapshots:
-        snapshots.capture_sampler_snapshot("inkling", "id", 1, slot=0, optimizer_step=0)
+        snapshots.capture_sampler_snapshot("inkling", "id", 1, Mock(slot=0, step=0))
         with pytest.raises(ValueError, match="already exists"):
-            snapshots.capture_sampler_snapshot(
-                "inkling", "id", 2, slot=0, optimizer_step=0
-            )
+            snapshots.capture_sampler_snapshot("inkling", "id", 2, Mock(slot=0, step=0))
         snapshots.publish_sampler_snapshot("id")
     path = SnapshotBulletin(tmp_path).resolve(VersionRef("inkling", 1))
     assert load_file(path / "adapter_model.safetensors").keys() == weights.keys()

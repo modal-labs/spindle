@@ -39,6 +39,8 @@ from .loom_sampler_publisher import (
 if TYPE_CHECKING:
     from loom import Trainer
 
+    from .loom_lora import Adapter
+
 
 SUPPORTED_CHECKPOINT_FORMATS = frozenset(
     {HF_CHECKPOINT_FORMAT, "hf_peft_lora_v1", "miles_adapter_state"}
@@ -266,10 +268,8 @@ class LoomSnapshots:
         self,
         model_id: str,
         snapshot_id: str,
+        adapter: Adapter,
         *,
-        slot: int,
-        lora_config: LoraConfig,
-        optimizer_step: int,
         destination: str,
         include_optimizer: bool,
     ) -> None:
@@ -280,7 +280,7 @@ class LoomSnapshots:
         )
 
         snapshot = self.trainer.capture_adapter(
-            slot=slot, optimizer_state=include_optimizer
+            slot=adapter.slot, optimizer_state=include_optimizer
         )
         if snapshot is None:
             return
@@ -296,12 +296,12 @@ class LoomSnapshots:
             "engine_definition_id": os.environ.get("SPINDLE_DEFINITION_ID") or None,
             "parameterization": {"type": "lora"},
             "lora_config": {
-                **lora_config.model_dump(),
+                **adapter.config.model_dump(),
                 "lora_type": "canonical_lora",
-                "alpha": float(lora_config.rank),
+                "alpha": float(adapter.config.rank),
                 "experts_shared_outer_loras": self.uses_shared_outer_expert_loras,
             },
-            "optimizer_step": optimizer_step,
+            "optimizer_step": adapter.step,
             "has_optimizer": include_optimizer,
         }
         if self.base_weights_digest is not None:
@@ -345,15 +345,15 @@ class LoomSnapshots:
     def load_checkpoint(
         self,
         uri: str,
+        adapter: Adapter,
         *,
-        slot: int,
-        lora_config: LoraConfig,
         restore_optimizer: bool = False,
     ) -> int:
         # Loom is only installed on the trainer image.
         from loom import LoRASnapshot
 
         path = Path(uri)
+        slot = adapter.slot
 
         def prepare_load() -> tuple[bool, int | None]:
             _refresh_checkpoint(self.checkpoint_dir, path, self.volume)
@@ -365,7 +365,7 @@ class LoomSnapshots:
                     metadata,
                     base_model=self.base_model,
                     revision=self.revision,
-                    lora_config=lora_config,
+                    lora_config=adapter.config,
                     restore_optimizer=restore_optimizer,
                     deployment_weights_digest=self.base_weights_digest,
                     loom_revision=self.loom_revision,
@@ -388,7 +388,7 @@ class LoomSnapshots:
             weights, state, step = read_checkpoint(
                 path,
                 shapes,
-                rank=lora_config.rank,
+                rank=adapter.config.rank,
                 restore_optimizer=restore_optimizer,
                 miles=miles,
             )
@@ -427,11 +427,9 @@ class LoomSnapshots:
         model_id: str,
         capture_id: str,
         requested_version: int,
-        *,
-        slot: int,
-        optimizer_step: int,
+        adapter: Adapter,
     ) -> SamplerPublication:
-        snapshot = self.trainer.capture_adapter(slot=slot)
+        snapshot = self.trainer.capture_adapter(slot=adapter.slot)
         if snapshot is not None:
             capture = CapturedLoomSamplerSnapshot(
                 model_id=model_id,
@@ -443,7 +441,7 @@ class LoomSnapshots:
                 weights=snapshot.weights,
             )
             self._store(self.samplers, capture_id, capture)
-        return SamplerPublication(requested_version, self.base_model, optimizer_step)
+        return SamplerPublication(requested_version, self.base_model, adapter.step)
 
     def publish_sampler_snapshot(self, capture_id: str) -> None:
         if not self.writer:
