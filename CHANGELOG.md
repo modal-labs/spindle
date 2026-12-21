@@ -6,10 +6,15 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ### Added
 
-- Add `qwen35-9b-vision-lora-16k`, a Qwen3.5-9B LoRA recipe that trains on prompts with images. Send images as `ImageChunk`s in `ModelInput`; the vision tower stays frozen. Sampling does not accept images. See [Image inputs](docs/deployment-configs.md#image-inputs).
+- Add `qwen35-9b-vision-lora-16k`, a Qwen3.5-9B LoRA recipe that trains on prompts with images. Send images as `ImageChunk`s in `ModelInput`, for training and for sampling, or as base64 `image_url` parts in OpenAI chat messages; the vision tower stays frozen. See [Image inputs](docs/deployment-configs.md#image-inputs).
+
+### Changed
+
+- The OpenAI-compatible chat API takes images only as base64 data URLs, and only on configs that accept image inputs. Image links, file paths, video parts and audio parts now fail with a 400. Before, Qwen3.5 samplers fetched the link or opened the path.
 
 ### Fixed
 
+- A sampling request the sampler cannot serve, such as a prompt over the context length or an image it cannot decode, now fails once with category `user`. Before, it ran three times and failed after about 10 seconds with category `server`.
 - On Miles LoRA recipes, a training request the trainer rejects before running it, such as a datum over the context length or with mismatched target lengths, no longer fails other clients' requests that were batched with it.
 - Training usage now counts image positions for an `ImageChunk` sent without `expected_tokens`.
 

@@ -35,6 +35,8 @@ class BaseConfig:
     # Commit of the weights repo to download; empty follows its default branch.
     weights_revision = ""
     max_context_length = 16384
+    # The model's image placeholder token; set it to accept images when sampling.
+    image_token_id = None
     parameterization = "lora"
     backend = "miles"
 

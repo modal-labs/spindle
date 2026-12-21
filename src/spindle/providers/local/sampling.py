@@ -4,6 +4,8 @@ import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
 
+from spindle.errors import RequestRejected
+
 from ..contracts import (
     SamplingTask,
     SamplingTaskState,
@@ -44,6 +46,10 @@ class LocalSamplingTaskPlatform:
             return SamplingTaskState(SamplingTaskStatus.PENDING)
         try:
             result = task.result()
+        except RequestRejected as exc:
+            return SamplingTaskState(
+                SamplingTaskStatus.FAILED, error=str(exc), category="user"
+            )
         except Exception as exc:  # noqa: BLE001
             return SamplingTaskState(SamplingTaskStatus.FAILED, error=str(exc))
         return SamplingTaskState(SamplingTaskStatus.COMPLETE, result=result)
