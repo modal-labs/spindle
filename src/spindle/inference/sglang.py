@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import sys
+from inspect import signature
 
 from sglang.launch_server import run_server
 from sglang.srt.plugins import load_plugins
@@ -19,6 +20,10 @@ def main():
     options = json.loads(sys.argv[2])
     if key := os.environ.get("SPINDLE_SGLANG_ADMIN_KEY"):
         options["admin_api_key"] = key
+    # SGLang replaces this backend for some models unless it parsed the flag itself.
+    marker = "_moe_a2a_backend_explicitly_set"
+    if "moe_a2a_backend" in options and marker in signature(ServerArgs).parameters:
+        options[marker] = True
     args = ServerArgs(
         model_path=sys.argv[1],
         host="127.0.0.1",
