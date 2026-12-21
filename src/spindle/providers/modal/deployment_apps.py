@@ -53,7 +53,9 @@ from . import (
     miles_v012_image,
     miles_v020_image,
     miles_qwen4_image,
+    miles_qwen4_vision_image,
     qwen4_image,
+    qwen4_vision_image,
     rollout_image,
 )
 from .deployment import image_builder_env, trainer_deployment_env
@@ -93,6 +95,8 @@ TRAINER_IMAGES = {
     "loom-v0.2.0": loom_image.image,
     # https://github.com/modal-projects/miles/pull/61 Qwen4 text LoRA and matched K/V quantization.
     "miles-v0.2.0-f700fd1-qwen4": miles_qwen4_image.image_01_f700fd1,
+    # https://github.com/modal-projects/miles/pull/73 Qwen4 multimodal provider with mRoPE in the QSA indexer
+    "miles-v0.2.0-6c5c04b-qwen4-vision": miles_qwen4_vision_image.image_01_6c5c04b,
     # https://github.com/modal-projects/miles/pull/63 Mini context parallelism
     "miles-v0.2.0-969e86d-inkling2-mini-cp": inkling2_mini_context_image.trainer_image,
     "miles-v0.2.0-c0bec74-inkling2-mini-attn": inkling2_mini_image.trainer_image,
@@ -135,6 +139,8 @@ SAMPLER_IMAGES = {
     # https://github.com/modal-projects/sglang/pull/127 + #120 SM100 multi-LoRA decode and Qwen4 serving.
     "sglang-v0.5.23-0c95f1a": rollout_image.image_08_0c95f1a,
     "sglang-v0.5.23-0c95f1a-qwen4": qwen4_image.image_03_0c95f1a,
+    # https://github.com/modal-projects/sglang/pull/130 Qwen4 image inputs: PLE placeholder ids and chat image parts
+    "sglang-v0.5.23-fd07414-qwen4-vision": qwen4_vision_image.image_01_fd07414,
     # https://github.com/modal-projects/sglang/pull/120 Qwen4 gated QKV LoRA buffer dimensions.
     "sglang-v0.5.23-461c0b0-qwen4": qwen4_image.image_02_461c0b0,
     "sglang-inkling2-mini-4625c44": inkling2_mini_image.sampler_image,
