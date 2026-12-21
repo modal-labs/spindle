@@ -1,22 +1,22 @@
-"""Resolve Loom 0.2.0 presets without importing GPU dependencies on the client."""
+"""Resolve Loom presets without importing GPU dependencies on the client."""
 
 from __future__ import annotations
 
 import re
-from typing import Literal, NamedTuple, Self
+from typing import NamedTuple, Self
 
+from huggingface_hub.utils import validate_repo_id
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, model_validator
 from tinker import LoraConfig
 
 from spindle.config_validation import reject_managed_options
-from spindle.configuration import BaseConfig
+from spindle.configuration import BaseConfig, LoomActivationCheckpointing
 
 
 QWEN_TEXT = "qwen3.5-text"
 DEEPSEEK = "deepseek-v4.1-flash-1214"
 INKLING = "inkling-2-small"
-INKLING_REPO = "thinkingmachines/Inkling-2-Small"
-DEEPSEEK_ATTENTION = ("attn.wq_a", "attn.wkv", "attn.wq_b", "attn.wo_b")
+DEEPSEEK_ATTENTION = ("wq_a", "wkv", "wq_b", "wo_b")
 DEEPSEEK_SHARED = tuple(f"ffn.shared_experts.w{i}" for i in (1, 2, 3))
 
 
@@ -52,7 +52,9 @@ _MODELS = {
     "deepseek-ai/DeepSeek-V4.1-Flash-1214": _Preset(
         "1589ebaad349c28fa53ee02584ff0b48c1728522", 1048576, 384
     ),
-    INKLING_REPO: _Preset("1df2d97d45210d94f781f42a6521392e5a539e46", 1048576, 384),
+    "thinkingmachines/Inkling-2-Small": _Preset(
+        "1df2d97d45210d94f781f42a6521392e5a539e46", 1048576, 384
+    ),
     "Qwen/Qwen4-35B-A3B": _Preset(
         "c93e56b88723044caa5fb44d752795e41f7a0cc8", 1048576, 256
     ),
@@ -88,22 +90,21 @@ _MODELS = {
 _PRESETS = {repo.split("/")[1].lower(): model for repo, model in _MODELS.items()}
 
 
-def loom_revision(recipe: BaseConfig) -> str:
+def resolve_loom_checkpoint(recipe: BaseConfig) -> tuple[str, str]:
+    """Return the Loom preset and pinned Hugging Face revision."""
     repo = recipe.model_weights or recipe.model
-    if recipe.loom_cfg.get("preset") == QWEN_TEXT:
-        if not re.fullmatch(r"[0-9a-f]{40}", recipe.weights_revision):
-            raise ValueError(
-                "Custom Qwen3.5 text weights_revision must be a full commit SHA"
-            )
-        return recipe.weights_revision
     model = _MODELS.get(repo)
     if model is None:
-        raise ValueError(
-            f"Unsupported Loom checkpoint {repo!r}. Choose from {sorted(_MODELS)}"
-        )
+        if not re.fullmatch(r"[0-9a-f]{40}", recipe.weights_revision):
+            raise ValueError(
+                f"Unsupported Loom checkpoint {repo!r}. For a custom Qwen3.5 text "
+                "checkpoint, set weights_revision to the full commit SHA."
+            )
+        validate_repo_id(repo)
+        return QWEN_TEXT, recipe.weights_revision
     if recipe.weights_revision and recipe.weights_revision != model.revision:
         raise ValueError(f"Loom requires weights_revision={model.revision} for {repo}")
-    return model.revision
+    return repo.split("/")[1].lower(), model.revision
 
 
 class LoomBackendConfig(BaseModel):
@@ -119,11 +120,11 @@ class LoomBackendConfig(BaseModel):
     max_lora_rank: PositiveInt = 32
     microbatch_tokens: PositiveInt
     head_chunk_size: PositiveInt = 4096
-    cp: PositiveInt
+    cp: PositiveInt = 1
     dp: PositiveInt = Field(default=1, exclude_if=lambda value: value == 1)
     ep: PositiveInt = 1
     fsdp: PositiveInt = 1
-    activation_checkpointing: Literal["layer", "preact_mxfp8"] = "preact_mxfp8"
+    activation_checkpointing: LoomActivationCheckpointing = "preact_mxfp8"
 
     @classmethod
     def from_recipe(cls, recipe: BaseConfig, asset_path: str) -> Self:
@@ -139,17 +140,12 @@ class LoomBackendConfig(BaseModel):
             raise ValueError(
                 "Loom does not support routed_experts stability capture or replay"
             )
-        revision = loom_revision(recipe)
-        repo = recipe.model_weights or recipe.model
-        settings = dict(recipe.loom_cfg)
-        if settings.get("preset") == QWEN_TEXT:
-            preset = settings.pop("preset")
-        else:
-            preset = repo.split("/")[1].lower()
-        dp = settings.get("dp", 1)
-        if dp not in (1, recipe.trainer_gpus_per_node):
-            raise ValueError("Loom dp must be 1 or trainer_gpus_per_node")
-        cp = recipe.trainer_gpus_per_node if dp == 1 else 1
+        preset, revision = resolve_loom_checkpoint(recipe)
+        settings = recipe.loom_cfg
+        gpus = recipe.trainer_gpus_per_node
+        cp = settings.get("cp", 1)
+        if cp not in (1, gpus):
+            raise ValueError("Loom cp must be 1 or trainer_gpus_per_node")
         reject_managed_options(
             settings,
             {
@@ -158,21 +154,20 @@ class LoomBackendConfig(BaseModel):
                 "weights_revision",
                 "max_context_length",
                 "num_adapters",
-                "cp",
+                "dp",
             },
         )
-        settings.setdefault(
-            "ep", cp if preset != QWEN_TEXT and _PRESETS[preset].experts else 1
-        )
-        settings.setdefault("microbatch_tokens", max(2, recipe.max_context_length))
-        return cls(
-            preset=preset,
-            hf_checkpoint=asset_path,
-            weights_revision=revision,
-            max_context_length=recipe.max_context_length,
-            num_adapters=recipe.trainer_max_clients_per_instance,
-            cp=cp,
-            **settings,
+        return cls.model_validate(
+            {
+                "microbatch_tokens": max(2, recipe.max_context_length),
+                **settings,
+                "preset": preset,
+                "hf_checkpoint": asset_path,
+                "weights_revision": revision,
+                "max_context_length": recipe.max_context_length,
+                "num_adapters": recipe.trainer_max_clients_per_instance,
+                "dp": gpus if cp == 1 else 1,
+            }
         )
 
     @model_validator(mode="after")
@@ -206,8 +201,8 @@ class LoomBackendConfig(BaseModel):
         return self
 
     @property
-    def expert_weights(self) -> Literal["mxfp4"] | None:
-        return "mxfp4" if self.preset.startswith("gpt-oss-") else None
+    def is_gpt_oss(self) -> bool:
+        return self.preset.startswith("gpt-oss-")
 
     @property
     def has_experts(self) -> bool:
@@ -220,7 +215,7 @@ class LoomBackendConfig(BaseModel):
     @property
     def peft_target_modules(self) -> tuple[str, ...]:
         if self.preset == DEEPSEEK:
-            return (*DEEPSEEK_ATTENTION, *DEEPSEEK_SHARED)
+            return (*(f"attn.{name}" for name in DEEPSEEK_ATTENTION), *DEEPSEEK_SHARED)
         if self.preset == INKLING:
             return tuple(
                 inkling_sampler_target(name)
@@ -235,7 +230,7 @@ class LoomBackendConfig(BaseModel):
                 )
             )
         attention = ("q_proj", "k_proj", "v_proj", "o_proj")
-        if self.expert_weights == "mxfp4":
+        if self.is_gpt_oss:
             return (*attention, "gate_up_proj", "down_proj", "lm_head")
         targets = (*attention, "gate_proj", "up_proj", "down_proj", "lm_head")
         if self.preset.startswith(("qwen3.", "qwen4-")):

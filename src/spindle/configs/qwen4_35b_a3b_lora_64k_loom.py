@@ -1,17 +1,32 @@
-from spindle.configs._loom_lora import LongContextLoom
+from spindle.configuration import BaseConfig, LoomConfig
 
 
-class Config(LongContextLoom):
+class Config(BaseConfig):
     name = "qwen4-35b-a3b-lora-64k-loom"
-    trainer_image = "loom-v0.2.0"
-    inference_image = "sglang-v0.5.23-0c95f1a-qwen4"
     model = "Qwen/Qwen4-35B-A3B"
     max_context_length = 65536
+    stability_info = {
+        "sampling_mask": "allowed",
+        "sampling_probabilities": "allowed",
+    }
+
+    backend = "loom"
+    trainer_image = "loom-v0.3.0"
+    trainer_gpu = "B300"
     trainer_gpus_per_node = 2
+    loom_cfg = LoomConfig(cp=2, ep=2, microbatch_tokens=65536, max_lora_rank=64)
+
+    trainer_max_clients_per_instance = 4
+    sampler_persistence_concurrency = 4
+    trainer_cpu = 32
     trainer_memory_mib = 262144
-    trainer_env = {**LongContextLoom.trainer_env, "CUBLAS_WORKSPACE_CONFIG": ":4096:8"}
-    loom_cfg = {"max_lora_rank": 64}
+    trainer_env = {"CUBLAS_WORKSPACE_CONFIG": ":4096:8"}
+
+    inference_image = "sglang-v0.5.23-0c95f1a-qwen4"
+    inference_gpu = "B300"
+    inference_cpu = 32
     inference_memory_mib = 262144
+    inference_max_replicas = 1
     sglang_cfg = {
         "max_loaded_loras": 16,
         "moe_runner_backend": "lora_cutedsl",

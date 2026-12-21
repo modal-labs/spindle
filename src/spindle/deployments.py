@@ -18,7 +18,7 @@ from spindle.backends.deployment import (
     resolve_backend_settings,
     resolve_draft_asset_path,
 )
-from spindle.backends.loom_config import loom_revision
+from spindle.backends.loom_config import resolve_loom_checkpoint
 from spindle.configuration import BaseConfig
 from spindle.stability import RecipeStabilityConfig
 
@@ -126,7 +126,7 @@ class DeploymentConfig(BaseModel):
         _validate_recipe(recipe)
         pinned = BaseConfig(**_jsonable(vars(recipe)))
         if pinned.backend == "loom":
-            pinned.weights_revision = loom_revision(pinned)
+            _, pinned.weights_revision = resolve_loom_checkpoint(pinned)
             pinned.inference_image = pinned.inference_image or "sglang-v0.5.23-6ce41f3"
         RecipeStabilityConfig.model_validate(pinned.stability_info)
         for field in ("trainer_disk_mib", "inference_disk_mib"):

@@ -9,7 +9,6 @@ and leaves each rank's local gradient unchanged.
 from __future__ import annotations
 
 import importlib.util
-import math
 import sys
 from argparse import Namespace
 from collections.abc import Mapping
@@ -23,7 +22,8 @@ import torch.distributed as dist
 from spindle.backends.score_centering import (
     REPLAY_LOSSES,
     is_head_tail,
-    mis_weights,
+    replay_diagnostics,
+    support_indices,
     policy_objective,
     replay_logprobs,
 )
@@ -94,21 +94,13 @@ def _head_tail_loss_chunk(
         ) from exc
 
     chunk = chunk.reshape(-1, chunk.shape[-1])
-    starts = offsets[positions]
-    lengths = offsets[positions + 1] - starts
     num_tokens = len(positions)
-    rows = torch.repeat_interleave(
-        torch.arange(num_tokens, device=chunk.device), lengths
-    )
-    local_offsets = lengths.cumsum(0) - lengths
-    flat = torch.arange(rows.numel(), device=chunk.device)
-    source = starts[rows] + flat - local_offsets[rows]
+    rows, cols, source, lengths = support_indices(offsets, positions)
     k_max = int(lengths.max().item()) if lengths.numel() else 0
     width = max(k_max, 1)
     head_ids = ids.new_full((num_tokens, width), -1)
     head_logq = chunk.new_zeros((num_tokens, width), dtype=torch.float32)
     if rows.numel():
-        cols = flat - local_offsets[rows]
         head_ids[rows, cols] = ids[source]
         head_logq[rows, cols] = mask_logprobs[source]
 
@@ -175,22 +167,14 @@ def _head_tail_loss_chunk(
         "sc_rollout_head_mass": metrics.rollout_head_mass.float(),
         "sc_tail_ratio": metrics.tail_ratio.float(),
     }
-    if loss_fn == "score_centered_tis":
-        tis_clip = loss_config.get("tis_clip", 2.0)
-        diagnostics["tis_clipped_fraction"] = (
-            (sampled.detach() - rollout_f32) > math.log(tis_clip)
-        ).float()
-    elif loss_fn == "score_centered_mis":
-        diagnostics["mis_masked_fraction"] = (metrics.importance_weight == 0).float()
-    else:
-        diagnostics["mis_masked_fraction"] = (
-            mis_weights(
-                sampled.detach() - rollout_f32,
-                loss_config.get("mis_low", 0.2),
-                loss_config.get("mis_high", 5.0),
-            )
-            == 0
-        ).float()
+    diagnostics.update(
+        replay_diagnostics(
+            sampled.detach() - rollout_f32,
+            loss_fn,
+            loss_config,
+            metrics.importance_weight if loss_fn == "score_centered_mis" else None,
+        )
+    )
     return sampled, token_losses, diagnostics
 
 

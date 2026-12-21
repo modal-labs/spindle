@@ -140,6 +140,8 @@ def datum_row(
     loss_fn: str,
     datum_index: int,
     input_tokens: np.ndarray | None = None,
+    *,
+    weighted_rl: bool = False,
 ) -> dict[str, Any]:
     inputs = datum.loss_fn_inputs
     if input_tokens is None:
@@ -165,33 +167,31 @@ def datum_row(
         "target_len": shape[0],
         "target_tokens": targets,
     }
-    if loss_fn == "cross_entropy":
-        fields = (("weights", "weights"),)
-    elif loss_fn in REPLAY_LOSSES:
-        fields = (
-            ("weights", "weights"),
-            ("advantages", "advantages"),
-            ("logprobs", "sampling_logprobs"),
-        )
-    else:
-        fields = (("advantages", "advantages"), ("logprobs", "sampling_logprobs"))
-    for source, destination in fields:
-        value = inputs.get(source)
-        if value is not None:
-            row[destination] = shaped_values(
-                value, shape, np.float32, datum_index, source
-            )
-
-    if loss_fn == "cross_entropy":
-        row.setdefault("weights", np.ones(shape, dtype=np.float32))
-    else:
+    if loss_fn != "cross_entropy":
+        fields = {"advantages": "advantages", "logprobs": "sampling_logprobs"}
         missing = [
-            name for name in ("advantages", "sampling_logprobs") if name not in row
+            dest for source, dest in fields.items() if inputs.get(source) is None
         ]
         if missing:
             raise ValueError(
                 f"datum {datum_index}: {', '.join(missing)} required for {loss_fn}"
             )
+        for source, dest in fields.items():
+            row[dest] = shaped_values(
+                inputs[source], shape, np.float32, datum_index, source
+            )
+        if not weighted_rl and loss_fn not in REPLAY_LOSSES:
+            return row
+    if (weights := inputs.get("weights")) is not None:
+        row["weights"] = shaped_values(
+            weights, shape, np.float32, datum_index, "weights"
+        )
+    elif loss_fn == "cross_entropy":
+        row["weights"] = np.ones(shape, dtype=np.float32)
+    else:
+        row["weights"] = (
+            (row["sampling_logprobs"] != 0) | (row["advantages"] != 0)
+        ).astype(np.float32)
     return row
 
 
