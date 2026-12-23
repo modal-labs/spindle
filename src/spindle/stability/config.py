@@ -252,7 +252,8 @@ def _resolve_probabilities_mode(
     if requested_mode == "top_k":
         if not supports_head_tail:
             raise ValueError(
-                "sampling_probabilities_mode='top_k' requires the Miles backend"
+                "sampling_probabilities_mode='top_k' is not supported on Megatron "
+                "or speculative pools. Use 'support' with greedy sampling or bounded top_k."
             )
         if sampling_params is not None:
             is_filtered, _, _, _ = sampling_filter_state(sampling_params)
@@ -304,8 +305,9 @@ def _resolve_probabilities_mode(
     if not supports_head_tail:
         if not has_bounded_support:
             raise ValueError(
-                "sampling_probabilities capture on non-Miles backends requires greedy "
-                f"sampling or bounded top_k (1..{MAX_SAMPLING_MASK_SUPPORT_TOKENS})"
+                "Exact probability capture ('support') on Megatron or speculative pools "
+                "requires greedy sampling or bounded top_k "
+                f"(1..{MAX_SAMPLING_MASK_SUPPORT_TOKENS})"
             )
         return "support"
     if not is_filtered:

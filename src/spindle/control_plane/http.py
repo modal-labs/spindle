@@ -794,20 +794,30 @@ def create_control_plane_app(
                 if recipe is not None
                 else getattr(definition, "backend", None)
             )
+            inference_settings = getattr(definition, "inference_settings", None) or {}
+            speculative = inference_settings.get("speculative_algorithm")
+            params = request.get("sampling_params") or {}
             plan = resolve_capture_plan(
                 record_stability,
                 recipe_stability,
-                sampling_params=request.get("sampling_params") or {},
-                supports_head_tail=backend_name != "megatron",
+                sampling_params=params,
+                supports_head_tail=backend_name != "megatron" and not speculative,
             )
             if plan is not None:
+                if (
+                    speculative
+                    and plan.sampling_mask
+                    and params.get("min_p") not in (None, 0)
+                ):
+                    raise ValueError(
+                        "Sampling masks and probabilities on speculative pools require min_p=0"
+                    )
                 capture_plan = plan.to_wire_dict()
                 if (
                     backend_name == "loom"
                     and plan.sampling_probabilities_mode == "top_k"
                 ):
                     # The pinned samplers return pre-temperature logprobs.
-                    params = request.get("sampling_params") or {}
                     if params.get("temperature") not in (None, 1.0):
                         raise ValueError(
                             "Unfiltered Loom probability capture requires temperature=1. "

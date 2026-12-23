@@ -650,7 +650,7 @@ def test_top_k_mode_interacts_cleanly_with_opt_in_and_sampling_params() -> None:
             sampling_params={"temperature": -0.5, "top_k": -1, "top_p": 1.0},
         )
 
-    # Pinned recipe policy and non-Miles backends reject top_k mode at sample time.
+    # Pinned recipe policy and pools without head+tail reject top_k mode at sample time.
     pinned_support = RecipeStabilityConfig(
         sampling_mask="allowed",
         sampling_probabilities="allowed",
@@ -662,14 +662,16 @@ def test_top_k_mode_interacts_cleanly_with_opt_in_and_sampling_params() -> None:
             pinned_support,
             sampling_params={"temperature": 1.0, "top_k": -1, "top_p": 1.0},
         )
-    with pytest.raises(ValueError, match="requires the Miles backend"):
+    with pytest.raises(
+        ValueError, match=r"Megatron or speculative pools.*Use 'support'"
+    ):
         resolve_capture_plan(
             {"sampling_probabilities": True, "sampling_probabilities_mode": "top_k"},
             allowed_recipe,
             sampling_params={"temperature": 1.0, "top_k": -1, "top_p": 1.0},
             supports_head_tail=False,
         )
-    with pytest.raises(ValueError, match="non-Miles backends"):
+    with pytest.raises(ValueError, match="requires greedy sampling or bounded top_k"):
         resolve_capture_plan(
             {"sampling_probabilities": True},
             allowed_recipe,
