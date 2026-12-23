@@ -23,6 +23,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ### Fixed
 
+- Publishing large LoRA snapshots from memory now flushes writes every 512 MiB to limit pending data on volume mounts.
 - A sampling request the sampler cannot serve, such as a prompt over the context length or an image it cannot decode, now fails once with category `user`. Before, it ran three times and failed after about 10 seconds with category `server`.
 - On Miles LoRA recipes, a training request the trainer rejects before running it, such as a datum over the context length or with mismatched target lengths, no longer fails other clients' requests that were batched with it.
 - Training usage now counts image positions for an `ImageChunk` sent without `expected_tokens`.

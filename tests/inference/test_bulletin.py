@@ -1,5 +1,7 @@
 import asyncio
 import json
+import os
+from pathlib import Path
 
 import pytest
 from stitch.types import PointerRewind, VersionRef
@@ -123,3 +125,47 @@ def test_refresh_retries_transient_open_files(tmp_path):
 
     asyncio.run(SnapshotBulletin(tmp_path, refresh=refresh).refresh())
     assert attempts == 3
+
+
+@pytest.mark.parametrize("batch_bytes", [4, 10, 16])
+def test_publish_bytes_preserves_contents_and_enforces_immutability(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, batch_bytes: int
+) -> None:
+    monkeypatch.setattr(bulletin, "_WRITE_BATCH_BYTES", batch_bytes)
+    commits = []
+    board = SnapshotBulletin(tmp_path / "model", commit=lambda: commits.append(1))
+    v1 = VersionRef("run-a", 1)
+    files = {
+        "adapter_model.safetensors": b"payload-v1",
+        "adapter_config.json": b'{"r":8}',
+    }
+
+    assert board.publish_bytes(v1, files)
+    assert not board.publish_bytes(v1, files)
+    resolved = board.resolve(v1)
+    assert (resolved / "adapter_model.safetensors").read_bytes() == b"payload-v1"
+    assert (resolved / "adapter_config.json").read_bytes() == b'{"r":8}'
+    assert len(commits) == 2
+
+    with pytest.raises(ImmutableSnapshotError):
+        board.publish_bytes(v1, {**files, "adapter_model.safetensors": b"tampered"})
+    with pytest.raises(FileNotFoundError, match="missing PEFT payloads"):
+        board.publish_bytes(VersionRef("run-a", 2), {"adapter_config.json": b"{}"})
+
+
+def test_failed_writeback_leaves_no_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_writeback(fd: int) -> None:
+        assert os.fstat(fd).st_size == 4
+        raise OSError("writeback failed")
+
+    monkeypatch.setattr(bulletin, "_WRITE_BATCH_BYTES", 4)
+    monkeypatch.setattr(os, "fsync", fail_writeback)
+    board = SnapshotBulletin(tmp_path)
+    ref = VersionRef("run-a", 1)
+    files = {"adapter_model.safetensors": b"multi-batch", "adapter_config.json": b"{}"}
+    with pytest.raises(OSError, match="writeback failed"):
+        board.publish_bytes(ref, files)
+    assert board.read_latest("run-a") is None
+    assert not list((tmp_path / "run-a").iterdir())
