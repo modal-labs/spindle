@@ -240,7 +240,16 @@ def replay_diagnostics(
         weight = mis_weights(
             log_ratio, config.get("mis_low", 0.2), config.get("mis_high", 5.0)
         )
-    return {"mis_masked_fraction": (weight == 0).float()}
+    diagnostics = {"mis_masked_fraction": (weight == 0).float()}
+    if name == "score_centered_mis":
+        diagnostics.update(
+            log_ratio_sq=log_ratio.square(),
+            mis_masked_high_fraction=(
+                log_ratio > math.log(config.get("mis_high", 5.0))
+            ).float(),
+            log_ratio_gt_3=(log_ratio.abs() > 3.0).float(),
+        )
+    return diagnostics
 
 
 def replay_logprobs(logits, batch, *, tp_rank=0, tp_size=1, tp_group=None):
@@ -290,19 +299,28 @@ def replay_logprobs(logits, batch, *, tp_rank=0, tp_size=1, tp_group=None):
         logq = batch["sampling_mask_logprobs"].to(logits.device)[source]
         q = logq.exp()
         p = p_detached
+        delta = logp.detach() - logq
+        # Adding p - q sums to zero and avoids cancellation when the policies nearly agree.
+        kl = torch.where(
+            delta > 1,
+            (p - q) - q * delta,
+            q * (torch.expm1(delta) - delta),
+        )
         diagnostics["sampler_trainer_kl"] = correction.index_add(
-            0,
-            rows,
-            torch.where(q > 0, q * (logq - logp.detach()), 0.0),
+            0, rows, torch.where(q > 0, kl, p)
         )
         if batch["loss_name"] == "score_centered_tis":
             clip = batch["loss_config"].get("tis_clip", 2.0)
             coefficients = torch.minimum(p, clip * q)
         elif batch["loss_name"] == "score_centered_mis":
-            coefficients = q * mis_weights(
-                logp.detach() - logq,
+            weights = mis_weights(
+                delta,
                 batch["loss_config"].get("mis_low", 0.2),
                 batch["loss_config"].get("mis_high", 5.0),
+            )
+            coefficients = q * weights
+            diagnostics["mis_masked_trainer_mass"] = correction.index_add(
+                0, rows, p.masked_fill(weights != 0, 0.0)
             )
         else:
             coefficients = q

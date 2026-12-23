@@ -331,6 +331,7 @@ def test_partial_failure_fences_trainer(
     [
         ("mis", {"sampling_temperature": 1.0, "mis_low": 0.2, "mis_high": 5.0}),
         ("score_centered", {"sampling_temperature": 1.0}),
+        ("score_centered_mis", {"sampling_temperature": 1.0}),
         ("score_centered_tis", {"sampling_temperature": 1.0, "tis_clip": 2.0}),
         (
             "score_centered_tis",
@@ -383,6 +384,20 @@ def test_score_centering_and_replay_losses_update_loom(
         out.loss_fn_outputs[0]["logprobs"].data
     )
     assert probe.metrics["loss:sum"] == pytest.approx(out.metrics["loss:sum"])
+    if loss_fn == "score_centered_mis":
+        for result in (out, probe):
+            delta = result.loss_fn_outputs[0]["logprobs"].data[2] - logq[0]
+            assert result.metrics["log_ratio_sq:mean"] == pytest.approx(
+                delta**2, rel=1e-6, abs=1e-7
+            )
+            assert result.metrics["mis_masked_high_fraction:mean"] == float(
+                delta > math.log(5)
+            )
+            assert result.metrics["log_ratio_gt_3:mean"] == float(abs(delta) > 3)
+            if head_tail:
+                assert "mis_masked_trainer_mass:mean" not in result.metrics
+            else:
+                assert result.metrics["mis_masked_trainer_mass:mean"] == 0
     (step,) = backend.optim_step(("a",), ADAM)
     assert step.metrics["update_successful:mean"] == 1.0
     assert step.metrics["grad_norm:mean"] > 0.0

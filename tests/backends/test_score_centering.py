@@ -250,3 +250,57 @@ def test_validate_support_rejects_oversized_support_width(
             centered=True,
             head_tail=head_tail,
         )
+
+
+@pytest.mark.parametrize(
+    ("q", "scores"),
+    [
+        ([0.25, 0.25, 0.5], [0.00002, -0.00002, math.log(2)]),
+        ([0.1, 0.3, 0.6], [-0.5, 1.25, 0.0]),
+        ([1e-50, 0.25, 0.75], [0.0, 0.0, 0.0]),
+    ],
+)
+def test_exact_support_kl_near_and_far_from_sampler(
+    q: list[float], scores: list[float]
+) -> None:
+    batch = make_batch([2], q, [1.0])
+    logits = torch.tensor([[scores[0], 10.0, *scores[1:]]], requires_grad=True)
+    _, _, diagnostics = replay_logprobs(logits, batch)
+    actual = diagnostics["sampler_trainer_kl"]
+    logp = torch.tensor(scores, dtype=torch.float64).log_softmax(0)
+    sampler = torch.tensor(q, dtype=torch.float64)
+    expected = torch.dot(sampler, sampler.log() - logp)
+    assert not actual.requires_grad
+    assert actual.item() == pytest.approx(expected.item(), rel=1e-6, abs=5e-13)
+
+
+@pytest.mark.parametrize(
+    ("targets", "q", "p", "masked_mass"),
+    [
+        ([0, 2, 3], [0.01, 0.49, 0.5], [0.49, 0.01, 0.5], 0.5),
+        ([0], [0.1, 0.4, 0.5], [0.3, 0.2, 0.5], 0.3),
+        ([2], [0.25, 0.25, 0.5], [1e-9, 0.25, 0.75], 1e-9),
+    ],
+)
+def test_mis_gate_diagnostics_separate_sample_and_support_mass(
+    targets: list[int], q: list[float], p: list[float], masked_mass: float
+) -> None:
+    batch = make_batch(targets, q, [1.0] * len(targets), config={"mis_high": 2.0})
+    logits = torch.tensor([p[0], 1.0, *p[1:]]).log().repeat(len(targets), 1)
+    _, _, metrics = replay_logprobs(logits.requires_grad_(), batch)
+    delta = (torch.tensor(p) / torch.tensor(q)).log()[
+        [[0, 2, 3].index(t) for t in targets]
+    ]
+    torch.testing.assert_close(metrics["log_ratio_sq"], delta.square())
+    torch.testing.assert_close(
+        metrics["mis_masked_high_fraction"], (delta > math.log(2)).float()
+    )
+    torch.testing.assert_close(metrics["log_ratio_gt_3"], (delta.abs() > 3).float())
+    torch.testing.assert_close(
+        metrics["mis_masked_fraction"],
+        ((delta < math.log(0.2)) | (delta > math.log(2))).float(),
+    )
+    assert metrics["mis_masked_trainer_mass"].tolist() == pytest.approx(
+        [masked_mass] * len(targets), rel=2e-6
+    )
+    assert all(not values.requires_grad for values in metrics.values())
