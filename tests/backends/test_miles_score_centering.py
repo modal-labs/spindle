@@ -142,6 +142,13 @@ def test_multi_lora_client_weights_and_masked_target_gradient(name):
     ]
     final = build_outputs(request, prepared, raw)
     assert len(final) == 2
+    if name == "score_centered_mis":
+        assert final[0].metrics["mis_masked_high_fraction:mean"] == 1
+        assert final[1].metrics["mis_masked_high_fraction:mean"] == 0
+        for result in final:
+            assert result.metrics["mis_masked_trainer_mass:mean"] == pytest.approx(
+                p[w == 0].sum().item()
+            )
     for result in final:
         assert result.metrics["tokens:sum"] == 1
         assert "entropy:sum" in result.metrics
@@ -768,7 +775,13 @@ def test_miles_head_tail_delegates_with_tail_target_padded_vocab_and_empty_cp(
     assert torch.count_nonzero(logits.grad[0, 2]) == 0
     assert outputs["per_datum"][0]["metrics"]["tokens"] == 1
     assert "sampler_trainer_kl" in outputs["per_datum"][0]["metrics"]
-    assert "sc_train_head_mass" in outputs["per_datum"][0]["metrics"]
+    metrics = outputs["per_datum"][0]["metrics"]
+    assert "sc_train_head_mass" in metrics
+    delta = (logits[0, 1, :4].float() / 0.8).log_softmax(0)[3].item() - math.log(0.08)
+    assert metrics["log_ratio_sq"] == pytest.approx(delta**2)
+    assert metrics["mis_masked_high_fraction"] == 0
+    assert metrics["log_ratio_gt_3"] == 0
+    assert "mis_masked_trainer_mass" not in metrics
     assert outputs["per_datum"][1]["metrics"]["tokens"] == 0
 
     tis_request = ForwardBatch(
