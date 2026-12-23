@@ -484,6 +484,71 @@ def test_forged_capture_plan_is_stripped_and_fft_is_rejected() -> None:
         assert "has been removed" in mixed_resp.text
 
 
+def test_speculative_auto_capture_requires_bounded_support() -> None:
+    policy = {"sampling_mask": "default", "sampling_probabilities": "default"}
+    definition = _make_definition("speculative", "model", stability_info=policy)
+    definition.backend = "loom"
+    definition.inference_settings = {"speculative_algorithm": "DFLASH"}
+
+    async def sample(task: SamplingTask) -> dict[str, object]:
+        assert task.capture_plan is not None
+        assert task.capture_plan["sampling_probabilities"]
+        assert (
+            task.capture_plan.get("sampling_probabilities_mode", "support") == "support"
+        )
+        return {"type": "sample", "sequences": [{"tokens": [1], "stop_reason": "stop"}]}
+
+    _, app = _make_control_plane((definition,), sample)
+    with serve(app) as url:
+        service = tinker.ServiceClient(base_url=url, api_key="tml-test")
+        sampler = create_sampling_client(
+            service, base_model=definition.model, record_stability_info=True
+        )
+        prompt = types.ModelInput.from_ints([1, 2])
+        with pytest.raises(tinker.BadRequestError, match="bounded top_k"):
+            sampler.sample(
+                prompt=prompt,
+                num_samples=1,
+                sampling_params=types.SamplingParams(max_tokens=2, top_k=-1, top_p=1.0),
+            ).result()
+        result = sampler.sample(
+            prompt=prompt,
+            num_samples=1,
+            sampling_params=types.SamplingParams(max_tokens=2, top_k=64),
+        ).result()
+        assert result.sequences[0].tokens == [1]
+
+
+@pytest.mark.parametrize("field", ["sampling_mask", "sampling_probabilities"])
+def test_speculative_capture_rejects_min_p(field: str) -> None:
+    definition = _make_definition(
+        "speculative",
+        "model",
+        stability_info={
+            "sampling_mask": "allowed",
+            "sampling_probabilities": "allowed",
+        },
+    )
+    definition.inference_settings = {"speculative_algorithm": "DFLASH"}
+    _, app = _make_control_plane(
+        (definition,), lambda task: pytest.fail("unexpected sample")
+    )
+    with serve(app) as url:
+        sid = httpx.post(
+            f"{url}/api/v1/create_session", headers=_AUTH_HEADERS, json={}
+        ).json()["session_id"]
+        ss = _create_sampling_session(url, sid, 0, "model")
+        resp = _post_asample(
+            url,
+            ss,
+            0,
+            sampling_params={"max_tokens": 2, "top_k": 64, "min_p": 0.1},
+            record_stability_info={field: True},
+        )
+        assert resp.status_code == 400
+        assert "min_p=0" in resp.text
+
+
 def test_loom_rejects_unfiltered_capture_with_rescaled_logits() -> None:
     definition = _make_definition(
         "loom",

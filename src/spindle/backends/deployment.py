@@ -7,6 +7,8 @@ from spindle.backends.loom_config import LoomBackendConfig
 from spindle.backends.megatron_config import parse_backend_config
 from spindle.backends.miles_config import MilesBackendConfig
 from spindle.config_validation import reject_managed_options
+from spindle.configuration import BaseConfig
+from spindle.stability import RecipeStabilityConfig
 
 ERGO_KV_HEADS = 8
 # The reduced-depth types load test checkpoints.
@@ -214,9 +216,38 @@ def backend_config(spec, asset_path="/assets/pending"):
     return settings
 
 
+def _validate_speculative_masks(spec: BaseConfig) -> None:
+    options = spec.sglang_cfg
+    algorithm = str(options.get("speculative_algorithm") or "").upper()
+    if not algorithm:
+        return
+    policy = RecipeStabilityConfig.model_validate(spec.stability_info)
+    if policy.sampling_mask == "off":
+        return
+    if algorithm not in {"DFLASH", "DSPARK"}:
+        raise ValueError(f"{algorithm} does not support sampling masks")
+    if policy.sampling_probabilities_mode == "top_k":
+        raise ValueError(
+            "Speculative pools require exact probability capture on every backend, "
+            "including Loom. Set sampling_probabilities_mode='support' instead of "
+            "'top_k' and use greedy sampling or bounded top_k."
+        )
+    if float(spec.inference_env.get("SGLANG_SIMULATE_ACC_LEN") or 0) > 0:
+        raise ValueError(f"{algorithm} sampling masks forbid simulated acceptance")
+    thresholds = (
+        options.get("speculative_accept_threshold_single"),
+        options.get("speculative_accept_threshold_acc"),
+    )
+    if any(val is not None and float(val) != 1.0 for val in thresholds):
+        raise ValueError(
+            f"{algorithm} sampling masks require acceptance thresholds of 1.0"
+        )
+
+
 def serving_options(spec, draft_model_path=None):
     options = dict(spec.sglang_cfg)
     reject_managed_options(options, SGLANG_MANAGED)
+    _validate_speculative_masks(spec)
     tp = options.get("tp_size", spec.inference_gpus_per_node)
     if tp != spec.inference_gpus_per_node:
         raise ValueError("sglang.tp_size must equal the replica GPU allocation")

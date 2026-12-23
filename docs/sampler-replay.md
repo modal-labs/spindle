@@ -57,9 +57,15 @@ supports two sampling regimes without altering `SamplingParams`:
 With `sampling_probabilities_mode="auto"` (the recipe default when
 `sampling_mask_top_k` is unset), `/api/v1/asample` selects `"top_k"` for
 unfiltered requests and `"support"` for bounded filtered requests, failing fast
-with HTTP 400 on unbounded `top_p < 1.0`. Complete and partial captures cannot
-be mixed in one `forward_backward` call, and `head_tail=1` is rejected on
-complete support captures.
+with HTTP 400 on unbounded `top_p < 1.0`.
+
+On speculative pools, including Loom, `"auto"` always selects `"support"`.
+The `"top_k"` capture mode is unavailable. Use greedy sampling or a bounded
+`top_k` (`1..4096`) for probability capture. Set `min_p=0` when recording
+sampling masks or probabilities on these pools.
+
+Complete and partial captures cannot be mixed in one `forward_backward` call,
+and `head_tail=1` is rejected on complete support captures.
 
 Default importance-sampling bounds are `mis_low=0.2, mis_high=5.0` for `mis` and
 `score_centered_mis` (override via `loss_fn_config`, e.g. `{"mis_low": 0.5,

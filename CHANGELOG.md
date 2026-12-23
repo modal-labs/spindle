@@ -23,6 +23,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ### Fixed
 
+- Speculative pools require exact probability capture (`sampling_probabilities_mode="support"`) on every backend, including Loom. The `"top_k"` capture mode is unavailable. Use greedy sampling or a bounded `top_k` with `min_p=0`. Only DFLASH and DSPARK support sampling masks during speculative decoding.
 - A sampling request the sampler cannot serve, such as a prompt over the context length or an image it cannot decode, now fails once with category `user`. Before, it ran three times and failed after about 10 seconds with category `server`.
 - On Miles LoRA recipes, a training request the trainer rejects before running it, such as a datum over the context length or with mismatched target lengths, no longer fails other clients' requests that were batched with it.
 - Training usage now counts image positions for an `ImageChunk` sent without `expected_tokens`.

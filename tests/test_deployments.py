@@ -95,6 +95,49 @@ def test_sampler_metrics_are_enabled_by_default_and_can_be_disabled(preset):
     assert disabled.inference_settings["enable_metrics"] is False
 
 
+@pytest.mark.parametrize(
+    ("algorithm", "mode", "settings", "match"),
+    [
+        ("NEXTN", "support", {}, "does not support"),
+        ("DFLASH", "top_k", {}, "sampling_probabilities_mode='support'"),
+        ("DFLASH", "auto", {"speculative_accept_threshold_single": 0.9}, "thresholds"),
+        ("DSPARK", "support", {"speculative_accept_threshold_acc": 0.8}, "thresholds"),
+    ],
+)
+def test_reject_inexact_speculative_sampling_masks(
+    algorithm: str, mode: str, settings: dict[str, float], match: str
+) -> None:
+    spec = recipe(
+        sglang_cfg={"speculative_algorithm": algorithm, **settings},
+        stability_info={
+            "sampling_mask": "allowed",
+            "sampling_probabilities": "allowed",
+            "sampling_probabilities_mode": mode,
+        },
+    )
+    with pytest.raises(ValueError, match=match):
+        resolved(spec)
+
+
+@pytest.mark.parametrize("algorithm", ["DFLASH", "DSPARK"])
+def test_speculative_masks_allow_unset_defaults_but_not_simulated_acceptance(
+    algorithm: str,
+) -> None:
+    spec = recipe(
+        sglang_cfg={
+            "speculative_algorithm": algorithm,
+            "speculative_accept_threshold_single": None,
+            "speculative_accept_threshold_acc": None,
+        },
+        stability_info={"sampling_mask": "allowed"},
+        inference_env={"SGLANG_SIMULATE_ACC_LEN": ""},
+    )
+    assert serving_options(spec)["speculative_algorithm"] == algorithm
+    spec.inference_env["SGLANG_SIMULATE_ACC_LEN"] = "1.5"
+    with pytest.raises(ValueError, match="simulated acceptance"):
+        serving_options(spec)
+
+
 def test_multi_node_lora_captures_land_on_the_checkpoint_volume():
     assert "capture_dir" not in backend_config(recipe())
     multi_node = backend_config(recipe("qwen38-27b-lora-256k"))
