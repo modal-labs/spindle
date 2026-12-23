@@ -18,6 +18,7 @@ from stitch.types import VersionRef, decide_pointer_move
 PEFT_FILES = ("adapter_model.safetensors", "adapter_config.json")
 _MANIFEST = "snapshot.json"
 _POINTER = "latest"
+_WRITE_BATCH_BYTES = 512 * 1024 * 1024
 
 
 class SnapshotNotFound(FileNotFoundError):
@@ -128,13 +129,19 @@ class SnapshotBulletin:
                 for name in PEFT_FILES
             },
         }
-        return self._publish_with_installer(
-            ref,
-            lambda: manifest,
-            lambda temp: [
-                (temp / name).write_bytes(files[name]) for name in PEFT_FILES
-            ],
-        )
+
+        def write_files(temp: Path) -> None:
+            for name in PEFT_FILES:
+                data = memoryview(files[name])
+                with (temp / name).open("wb") as output:
+                    # Bound outstanding FUSE writeback for multi-GiB adapters.
+                    for offset in range(0, len(data), _WRITE_BATCH_BYTES):
+                        output.write(data[offset : offset + _WRITE_BATCH_BYTES])
+                        if offset + _WRITE_BATCH_BYTES < len(data):
+                            output.flush()
+                            os.fsync(output.fileno())
+
+        return self._publish_with_installer(ref, lambda: manifest, write_files)
 
     def _publish_with_installer(
         self,
