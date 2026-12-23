@@ -12,6 +12,7 @@ from spindle.deployments import DeploymentConfig, config_path, load
         ("deepseek-v41-flash-1214-lora-128k-loom", 131072, 4, 4, 32, "layer"),
         ("deepseek-v41-flash-1214-lora-256k-loom", 262144, 8, 4, 32, "layer"),
         ("inkling2-small-lora-128k-loom", 131072, 8, 4, 32, "preact_mxfp8"),
+        ("inkling2-small-lora-256k-loom", 262144, 8, 4, 32, "layer"),
     ],
 )
 def test_long_context_loom_deployments(
