@@ -1,6 +1,6 @@
 # LoRA training with Loom
 
-[Loom 0.3.0](https://github.com/modal-labs/loom/tree/v0.3.0) runs the trainer in its own Python 3.13 image. SGLang serves the adapters. Clients use the stock Tinker SDK and need no Loom installation.
+[Loom](https://github.com/modal-labs/loom) runs the trainer in its own Python 3.13 image. SGLang serves the adapters. Clients use the stock Tinker SDK and need no Loom installation.
 
 ## Choose a recipe
 
@@ -29,6 +29,7 @@ The long-context recipes support four concurrent adapters per trainer and four p
 
 | Recipe | Trainer | Microbatch | Per sampler | Max rank | Tinker LoRA settings |
 | --- | --- | ---: | --- | --- | --- |
+| `glm54-lora-64k-loom` | 8 × B300 | 64K | 8 × B300 | 32 | Defaults |
 | `qwen4-35b-a3b-lora-64k-loom` | 2 × B300 | 64K | B300 | 64 | Defaults |
 | `qwen4-35b-a3b-lora-256k-loom` | 2 × B300 | 256K | B300 | 64 | Defaults |
 | `deepseek-v41-flash-1214-lora-128k-loom` | 4 × B300 | 128K | 4 × B300 | 32 | `train_unembed=False` |
@@ -36,6 +37,8 @@ The long-context recipes support four concurrent adapters per trainer and four p
 | `inkling2-small-lora-128k-loom` | 8 × B300 | 128K | 4 × B300 | 32 | `train_mlp=False` |
 
 Pass the settings in the last column to `service.create_lora_training_client`. DeepSeek trains attention and shared experts. Inkling trains attention and the output head. Both leave routed experts frozen.
+
+The [GLM-5.4 recipe](../src/spindle/configs/glm54_lora_64k_loom.py) trains text adapters on the public MXFP8 weights. It trains attention, dense layers and both shared and routed experts by default. The output head stays frozen even when the SDK sends `train_unembed=True`. To train only attention or only the feed-forward layers, set `train_mlp=False` or `train_attn=False`. The trainer and sampler each compute their own routing and sparse attention choices.
 
 If Loom is the only LoRA deployment for a model, you can keep using its Hugging Face ID as `base_model`. Adding a Loom recipe to an existing frontend leaves earlier recipes in place. In that case use the exact recipe name to select Loom. A Hugging Face ID selects the longest context for that training mode.
 

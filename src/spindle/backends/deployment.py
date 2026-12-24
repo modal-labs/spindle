@@ -3,7 +3,7 @@
 from dataclasses import asdict
 from hashlib import sha256
 
-from spindle.backends.loom_config import LoomBackendConfig
+from spindle.backends.loom_config import GLM54, LoomBackendConfig
 from spindle.backends.megatron_config import parse_backend_config
 from spindle.backends.miles_config import MilesBackendConfig
 from spindle.config_validation import reject_managed_options
@@ -259,7 +259,17 @@ def resolve_backend_settings(spec, asset_path):
             inference.setdefault("dtype", "bfloat16")
             inference.setdefault("max_queued_requests", 32)
             inference.setdefault("max_loaded_loras", 8)
-            inference.setdefault("max_loras_per_batch", 4)
+            if lora.preset == GLM54:
+                if (
+                    inference["tp_size"] != lora.ep
+                    or inference.get("ep_size") != lora.ep
+                ):
+                    raise ValueError("GLM-5.4 requires a sampler with TP8 and EP8")
+                inference.setdefault("max_loras_per_batch", lora.num_adapters + 1)
+                inference.setdefault("moe_runner_backend", "lora_cutedsl")
+                inference.setdefault("lora_strict_loading", True)
+            else:
+                inference.setdefault("max_loras_per_batch", 4)
             # The MXFP4 experts require SGLang's Marlin path with legacy Triton LoRA.
             inference.setdefault(
                 "lora_backend", "triton" if lora.is_gpt_oss else "triton_v2"

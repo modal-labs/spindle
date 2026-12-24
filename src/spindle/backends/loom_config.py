@@ -15,9 +15,12 @@ from spindle.configuration import BaseConfig, LoomActivationCheckpointing
 
 QWEN_TEXT = "qwen3.5-text"
 DEEPSEEK = "deepseek-v4.1-flash-1214"
+GLM54 = "glm-5.4"
 INKLING = "inkling-2-small"
 DEEPSEEK_ATTENTION = ("wq_a", "wkv", "wq_b", "wo_b")
 DEEPSEEK_SHARED = tuple(f"ffn.shared_experts.w{i}" for i in (1, 2, 3))
+GLM54_ATTENTION = ("q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "o_proj")
+GLM54_MLP = ("gate_proj", "up_proj", "down_proj")
 
 
 def inkling_sampler_target(name: str) -> str:
@@ -25,13 +28,21 @@ def inkling_sampler_target(name: str) -> str:
     return "lm_head" if name == "unembed" else f"model.llm.layers.*.attn.{name}"
 
 
-def check_lora_request(config: LoraConfig, max_rank: int, preset: str | None) -> None:
+def resolve_lora_request(
+    config: LoraConfig, max_rank: int, preset: str | None
+) -> LoraConfig:
     if not 1 <= config.rank <= max_rank:
         raise ValueError(f"LoRA rank must be between 1 and {max_rank}")
     if preset == INKLING and config.train_mlp:
         raise ValueError("Inkling 2 Small requires train_mlp=False")
     if preset == DEEPSEEK and config.train_unembed:
         raise ValueError("DeepSeek V4.1 Flash requires train_unembed=False")
+    if preset == GLM54 and config.train_unembed:
+        if not (config.train_attn or config.train_mlp):
+            raise ValueError(
+                "GLM-5.4 keeps the output head frozen. Enable train_attn or train_mlp."
+            )
+        config = config.model_copy(update={"train_unembed": False})
     if not (config.train_attn or config.train_mlp or config.train_unembed):
         raise ValueError(
             "Loom requires at least one of train_attn, train_mlp or train_unembed"
@@ -39,6 +50,7 @@ def check_lora_request(config: LoraConfig, max_rank: int, preset: str | None) ->
     # Torch generators accept both signed and unsigned 64-bit seeds.
     if config.seed is not None and not -(2**63) <= config.seed < 2**64:
         raise ValueError("LoRA seed must fit in a signed or unsigned 64-bit integer")
+    return config
 
 
 class _Preset(NamedTuple):
@@ -51,6 +63,9 @@ class _Preset(NamedTuple):
 _MODELS = {
     "deepseek-ai/DeepSeek-V4.1-Flash-1214": _Preset(
         "1589ebaad349c28fa53ee02584ff0b48c1728522", 1048576, 384
+    ),
+    "zai-org/GLM-5.4": _Preset(
+        "e123c583d8cea643b7fec941d9b4b925a4ca4c2b", 1048576, 256
     ),
     "thinkingmachines/Inkling-2-Small": _Preset(
         "1df2d97d45210d94f781f42a6521392e5a539e46", 1048576, 384
@@ -181,6 +196,8 @@ class LoomBackendConfig(BaseModel):
             raise ValueError(
                 "Expected a supported Loom preset and its pinned weights revision"
             )
+        if self.preset == GLM54 and self.ep != 8:
+            raise ValueError("GLM-5.4 requires ep=8 to match the sampler")
         if self.max_context_length > model.context:
             raise ValueError(f"{self.preset} supports at most {model.context} tokens")
         if self.dp > 1 and (self.cp, self.ep, self.fsdp) != (1, 1, 1):
@@ -216,6 +233,8 @@ class LoomBackendConfig(BaseModel):
     def peft_target_modules(self) -> tuple[str, ...]:
         if self.preset == DEEPSEEK:
             return (*(f"attn.{name}" for name in DEEPSEEK_ATTENTION), *DEEPSEEK_SHARED)
+        if self.preset == GLM54:
+            return (*GLM54_ATTENTION, *GLM54_MLP)
         if self.preset == INKLING:
             return tuple(
                 inkling_sampler_target(name)

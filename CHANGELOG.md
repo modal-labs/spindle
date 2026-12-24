@@ -6,6 +6,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ### Added
 
+- Add `glm54-lora-64k-loom` for text LoRA on `zai-org/GLM-5.4`. It uses eight B300s for Loom and eight for SGLang. Adapters train attention and feed-forward layers. The output head stays frozen.
 - Add `qwen35-9b-vision-lora-16k`, a Qwen3.5-9B LoRA recipe that trains on prompts with images. Send images as `ImageChunk`s in `ModelInput`, for training and for sampling, or as base64 `image_url` parts in OpenAI chat messages; the vision tower stays frozen. See [Image inputs](docs/deployment-configs.md#image-inputs).
 - Add `qwen38-27b-vision-lora-16k`, the same image support on Qwen3.8-27B.
 - Add `qwen4-35b-a3b-vision-lora-16k`, the same image support on Qwen4-35B-A3B.

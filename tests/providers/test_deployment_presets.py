@@ -48,6 +48,18 @@ def test_all_packaged_recipes_validate_offline(path):
                     == existing.inference_settings["lora_target_modules"]
                 )
                 return
+            if spec.model == "zai-org/GLM-5.4":
+                assert (trainer["cp"], trainer["ep"], trainer["fsdp"]) == (8, 8, 8)
+                assert set(resolved.inference_settings["lora_target_modules"]) == {
+                    "q_a_proj",
+                    "q_b_proj",
+                    "kv_a_proj_with_mqa",
+                    "o_proj",
+                    "gate_proj",
+                    "up_proj",
+                    "down_proj",
+                }
+                return
             expected = {"q_proj", "k_proj", "v_proj", "o_proj", "down_proj", "lm_head"}
             if spec.model.startswith("openai/gpt-oss-"):
                 assert (trainer["cp"], trainer["ep"], trainer["fsdp"]) == (2, 2, 1)

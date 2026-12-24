@@ -29,7 +29,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from spindle.backends.loom_config import check_lora_request as check_loom_request
+from spindle.backends.loom_config import resolve_lora_request
 from spindle.backends.miles_config import check_lora_request
 from spindle.engine.api import JSON_OPERATIONS, OperationKind, submit_json_operation
 from spindle.engine.operations import parse_model_spec
@@ -697,9 +697,14 @@ def create_control_plane_app(
         miles = settings.get("miles")
         lora = parse_model_spec(spec).lora_config
         if "loom" in settings and lora is not None:
-            check_loom_request(
+            resolved_lora = resolve_lora_request(
                 lora, settings["loom"]["max_lora_rank"], settings["loom"]["preset"]
             )
+            if resolved_lora != lora:
+                spec["lora_config"] = resolved_lora.model_dump(exclude_none=True)
+                logging.getLogger(__name__).info(
+                    "Keeping the output head frozen for %s", selected.model
+                )
         if miles is not None and lora is not None:
             check_lora_request(
                 tuple(miles["target_modules"]),

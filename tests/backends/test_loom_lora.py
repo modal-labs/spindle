@@ -25,10 +25,29 @@ from spindle.inference.bulletin import SnapshotBulletin
 
 loom = pytest.importorskip("loom")
 
+from loom.loss import ChunkLossFn  # noqa: E402
+
 from spindle.backends.loom_lora import LoomBackend, _build_model  # noqa: E402
 
 SPEC = ModelSpec("tiny", "lora", LoraConfig(rank=4, seed=4))
 ADAM = AdamParams(learning_rate=1e-3)
+
+
+def test_glm54_uses_native_sampler_weights(tmp_path: Path) -> None:
+    presets = pytest.importorskip("loom.models").PRESETS
+    if "glm-5.4-mxfp8" not in presets:
+        pytest.skip("Requires the GLM-5.4 Loom image")
+    recipe = load(config_path("glm54-lora-64k-loom"))
+    spec = LoomBackendConfig.from_recipe(recipe, str(tmp_path))
+    with torch.device("meta"):
+        model = _build_model(
+            spec, loom.Parallelism(), torch.device("meta"), expert_weights=None
+        )
+    assert presets["glm-5.4-mxfp8"].revision == spec.weights_revision
+    assert model.config.native_mxfp8
+    assert model.config.index_fp8
+    assert model.max_lora_config.train_mlp
+    assert not model.max_lora_config.train_unembed
 
 
 @pytest.mark.parametrize(
@@ -300,6 +319,47 @@ def test_policy_update_isolates_slots_and_resumes(
     expected = next_update()
     backend.load_checkpoint("a", uri, restore_optimizer=True)
     assert next_update() == expected
+
+
+def test_glm_rounding_survives_restore_in_another_slot(
+    backend: LoomBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend.preset = "glm-5.4"
+    backend.unload_model("a")
+    backend.accept_model("a", SPEC)
+    seen: list[int | None] = []
+    backward = backend.trainer.forward_backward
+
+    def record(
+        batch: loom.Microbatch, *, chunk_loss_fn: ChunkLossFn
+    ) -> loom.MicrobatchResult:
+        seen.append(batch.sr_seed)
+        return backward(batch, chunk_loss_fn=chunk_loss_fn)
+
+    monkeypatch.setattr(backend.trainer, "forward_backward", record)
+    datum = Datum(
+        ModelInput.from_ints([1, 2, 3, 4]),
+        {"target_tokens": [2, 3, 4, 5], "weights": [1.0] * 4},
+    )
+
+    def update(model_id: str) -> list[int | None]:
+        seen.clear()
+        batch = ForwardBatch((ForwardItem(model_id, (datum, datum)),), "cross_entropy")
+        backend.forward_backward(batch)
+        backend.forward_backward(replace(batch, forward_only=True))
+        backend.forward_backward(batch)
+        backend.optim_step((model_id,), ADAM)
+        return seen.copy()
+
+    first = update("a")
+    backend.capture_checkpoint("a", "one", destination="step", include_optimizer=True)
+    uri = backend.persist_checkpoint("one", "step")
+    uninterrupted = update("a")
+    backend.accept_model("b", SPEC)
+    backend.load_checkpoint("b", uri, restore_optimizer=True)
+    assert update("b") == uninterrupted
+    assert None not in first + uninterrupted
+    assert len(set(first + uninterrupted)) == 8
 
 
 def test_sampler_export_survives_unload(backend: LoomBackend, tmp_path: Path) -> None:

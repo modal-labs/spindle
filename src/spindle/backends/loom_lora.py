@@ -10,10 +10,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import loom
+import loom.cli
 import torch
 import torch.distributed as dist
 from loom.adapters import set_adapter_layout
-from loom.cli import expert_formats
+from loom.kernels.rounding import microstep_seed
 from loom.layers.linear import attach_configured_lora
 from loom.models import Model, build_model
 from loom.models.deepseek_v41.checkpoint import PRESETS as DEEPSEEK_PRESETS
@@ -29,10 +30,11 @@ from .contract import Backend, ForwardBatch, ModelSpec, SamplerPublication
 from .loom_config import (
     DEEPSEEK,
     DEEPSEEK_ATTENTION,
+    GLM54,
     INKLING,
     QWEN_TEXT,
     LoomBackendConfig,
-    check_lora_request,
+    resolve_lora_request,
 )
 from .loom_publication import LoomSnapshots
 from .loom_qwen_text import build_qwen_text
@@ -43,7 +45,7 @@ class Adapter:
     slot: int
     config: LoraConfig
     step: int = 0
-    pending: bool = False
+    pending_batches: int = 0
 
 
 class LoomBackend(Backend):
@@ -122,11 +124,11 @@ class LoomBackend(Backend):
         lora = spec.lora_config
         if spec.base_model != self.base_model or lora is None:
             raise ValueError(f"expected a LoRA for {self.base_model}")
+        lora = resolve_lora_request(lora, self.max_rank, self.preset)
         if model_id in self.adapters:
             if self.adapters[model_id].config != lora:
                 raise ValueError(f"model {model_id} already has a different LoRA")
             return
-        check_lora_request(lora, self.max_rank, self.preset)
         free = set(range(self.capacity)) - {a.slot for a in self.adapters.values()}
         if not free:
             raise EngineSaturated("no free Loom adapter slots")
@@ -151,13 +153,20 @@ class LoomBackend(Backend):
             self.vocab_size,
             self.max_context_length,
         )
+        active = {item.model_id: self.adapters[item.model_id] for item in batch.items}
+        seed_by_slot = None
+        if self.preset == GLM54 and not batch.forward_only:
+            seed_by_slot = {
+                a.slot: microstep_seed(a.step, a.pending_batches)
+                for a in active.values()
+            }
         with self._mutation("batch"):
             outputs = loom_batch.execute(
-                self.trainer, batch, prepared, config, self.replica_group
+                self.trainer, batch, prepared, config, self.replica_group, seed_by_slot
             )
         if not batch.forward_only:
-            for item in batch.items:
-                self.adapters[item.model_id].pending = True
+            for adapter in active.values():
+                adapter.pending_batches += 1
         return outputs
 
     def optim_step(
@@ -167,7 +176,10 @@ class LoomBackend(Backend):
         if not model_ids or len(set(model_ids)) != len(model_ids):
             raise ValueError("expected distinct model IDs")
         for model_id in model_ids:
-            if model_id not in self.adapters or not self.adapters[model_id].pending:
+            if (
+                model_id not in self.adapters
+                or not self.adapters[model_id].pending_batches
+            ):
                 raise ValueError(f"no accumulated gradients for model {model_id}")
         results = []
         for model_id in model_ids:
@@ -184,7 +196,7 @@ class LoomBackend(Backend):
             except ValueError:
                 raise
             except FloatingPointError:
-                adapter.pending = False
+                adapter.pending_batches = 0
                 results.append(
                     OptimStepResponse(
                         metrics={
@@ -197,7 +209,7 @@ class LoomBackend(Backend):
             except Exception as exc:
                 self.failed = True
                 raise BackendFailed(f"Loom optimizer failed: {exc}") from exc
-            adapter.pending = False
+            adapter.pending_batches = 0
             updated = adapter.slot in metrics.updated_slots
             adapter.step += int(updated)
             results.append(
@@ -242,7 +254,7 @@ class LoomBackend(Backend):
         adapter.step = self.snapshots.load_checkpoint(
             uri, adapter, restore_optimizer=restore_optimizer
         )
-        adapter.pending = False
+        adapter.pending_batches = 0
 
     def capture_sampler_snapshot(
         self,
@@ -279,7 +291,7 @@ def _build_model(
     maximum = loom.LoRAConfig(
         rank=spec.max_lora_rank,
         train_mlp=spec.preset != INKLING,
-        train_unembed=spec.preset != DEEPSEEK,
+        train_unembed=spec.preset not in {DEEPSEEK, GLM54},
         attn_targets=DEEPSEEK_ATTENTION if spec.preset == DEEPSEEK else None,
     )
     directory = Path(spec.hf_checkpoint)
@@ -298,14 +310,16 @@ def _build_model(
         )
     else:
         preset = build_model(
-            spec.preset,
+            "glm-5.4-mxfp8" if spec.preset == GLM54 else spec.preset,
             device=device,
             weights="pretrained",
             directory=directory,
             max_lora_config=maximum,
             num_adapters=spec.num_adapters,
             parallelism=layout,
-            expert_weights=expert_weights,
+            **(
+                {"expert_weights": expert_weights} if expert_weights is not None else {}
+            ),
         )
         if not isinstance(preset, Model):
             raise TypeError("Loom presets must return a Model")
@@ -333,17 +347,23 @@ def build_executor() -> DistributedExecutor:
         )
         layout.validate_runtime(world_size)
         device = torch.device("cuda", torch.cuda.current_device())
-        expert_weights, expert_compute = expert_formats(
-            spec.preset, device, pretrained=True, lora_rank=spec.max_lora_rank
-        )
+        # Loom 0.3.3 moved precision selection into the presets.
+        expert_weights = None
+        precision = {}
+        if expert_formats := getattr(loom.cli, "expert_formats", None):
+            expert_weights, precision["expert_compute"] = expert_formats(
+                spec.preset, device, pretrained=True, lora_rank=spec.max_lora_rank
+            )
+        if spec.preset == GLM54:
+            precision["sampler_tp_size"] = spec.ep
         config = loom.TrainingConfig(
             parallelism=layout,
-            expert_compute=expert_compute,
             microbatch_tokens=spec.microbatch_tokens,
             head_chunk_size=spec.head_chunk_size,
             activation_checkpointing=ActivationCheckpointing(
                 spec.activation_checkpointing
             ),
+            **precision,
         )
         model = _build_model(spec, layout, device, expert_weights=expert_weights)
         backend = LoomBackend(

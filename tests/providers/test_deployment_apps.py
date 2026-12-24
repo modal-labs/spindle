@@ -29,6 +29,7 @@ from spindle.providers.modal import (
     ergo_image,
     fft_pool,
     glm53_image,
+    glm54_image,
     inkling2_image,
     inkling2_mini_context_image,
     inkling2_mini_image,
@@ -899,6 +900,9 @@ def test_image_names_match_the_fork_commit_they_install(name):
     if image is ergo_image.sampler_image:
         digest = ergo_image.BASE_IMAGE.rsplit("sha256:", 1)[1]
         assert digest[:7] in name.split("-")
+        return
+    if image is glm54_image.sampler_image:
+        assert glm54_image.SGLANG_COMMIT[:7] in name.split("-")
         return
     if image is inkling2_mini_context_image.trainer_image:
         assert inkling2_mini_context_image.MILES_COMMIT[:7] in name.split("-")
