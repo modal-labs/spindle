@@ -7,6 +7,7 @@ import os
 import time
 import uuid
 from collections import Counter
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -239,7 +240,7 @@ def create_app(
             app.state.routing_requests.pop(rid, None)
             app.state.request_work.pop(rid, None)
 
-    async def resolve_adapter(payload: dict) -> int | Response | None:
+    async def resolve_adapter(payload: dict) -> VersionRef | Response | None:
         run_id = payload.pop("weight_run_id", None)
         constraint = VersionConstraint.from_payload(payload)
         payload.pop("weight_version", None)
@@ -261,7 +262,41 @@ def create_app(
                 media_type=registration_error.headers.get("content-type"),
             )
         payload["lora_path"] = ref.identity
-        return ref.version
+        return ref
+
+    def reload_failure(
+        ref: VersionRef | None, response: httpx.Response, prefix: bytes | None = None
+    ) -> Response | None:
+        if ref is None:
+            return None
+        if response.status_code == 200 and response.headers.get(
+            "content-type", ""
+        ).startswith("text/event-stream"):
+            data = response.content if prefix is None else prefix
+            end = data.find(b"\n")
+            content = data[:end] if end >= 0 else data
+            if not content.startswith(b"data:") or b"LoRA adapter" not in content:
+                return None
+            content = content.removeprefix(b"data:")
+        elif response.status_code == 400:
+            content = response.content
+        else:
+            return None
+        message = _error_field(content, "message")
+        registered = app.state.registered_adapters
+        name = ref.identity
+        current_registration = registered.get(name) is ref
+        # Explicit unload also clears SGLang's path until the locked load completes.
+        during_unload = not current_registration and message.startswith(
+            f"Got LoRA adapter that has never been loaded: {name}\n"
+        )
+        if not during_unload and not message.startswith(
+            f"Failed to implicitly load LoRA adapter {name}:"
+        ):
+            return None
+        if current_registration:
+            registered[name] = None
+        return JSONResponse({"error": {"message": message}}, status_code=503)
 
     async def generate_response(
         payload: dict, *, accept_version_headers: bool = False
@@ -276,13 +311,17 @@ def create_app(
             payload.pop("return_sampling_mask", None)
             prompt_top = payload.get("top_logprobs_num", 0)
             payload["top_logprobs_num"] = max(32, prompt_top)
-        served_version = await resolve_adapter(payload)
-        if isinstance(served_version, Response):
-            return served_version
+        ref = await resolve_adapter(payload)
+        if isinstance(ref, Response):
+            return ref
 
         remember_request(payload, payload.get("lora_path", "base"))
         apply_affinity(payload, ranks)
         response = await _post_generate(app.state.client, payload)
+        failure = reload_failure(ref, response)
+        if failure is not None:
+            return failure
+        served_version = ref.version if ref is not None else None
         version_headers = (
             {
                 WEIGHT_VERSION_START_HEADER: str(served_version),
@@ -388,9 +427,9 @@ def create_app(
 
     async def openai_response(path: str, payload: dict) -> Response:
         rid = payload["rid"]
-        error = await resolve_adapter(payload)
-        if isinstance(error, Response):
-            return error
+        ref = await resolve_adapter(payload)
+        if isinstance(ref, Response):
+            return ref
         remember_request(payload, payload.get("lora_path", "base"))
         client = app.state.client
         upstream = None
@@ -400,11 +439,24 @@ def create_app(
                 client.build_request("POST", path, json=payload), stream=True
             )
             media_type = upstream.headers.get("content-type")
-            if (media_type or "").startswith("text/event-stream"):
+            if upstream.status_code == 200 and (media_type or "").startswith(
+                "text/event-stream"
+            ):
+                chunks = upstream.aiter_bytes()
+                prefix = b""
+                if ref is not None:
+                    prefix = await _first_event(chunks)
+                    failure = reload_failure(ref, upstream, prefix)
+                    if failure is not None:
+                        return failure
                 streaming = True
-                return _relay(client, upstream, rid, forget_request)
+                return _relay(client, upstream, rid, forget_request, prefix, chunks)
+            content = await upstream.aread()
+            failure = reload_failure(ref, upstream)
+            if failure is not None:
+                return failure
             return Response(
-                content=await upstream.aread(),
+                content=content,
                 status_code=upstream.status_code,
                 media_type=media_type,
             )
@@ -420,6 +472,39 @@ def create_app(
     return app
 
 
+def _error_field(content: bytes, field: str) -> str:
+    try:
+        body = json.loads(content)
+    except ValueError:
+        return ""
+    if not isinstance(body, dict):
+        return ""
+    error = body.get("error", body)
+    value = error.get(field) if isinstance(error, dict) else None
+    return value if isinstance(value, str) else ""
+
+
+async def _load_adapter(
+    client: httpx.AsyncClient, name: str, path: str
+) -> httpx.Response | None:
+    load = {"lora_name": name, "lora_path": path, "pinned": False}
+    response = await client.post("/load_lora_adapter", json=load)
+
+    incomplete_unload = response.status_code == 400 and _error_field(
+        response.content, "error_message"
+    ).startswith(f"LoRA adapter '{name}' has an incomplete unload.")
+    if incomplete_unload:
+        try:
+            unload = await client.post("/unload_lora_adapter", json={"lora_name": name})
+            unload.raise_for_status()
+        except httpx.HTTPError:
+            return httpx.Response(503, json=response.json())
+        response = await client.post("/load_lora_adapter", json=load)
+    if response.is_error and not await _adapter_is_registered(client, name, path):
+        return response
+    return None
+
+
 async def _prepare_adapter(
     app: FastAPI,
     bulletin: SnapshotBulletin,
@@ -431,19 +516,20 @@ async def _prepare_adapter(
         if constraint.exact_version is not None
         else None
     )
-    if ref is not None and ref.identity in app.state.registered_adapters:
-        return ref, None
+    registered: dict[str, VersionRef | None] = app.state.registered_adapters
+    if ref is not None and (cached := registered.get(ref.identity)):
+        return cached, None
     key = (run_id, constraint.exact_version, constraint.min_version)
     pending = app.state.adapter_resolutions
     task = pending.get(key)
     if task is None:
 
-        async def prepare():
+        async def prepare() -> tuple[VersionRef, httpx.Response | None]:
             # Reload must not hide paths while SGLang reads a new adapter.
             async with app.state.adapter_lock:
-                if ref is not None and ref.identity in app.state.registered_adapters:
-                    return ref, None
                 if ref is not None:
+                    if cached := registered.get(ref.identity):
+                        return cached, None
                     resolved = ref
                     try:
                         path = await asyncio.to_thread(bulletin.resolve, resolved)
@@ -465,26 +551,19 @@ async def _prepare_adapter(
                         raise SnapshotNotFound(
                             f"{run_id} latest={resolved.version} required={constraint.min_version}"
                         )
-                    if resolved.identity in app.state.registered_adapters:
-                        return resolved, None
+                    if cached := registered.get(resolved.identity):
+                        return cached, None
                     path = await asyncio.to_thread(bulletin.resolve, resolved)
-                response = await app.state.client.post(
-                    "/load_lora_adapter",
-                    json={
-                        "lora_name": resolved.identity,
-                        "lora_path": str(path),
-                        "pinned": False,
-                    },
-                )
-                if response.is_error and not await _adapter_is_registered(
+                error = await _load_adapter(
                     app.state.client, resolved.identity, str(path)
-                ):
-                    return resolved, response
-                if not app.state.registered_adapters:
+                )
+                if error is not None:
+                    return resolved, error
+                if not registered:
                     timeline("sampler-sidecar").mark(
                         "first_adapter_loaded", adapter=resolved.identity
                     )
-                app.state.registered_adapters[resolved.identity] = str(path)
+                registered[resolved.identity] = resolved
                 return resolved, None
 
         task = asyncio.create_task(prepare())
@@ -503,14 +582,30 @@ async def _prepare_adapter(
     return await asyncio.shield(task)
 
 
+async def _first_event(chunks: AsyncIterator[bytes]) -> bytes:
+    prefix = bytearray()
+    async for chunk in chunks:
+        prefix.extend(chunk)
+        if b"\n" in chunk:
+            break
+    return bytes(prefix)
+
+
 def _relay(
-    client: httpx.AsyncClient, upstream: httpx.Response, rid, forget
+    client: httpx.AsyncClient,
+    upstream: httpx.Response,
+    rid: str,
+    forget: Callable[[str], None],
+    prefix: bytes,
+    chunks: AsyncIterator[bytes],
 ) -> StreamingResponse:
     finished = False
 
-    async def body():
+    async def body() -> AsyncIterator[bytes]:
         nonlocal finished
-        async for chunk in upstream.aiter_raw():
+        if prefix:
+            yield prefix
+        async for chunk in chunks:
             yield chunk
         finished = True
 
