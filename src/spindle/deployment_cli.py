@@ -106,9 +106,14 @@ def apps_to_publish(configs, current_configs, environment, trainers, inference):
             and deployment.trainer_identity() != current.trainer_identity()
         ):
             trainers.add(deployment.name)
-        if app_is_missing(deployment.inference_app_name, environment) or (
-            current is not None
-            and deployment.inference_identity() != current.inference_identity()
+        if (
+            app_is_missing(deployment.inference_app_name, environment)
+            # Without a registry row, a multi-rank sampler may predate affinity.
+            or (current is None and deployment.sampler_handles_affinity)
+            or (
+                current is not None
+                and deployment.inference_identity() != current.inference_identity()
+            )
         ):
             inference.add(deployment.name)
     return trainers, inference
@@ -202,14 +207,19 @@ def deploy(configs, *, refresh_trainers=(), refresh_inference=(), run_steps=None
         build_inference_app(deployment, platform)[0].deploy(
             environment_name=environment, tag=deployment_tag()
         )
-        for record in pools:
-            if record["definition_id"] != deployment.definition_id:
-                continue
-            pool = (
-                LoraPoolSpec.from_dict(record)
-                if deployment.parameterization == "lora"
-                else FFTPoolSpec.from_dict(record)
-            )
+        known = [
+            LoraPoolSpec.from_dict(record)
+            if deployment.parameterization == "lora"
+            else FFTPoolSpec.from_dict(record)
+            for record in pools
+            if record["definition_id"] == deployment.definition_id
+        ]
+        if deployment.sampler_handles_affinity:
+            # A stopped frontend lists no pools, yet its base pool may still run.
+            base = FFTPoolSpec.base(deployment.definition_id, platform["frontend"])
+            if base.app_name not in {pool.app_name for pool in known}:
+                known.append(base)
+        for pool in known:
             # Pools named for another frontend (from a release before --app
             # named them) are never routed to again; leave them to be stopped.
             if pool.frontend == platform["frontend"] and not app_is_missing(

@@ -427,8 +427,6 @@ def build_app(
                 return await sample_task(
                     task,
                     gateway,
-                    data_parallel_size=gpu_count(engine.sampler_gpu)
-                    // engine.sampling.tensor_parallel_size,
                     headers=proxy_auth_headers(),
                     context_length=engine.training.seq_length,
                     stats=stats,

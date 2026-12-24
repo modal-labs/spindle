@@ -550,7 +550,7 @@ def test_pool_launch_uses_only_generic_deployment_app(monkeypatch, kind):
 @pytest.mark.parametrize("kind", ["lora", "full"])
 def test_missing_pool_uses_saved_provisioner(monkeypatch, kind):
     row = deployment(
-        "qwen35-9b-lora-16k" if kind == "lora" else "qwen35-4b-fft-64k"
+        "qwen35-9b-lora-16k" if kind == "lora" else "qwen35-35b-a3b-fft-64k"
     ).model_copy(update={"trainer_refresh": "abc"})
     monkeypatch.setattr(
         deployment_configs,
@@ -591,7 +591,9 @@ def test_missing_pool_uses_saved_provisioner(monkeypatch, kind):
     )
     assert module.deploy_pool(spec) == "https://saved-runtime"
     assert calls == [(row.inference_app_name, "provision")]
-    assert len(sent) == 1 and "trainer_refresh" not in sent[0]
+    assert len(sent) == 1
+    assert "trainer_refresh" not in sent[0]
+    assert "sampler_handles_affinity" not in sent[0]
 
 
 def test_provisioner_rejects_wrong_settings_and_uses_saved_config(

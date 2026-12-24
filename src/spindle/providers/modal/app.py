@@ -510,12 +510,14 @@ async def execute_sample(task: dict) -> dict:
             result = await sample_task(
                 task,
                 pool.gateway,
-                data_parallel_size=pool.data_parallel_size,
                 headers=proxy_auth_headers(),
                 client=_pool_http_client(),
                 context_length=pool.definition.max_context_length,
                 stop_token_ids_only=pool.stop_token_ids_only,
                 image_token_id=pool.definition.image_token_id,
+                legacy_ranks=1
+                if pool.definition.sampler_handles_affinity
+                else pool.definition.sampler_ranks,
                 router=pool.router,
                 on_wait=pool.on_wait,
                 stats=stats,
@@ -596,7 +598,6 @@ def _pool_http_client() -> httpx.AsyncClient:
 class SamplerPool:
     definition: Any
     gateway: str
-    data_parallel_size: int
     stop_token_ids_only: bool
     on_wait: Callable[[], Awaitable[None]]
     router: Any = None
@@ -642,7 +643,6 @@ async def _sampler_pool(task: dict, stats: dict) -> SamplerPool:
         return SamplerPool(
             definition,
             gateway,
-            definition.sampler_ranks,
             stop_token_ids_only,
             keep_pool_ready,
             router,
@@ -669,7 +669,6 @@ async def _sampler_pool(task: dict, stats: dict) -> SamplerPool:
     return SamplerPool(
         definition,
         await pool_gateway(spec),
-        definition.sampler_ranks,
         stop_token_ids_only,
         lambda: _touch_fft_pool(spec),
     )
@@ -796,7 +795,8 @@ async def _spawn_engine_with_revision(
         deployment = await module_for(definition_id)
     call = await _trainer_function_for(deployment).spawn.aio(
         instance_id,
-        deployment.model_dump_json(),
+        # Trainer apps from earlier releases reject fields they do not know.
+        deployment.model_dump_json(exclude={"sampler_handles_affinity"}),
         current_app_id(),
     )
     return call.object_id, deployment.trainer_revision()

@@ -83,19 +83,27 @@ def test_weight_version_headers_satisfy_validation_and_stats() -> None:
 
 def test_exact_sampling_pins_version() -> None:
     body = {}
+    events = []
 
     def handle(request: httpx.Request) -> httpx.Response:
         body.update(json.loads(request.content))
-        return response(7)
+        result = response(7).json()
+        result["meta_info"]["dp_rank"] = 2
+        return httpx.Response(200, json=result)
 
     result = asyncio.run(
         sample_task(
             task(),
             "http://rollout",
             transport=httpx.MockTransport(handle),
+            on_event=events.append,
         )
     )
 
+    assert "routed_dp_rank" not in body
+    assert "routing_key" not in body
+    assert "routed_dp_rank" not in events[0]["attrs"]
+    assert events[-1]["attrs"]["routed_dp_rank"] == 2
     assert body["weight_run_id"] == "model-a"
     assert body["weight_version"] == {"min_version": None, "exact_version": 7}
     assert result["sequences"][0]["tokens"] == [5]
@@ -118,7 +126,7 @@ def test_prompt_logprobs_preserve_undefined_first_token(first) -> None:
     assert result["prompt_logprobs"] == [None, -0.25]
 
 
-def test_grouped_sampling_shares_session_and_dp_rank() -> None:
+def test_grouped_sampling_shares_affinity() -> None:
     request = task()
     request["payload"]["num_samples"] = 4
     sessions = []
@@ -133,16 +141,15 @@ def test_grouped_sampling_shares_session_and_dp_rank() -> None:
         sample_task(
             request,
             "http://rollout",
-            data_parallel_size=4,
             transport=httpx.MockTransport(handle),
         )
     )
 
     assert len(result["sequences"]) == 4
     assert sessions == ["request-a"] * 4
-    assert len({body["routed_dp_rank"] for body in bodies}) == 1
+    assert {body["routing_key"] for body in bodies} == set(sessions)
     assert all("session_id" not in body for body in bodies)
-    assert 0 <= bodies[0]["routed_dp_rank"] < 4
+    assert all("routed_dp_rank" not in b for b in bodies)
     assert {body["sampling_params"]["sampling_seed"] for body in bodies} == {
         10,
         11,
@@ -177,14 +184,14 @@ def test_sample_stats_count_prompt_tokens_once_per_sample() -> None:
 
 
 def test_multiturn_affinity_tracks_prefix_cache_hit_rate() -> None:
-    cached_sequences: dict[tuple[str, int], list[int]] = {}
+    cached_sequences: dict[tuple[str, str], list[int]] = {}
     sessions = []
     bodies = []
 
     def handle(http_request: httpx.Request) -> httpx.Response:
         session_id = http_request.headers["Modal-Session-ID"]
         body = json.loads(http_request.content)
-        route = (session_id, body["routed_dp_rank"])
+        route = (session_id, body["routing_key"])
         prompt = body["input_ids"]
         previous = cached_sequences.get(route, [])
         cached_tokens = 0
@@ -211,7 +218,6 @@ def test_multiturn_affinity_tracks_prefix_cache_hit_rate() -> None:
             sample_task(
                 request,
                 "http://rollout",
-                data_parallel_size=4,
                 transport=httpx.MockTransport(handle),
             )
         )
@@ -223,7 +229,7 @@ def test_multiturn_affinity_tracks_prefix_cache_hit_rate() -> None:
         prompt.append(20 + turn)
 
     assert len(set(sessions)) == 1
-    assert len({body["routed_dp_rank"] for body in bodies}) == 1
+    assert len({body["routing_key"] for body in bodies}) == 1
     assert {body["session_id"] for body in bodies} == set(sessions)
     assert cache_hits == [0, *expected_reusable]
     eligible_prefix_hit_rate = sum(cache_hits[1:]) / sum(expected_reusable)
@@ -843,7 +849,6 @@ def test_dynamic_route_wait_refreshes_demand_and_retries_deleted_gateway():
                 request,
                 resolve,
                 headers={"Modal-Key": "proxy-id", "Modal-Secret": "proxy-secret"},
-                data_parallel_size=4,
                 on_event=events.append,
                 transport=httpx.MockTransport(handle),
             )
@@ -854,7 +859,7 @@ def test_dynamic_route_wait_refreshes_demand_and_retries_deleted_gateway():
         assert all(r.headers["Modal-Secret"] == "proxy-secret" for r in requests)
         bodies = [json.loads(r.content) for r in requests]
         assert len({b["session_id"] for b in bodies}) == 1
-        assert len({b["routed_dp_rank"] for b in bodies}) == 1
+        assert len({b["routing_key"] for b in bodies}) == 1
         assert all(
             r.headers["Modal-Session-ID"] == b["session_id"]
             for r, b in zip(requests, bodies, strict=True)

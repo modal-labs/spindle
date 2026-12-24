@@ -98,6 +98,8 @@ class DeploymentConfig(BaseModel):
     spindle_version: str = "0.1.0"
     # Renewed on every forced trainer redeploy so trainers on the old app drain.
     trainer_refresh: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    # Unset on rows from releases whose frontend chose the data-parallel rank.
+    sampler_handles_affinity: bool = Field(default=False, exclude_if=lambda v: not v)
 
     @field_validator("recipe", mode="before")
     @classmethod
@@ -157,6 +159,7 @@ class DeploymentConfig(BaseModel):
             inference_settings=_jsonable(inference_settings),
             spindle_version=__version__,
         )
+        deployment.sampler_handles_affinity = deployment.sampler_ranks > 1
         recipe = deployment.recipe
         if routing is None:
             routing = "cache_wait" if recipe.parameterization == "lora" else "affinity"
@@ -289,6 +292,7 @@ class DeploymentConfig(BaseModel):
             recipe.stability_info,
             self.inference_settings,
             self.spindle_version,
+            self.sampler_handles_affinity,
         )
 
 

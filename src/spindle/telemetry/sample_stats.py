@@ -94,6 +94,8 @@ def timing_metadata(meta: dict) -> dict:
         "timing_source": "sglang.generate.meta_info",
         "decode_timing_validated": False,
     }
+    if type(meta.get("dp_rank")) is int:
+        out["routed_dp_rank"] = meta["dp_rank"]
     if isinstance(meta.get("id"), str):
         out["sglang_request_id"] = meta["id"]
     if raw.get("queue_time", -1) >= 0:
