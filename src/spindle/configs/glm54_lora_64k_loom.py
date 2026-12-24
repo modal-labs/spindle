@@ -28,7 +28,7 @@ class Config(BaseConfig):
     trainer_memory_mib = 1_048_576
     trainer_disk_mib = 900_000
 
-    inference_image = "sglang-afcfe66-glm54"
+    inference_image = "sglang-0ea5b14-glm54"
     inference_gpu = "B300"
     inference_gpus_per_node = 8
     inference_cpu = 40
@@ -64,7 +64,7 @@ class Config(BaseConfig):
         "disable_flashinfer_autotune": True,
         "disable_prefill_cuda_graph": True,
         "cuda_graph_backend_decode": "full",
-        "cuda_graph_bs_decode": [1, 4, 8, 16, 17, 32],
+        "cuda_graph_bs_decode": [1, 4, 8, 16, 17, 32, 64, 96, 128],
         "chunked_prefill_size": 4096,
         "max_running_requests": 128,
         "max_queued_requests": 512,

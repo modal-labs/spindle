@@ -136,7 +136,7 @@ TRAINER_IMAGES = {
     "megatron-2d1fa8d-fla06": megatron_fla_image,
 }
 SAMPLER_IMAGES = {
-    "sglang-afcfe66-glm54": glm54_image.sampler_image,
+    "sglang-0ea5b14-glm54": glm54_image.sampler_image,
     # https://github.com/modal-projects/sglang/pull/133 Serve LoRA adapters on text-only Qwen3.5 checkpoints
     "sglang-v0.5.23-6ce41f3": rollout_image.image_10_6ce41f3,
     # https://github.com/modal-projects/sglang/pull/129 Release adapter file mappings when loading without an expert range
