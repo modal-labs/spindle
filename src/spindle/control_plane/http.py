@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import PurePosixPath
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 import httpx
 import zstandard
@@ -283,6 +283,7 @@ class SaveWeightsForSamplerBody(BaseModel):
     seq_id: int
     path: str | None = None
     sampling_session_seq_id: int | None = None
+    kind: Literal["snapshot", "inflight"] | None = None
     ttl_seconds: int | None = None
 
 

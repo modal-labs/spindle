@@ -2,7 +2,8 @@
 
 ## Publish before sampling
 
-- `save_weights_and_get_sampling_client()`: latest-version pool, min-version guarantee (served at least the published version, possibly newer). Default for RL rollouts.
+- With Tinker SDK 0.37 or later, `save_weights_and_get_sampling_client()` keeps the saved LoRA version by default. Pass `kind="inflight"` to allow newer weights.
+- Full fine-tuning and older SDKs can serve the saved version or a newer one.
 - `save_weights_for_sampler(name).result()` then `create_sampling_client(path)`: immutable named publication on a pinned exact-version pool (its own cold start). Use for eval and reproducibility.
 
 ## FFT deltas

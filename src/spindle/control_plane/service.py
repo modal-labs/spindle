@@ -14,6 +14,7 @@ from pathlib import PurePosixPath
 
 from spindle.encoding import fingerprint
 from spindle.engine.api import EngineApi, FutureStatus
+from spindle.engine.operations import parse_model_spec
 from spindle.errors import (
     ModelLost,
     RecordNotFound,
@@ -603,12 +604,20 @@ class ControlPlane:
             raise ValueError("external weights require a checkpoint name")
         model = await self.get_model(model_id)
         await self._open_session(model.session_id)
+        fixed_lora_snapshot = (
+            name is None
+            and request.get("kind") == "snapshot"
+            and parse_model_spec(model.spec).parameterization == "lora"
+        )
         payload = {
             "path": name,
             "sampling_session_seq_id": sampling_session_seq_id,
             "ttl_seconds": ttl_seconds,
         }
-        mark = fingerprint(_export_type(external), payload)
+        mark = fingerprint(
+            _export_type(external),
+            {**payload, "fixed_weights": True} if fixed_lora_snapshot else payload,
+        )
         anchor = SamplerExportSubmissionRecord(
             model_id=model_id,
             seq_id=seq_id,
@@ -616,13 +625,19 @@ class ControlPlane:
             sampling_session_seq_id=sampling_session_seq_id,
             ttl_seconds=ttl_seconds,
             external=external,
+            fixed_weights=fixed_lora_snapshot,
             fingerprint=mark,
             created_at=self.clock(),
         )
+        # Omit defaults so servers without these fields can still read the record.
+        defaults = {
+            field
+            for field in ("external", "fixed_weights")
+            if not getattr(anchor, field)
+        }
         inserted = await self.kv.put_if_absent(
             sampler_export_submission_key(model_id, seq_id),
-            # Omit the default so servers without the field can still read the record.
-            anchor.model_dump(mode="json", exclude=None if external else {"external"}),
+            anchor.model_dump(mode="json", exclude=defaults),
         )
         stored = SamplerExportSubmissionRecord.model_validate(inserted.value)
         if stored.fingerprint != mark:
@@ -630,6 +645,7 @@ class ControlPlane:
                 stored.name is None
                 and name is None
                 and stored.ttl_seconds == ttl_seconds
+                and stored.fixed_weights == fixed_lora_snapshot
             )
             if not sdk_retry:
                 raise SequenceConflict(model_id, seq_id)
@@ -1231,16 +1247,8 @@ class ControlPlane:
             raise SequenceConflict(model.model_id, export.seq_id)
         if export.name is not None:
             model_path = self._named_export_path(export)
-            artifact = SamplerArtifactRecord(
-                telemetry_tags=telemetry_tags,
-                model_path=model_path,
-                model_id=model.model_id,
-                export_seq_id=export.seq_id,
-                base_model=base_model,
-                engine_definition_id=model.engine_definition_id,
-                publish_version=publish_version,
-                created_at=completed_at,
-                expires_at=expires_at,
+            artifact = latest.model_copy(
+                update={"model_path": model_path, "expires_at": expires_at}
             )
             key = sampler_artifact_key(model_path)
             if self.write_sampler_artifact is None:
@@ -1260,6 +1268,18 @@ class ControlPlane:
             if self.write_sampler_artifact is not None:
                 await self.write_sampler_artifact(artifact)
             return {"type": _export_type(export.external), "path": model_path}
+
+        model_path = latest_version_path
+        if export.fixed_weights:
+            model_path = self._sampler_model_path(
+                model.model_id, f"snapshot/{export.seq_id:06d}"
+            )
+            snapshot = latest.model_copy(
+                update={"model_path": model_path, "expires_at": expires_at}
+            )
+            await self.kv.put_if_absent(
+                sampler_artifact_key(model_path), snapshot.model_dump(mode="json")
+            )
         assert export.sampling_session_seq_id is not None
         sampling_session_id = self._sampling_session_id(
             model.session_id,
@@ -1272,10 +1292,10 @@ class ControlPlane:
             sampling_session_seq_id=export.sampling_session_seq_id,
             base_model=base_model,
             engine_definition_id=model.engine_definition_id,
-            model_path=latest_version_path,
+            model_path=model_path,
             model_id=model.model_id,
             publish_version=publish_version,
-            latest=True,
+            latest=not export.fixed_weights,
             export_seq_id=export.seq_id,
             expires_at=expires_at,
             created_at=completed_at,

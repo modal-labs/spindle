@@ -403,6 +403,33 @@ def test_every_listed_model_name_selects_its_recipe() -> None:
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(("kind", "latest"), [("snapshot", False), ("inflight", True)])
+def test_sampler_save_honors_client_kind(kind: str, latest: bool) -> None:
+    async def run() -> None:
+        plane, client = recipes_client("short")
+        async with client:
+            _, model_id = await created_model(client, "short")
+            saved = await client.post(
+                "/api/v1/save_weights_for_sampler",
+                json={
+                    "model_id": model_id,
+                    "seq_id": 1,
+                    "sampling_session_seq_id": 0,
+                    "kind": kind,
+                },
+            )
+            result = await client.post(
+                "/api/v1/retrieve_future",
+                json={"request_id": saved.json()["request_id"]},
+            )
+            session = await plane.get_sampling_session(
+                result.json()["sampling_session_id"]
+            )
+            assert session.latest is latest
+
+    asyncio.run(run())
+
+
 def test_adapter_sampled_by_model_name_keeps_its_recipe() -> None:
     async def run() -> None:
         plane, client = recipes_client("short")

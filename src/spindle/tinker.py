@@ -10,6 +10,7 @@ import os
 import re
 import time
 from types import TracebackType
+from typing import Literal
 from urllib.parse import urlparse
 
 import tinker
@@ -31,6 +32,8 @@ from .stability import (
     serialize_stability_request,
     stability_request_is_active,
 )
+
+SamplingClientKind = Literal["snapshot", "inflight"]
 
 _API_FUTURE_ACCEPTS_POLLER = (
     "futures_poller" in inspect.signature(_APIFuture.__init__).parameters
@@ -522,12 +525,14 @@ class TrainingClient:
         name: str | None = None,
         retry_config: RetryConfig | None = None,
         record_stability_info: StabilityRequest = False,
+        kind: SamplingClientKind | None = None,
     ) -> StabilitySamplingClient:
         return save_weights_and_get_sampling_client(
             self._client,
             name=name,
             retry_config=retry_config,
             record_stability_info=record_stability_info,
+            kind=kind,
         )
 
     async def save_weights_and_get_sampling_client_async(
@@ -535,12 +540,14 @@ class TrainingClient:
         name: str | None = None,
         retry_config: RetryConfig | None = None,
         record_stability_info: StabilityRequest = False,
+        kind: SamplingClientKind | None = None,
     ) -> StabilitySamplingClient:
         return await save_weights_and_get_sampling_client_async(
             self._client,
             name=name,
             retry_config=retry_config,
             record_stability_info=record_stability_info,
+            kind=kind,
         )
 
 
@@ -714,6 +721,7 @@ def save_weights_and_get_sampling_client(
     name: str | None = None,
     retry_config: RetryConfig | None = None,
     record_stability_info: StabilityRequest = False,
+    kind: SamplingClientKind | None = None,
 ) -> StabilitySamplingClient:
     """Save weights and return a SamplingClient accepting bool | dict | StabilityInfo."""
     parse_stability_request(record_stability_info)
@@ -722,6 +730,7 @@ def save_weights_and_get_sampling_client(
         raw.save_weights_and_get_sampling_client(
             name=name,
             retry_config=retry_config,
+            **({} if kind is None else {"kind": kind}),
         )
     )
     return StabilitySamplingClient(client, record_stability_info=record_stability_info)
@@ -733,6 +742,7 @@ async def save_weights_and_get_sampling_client_async(
     name: str | None = None,
     retry_config: RetryConfig | None = None,
     record_stability_info: StabilityRequest = False,
+    kind: SamplingClientKind | None = None,
 ) -> StabilitySamplingClient:
     """Async variant of save_weights_and_get_sampling_client."""
     parse_stability_request(record_stability_info)
@@ -741,6 +751,7 @@ async def save_weights_and_get_sampling_client_async(
         await raw.save_weights_and_get_sampling_client_async(
             name=name,
             retry_config=retry_config,
+            **({} if kind is None else {"kind": kind}),
         )
     )
     return StabilitySamplingClient(client, record_stability_info=record_stability_info)

@@ -20,7 +20,7 @@ when_to_use: Deploying, connecting, configuring engines or sampler capacity, pub
 ## Rules
 
 - Publish weights before sampling: `training.save_weights_and_get_sampling_client()`.
-- Latest pool gives min-version (may serve newer). Fixed-version eval: `save_weights_for_sampler(name)` then `create_sampling_client(path)`.
+- LoRA clients keep the saved version with SDK 0.37 or later. Pass `kind="inflight"` to allow newer weights. Full fine-tuning and older SDKs can always serve newer weights. Use `save_weights_for_sampler(name)` and `create_sampling_client(path)` for fixed evaluations on any SDK.
 - Scope exit saves no checkpoint; retrying the process creates a new scope, so restore from an explicit `save_state`.
 - A trainer waiting on rollouts stays allocated and billed.
 

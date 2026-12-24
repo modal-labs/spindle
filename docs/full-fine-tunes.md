@@ -96,7 +96,8 @@ returns a client for the model's reusable latest-version pool. Requests through
 that client are constrained to a version at least as new as the publication
 that created it, but later requests may use newer publications. This is the
 preferred path for async RL where bounded policy drift is acceptable and
-delta-based weight updates are fast.
+delta-based weight updates are fast. Full fine-tuning clients follow updates even
+with the SDK default of `kind="snapshot"`.
 
 `save_weights_for_sampler(name)` creates a named, immutable publication.
 Creating a sampling client from the returned path uses a separate pool pinned
