@@ -159,6 +159,8 @@ async def sample_task(
             "big",
         )
         % data_parallel_size
+        if data_parallel_size > 1
+        else None
     )
     headers = dict(headers or {})
     if api_key:
@@ -287,7 +289,7 @@ async def _sample_one(
     request_id: str,
     routing_session_id: str,
     cache_affinity_id: str | None,
-    routed_dp_rank: int,
+    routed_dp_rank: int | None,
     replay_flags: dict[str, bool],
     sampling_logprobs_mode: str | None = None,
     routed_experts_start_len: int = 0,
@@ -309,8 +311,9 @@ async def _sample_one(
         "input_ids": prompt,
         "sampling_params": dict(params),
         "return_logprob": True,
-        "routed_dp_rank": routed_dp_rank,
     }
+    if routed_dp_rank is not None:
+        body["routed_dp_rank"] = routed_dp_rank
     if images:
         body["image_data"] = images
     body.update(

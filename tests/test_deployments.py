@@ -144,6 +144,31 @@ def test_no_model_catalog_required():
         ),
         ({"sglang_cfg": {"model_path": "other"}}, "managed"),
         ({"sglang_cfg": {"tp_size": 2}}, "replica GPU"),
+        ({"sglang_cfg": {"dp_size": 2}}, "must divide the replica GPU"),
+        (
+            {"inference_gpus_per_node": 8, "sglang_cfg": {"tp_size": 8, "dp_size": 2}},
+            "replica GPU",
+        ),
+        (
+            {"inference_gpus_per_node": 8, "sglang_cfg": {"dp_size": 8, "ep_size": 8}},
+            "ep_size",
+        ),
+        (
+            {"inference_gpus_per_node": 8, "sglang_cfg": {"attn_dp_size": 3}},
+            "attn_dp_size",
+        ),
+        (
+            {
+                "inference_gpus_per_node": 4,
+                "sglang_cfg": {
+                    "enable_dp_attention": True,
+                    "dp_size": 2,
+                    "attn_dp_size": 2,
+                },
+            },
+            "cannot set both",
+        ),
+        ({"sglang_cfg": {"max_running_requests": 0}}, "positive integer"),
         ({"trainer_max_clients_per_instance": 7}, "max_lora_slots"),
         ({"miles_cfg__cli_options__lora_type": "canonical_lora"}, "managed"),
         ({"trainer_max_clients_per_batch": 0}, "trainer_max_clients_per_batch"),
@@ -337,7 +362,18 @@ def test_model_weights_override_assets_but_not_the_served_model():
         *(
             (dict(inference_lora_routing="cache_wait", **change), match)
             for change, match in [
-                (dict(sglang_cfg__dp_size=2), "data-parallel"),
+                (
+                    dict(inference_gpus_per_node=2, sglang_cfg__dp_size=2),
+                    "data-parallel",
+                ),
+                (
+                    dict(
+                        inference_gpus_per_node=2,
+                        sglang_cfg__tp_size=2,
+                        sglang_cfg__attn_dp_size=2,
+                    ),
+                    "data-parallel",
+                ),
                 (dict(inference_routing_balance_relative=0.5), "balance_relative"),
                 (dict(inference_routing_balance_absolute=-1), "balance_absolute"),
                 (dict(inference_routing_cache_threshold=1.5), "cache_threshold"),
@@ -354,7 +390,20 @@ def test_invalid_routing_fails_at_deploy(changes, match):
     ("preset", "changes", "routing"),
     [
         ("qwen35-9b-lora-16k", {}, "cache_wait"),
-        ("qwen35-9b-lora-16k", dict(sglang_cfg__dp_size=2), "affinity"),
+        (
+            "qwen35-9b-lora-16k",
+            dict(inference_gpus_per_node=2, sglang_cfg__dp_size=2),
+            "affinity",
+        ),
+        (
+            "qwen35-9b-lora-16k",
+            dict(
+                inference_gpus_per_node=2,
+                sglang_cfg__tp_size=2,
+                sglang_cfg__attn_dp_size=2,
+            ),
+            "affinity",
+        ),
         ("qwen35-4b-fft-64k", {}, "affinity"),
         ("qwen35-9b-lora-16k", dict(inference_lora_routing="affinity"), "affinity"),
     ],
@@ -364,6 +413,49 @@ def test_lora_pools_with_one_data_parallel_rank_default_to_cache_wait(
 ):
     row = resolved(recipe(preset, **changes))
     assert row.recipe.inference_lora_routing == routing
+
+
+@pytest.mark.parametrize(
+    ("gpus", "sglang_cfg", "expected"),
+    [
+        (8, {}, (8, 8, 1, 32, 32)),
+        (8, {"attn_dp_size": 8, "ep_size": 8}, (8, 1, 8, 256, 256)),
+        (
+            8,
+            {"dp_size": 8, "enable_dp_attention": True, "ep_size": 8},
+            (8, 1, 8, 256, 256),
+        ),
+        (8, {"dp_size": 8}, (1, 1, 8, 32, 256)),
+        (
+            8,
+            {"dp_size": 2, "tp_size": 4, "attn_dp_size": 4, "ep_size": 4},
+            (4, 1, 8, 128, 256),
+        ),
+        (
+            8,
+            {"attn_dp_size": 8, "ep_size": 8, "max_running_requests": 512},
+            (8, 1, 8, 512, 512),
+        ),
+    ],
+)
+def test_rollout_topology_resolves_parallelism_and_default_capacity(
+    gpus: int, sglang_cfg: dict[str, object], expected: tuple[int, int, int, int, int]
+) -> None:
+    row = resolved(
+        recipe(
+            "qwen35-9b-lora-16k",
+            inference_gpus_per_node=gpus,
+            sglang_cfg=sglang_cfg,
+        )
+    )
+    running = row.inference_settings["max_running_requests"]
+    assert (
+        row.inference_settings["tp_size"],
+        row.rollout_tensor_parallel_size,
+        row.rollout_data_parallel_size,
+        running,
+        row.rollout_topology.container_max_running_requests(running),
+    ) == expected
 
 
 @pytest.mark.parametrize(

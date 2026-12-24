@@ -869,6 +869,49 @@ def test_execute_sample_routes_base_session_without_version(monkeypatch) -> None
     assert specs == [FFTPoolSpec.base(FULL_DEFINITION)]
 
 
+def test_execute_sample_passes_attn_dp_size_to_sampler(monkeypatch) -> None:
+    from spindle.configuration import BaseConfig
+    from spindle.deployments import DeploymentConfig
+
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    seen_dp: list[int] = []
+    base_def = asyncio.run(modal_app.module_for(FULL_DEFINITION))
+    dpep8 = DeploymentConfig.create(
+        BaseConfig(
+            **{
+                **vars(base_def.recipe),
+                "inference_gpus_per_node": 8,
+                "sglang_cfg": {"attn_dp_size": 8, "ep_size": 8},
+            }
+        )
+    )
+
+    async def module_for(_definition_id: str) -> DeploymentConfig:
+        return dpep8
+
+    async def gateway(_spec: FFTPoolSpec) -> str:
+        return "https://gateway"
+
+    async def sample(_task, _gateway, *, data_parallel_size: int, **_):
+        seen_dp.append(data_parallel_size)
+        return {"ok": True}
+
+    monkeypatch.setenv("MODAL_PROXY_TOKEN_ID", "wk-a")
+    monkeypatch.setenv("MODAL_PROXY_TOKEN_SECRET", "ws-a")
+    weights_ready(monkeypatch, FULL_DEFINITION)
+    pools = InMemoryKeyValueStore()
+    base = FFTPoolSpec.base(FULL_DEFINITION)
+    asyncio.run(pools.put(f"fft_pool:{base.app_name}", base.as_dict()))
+    monkeypatch.setattr(modal_app, "module_for", module_for)
+    monkeypatch.setattr(modal_app, "pool_gateway", gateway)
+    monkeypatch.setattr(modal_app, "fft_pool_kv", lambda: pools)
+    monkeypatch.setattr(modal_app, "sample_task", sample)
+    assert asyncio.run(modal_app.execute_sample.local(base_task(FULL_DEFINITION))) == {
+        "ok": True
+    }
+    assert seen_dp == [8]
+
+
 @pytest.mark.parametrize(
     "error",
     [RequestRejected("prompt leaves no room"), ValueError("bad sampler reply")],

@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_valid
 
 from spindle import __version__
 from spindle.backends.deployment import (
+    RolloutTopology,
     resolve_backend_settings,
     resolve_draft_asset_path,
 )
@@ -217,11 +218,18 @@ class DeploymentConfig(BaseModel):
         return resolve_draft_asset_path(self.recipe)
 
     @property
-    def rollout_tensor_parallel_size(self) -> int:
-        serving = self.inference_settings
-        return serving.get("tp_size", self.recipe.inference_gpus_per_node) // (
-            serving.get("dp_size", 1) if serving.get("enable_dp_attention") else 1
+    def rollout_topology(self) -> RolloutTopology:
+        return RolloutTopology.from_config(
+            self.recipe.inference_gpus_per_node, self.inference_settings
         )
+
+    @property
+    def rollout_tensor_parallel_size(self) -> int:
+        return self.rollout_topology.attn_tp_size
+
+    @property
+    def rollout_data_parallel_size(self) -> int:
+        return self.rollout_topology.data_parallel_size
 
     def trainer_identity(self) -> tuple:
         recipe = self.recipe
@@ -297,11 +305,7 @@ class DeploymentConfig(BaseModel):
 
 def _one_data_parallel_rank(deployment: DeploymentConfig) -> bool:
     # SGLang's routing observer publishes nothing under data parallelism.
-    engines = (
-        deployment.recipe.inference_gpus_per_node
-        // deployment.rollout_tensor_parallel_size
-    )
-    return deployment.inference_settings.get("dp_size", 1) == 1 and engines == 1
+    return deployment.rollout_data_parallel_size == 1
 
 
 def _validate_cache_wait(deployment: DeploymentConfig) -> None:

@@ -151,6 +151,26 @@ def test_grouped_sampling_shares_session_and_dp_rank() -> None:
     }
 
 
+def test_single_dp_rank_omits_routed_dp_rank() -> None:
+    bodies: list[dict] = []
+
+    def handle(http_request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(http_request.content))
+        return response(7)
+
+    asyncio.run(
+        sample_task(
+            task(),
+            "http://rollout",
+            data_parallel_size=1,
+            transport=httpx.MockTransport(handle),
+        )
+    )
+
+    assert len(bodies) == 1
+    assert "routed_dp_rank" not in bodies[0]
+
+
 def test_sample_stats_count_prompt_tokens_once_per_sample() -> None:
     request = task()
     request["payload"]["num_samples"] = 4

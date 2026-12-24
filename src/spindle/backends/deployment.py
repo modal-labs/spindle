@@ -1,13 +1,18 @@
 """Resolve backend settings before launch; reserve fields owned by Spindle."""
 
-from dataclasses import asdict
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass
 from hashlib import sha256
+from typing import Any
 
 from spindle.backends.loom_config import LoomBackendConfig
 from spindle.backends.megatron_config import parse_backend_config
 from spindle.backends.miles_config import MilesBackendConfig
 from spindle.config_validation import reject_managed_options
 
+DEFAULT_MAX_RUNNING_REQUESTS_PER_DP_RANK = 32
 ERGO_KV_HEADS = 8
 # The reduced-depth types load test checkpoints.
 ERGO_MODEL_TYPES = {"ergo", "ergo-4layer", "ergo-4layer-64experts"}
@@ -214,12 +219,95 @@ def backend_config(spec, asset_path="/assets/pending"):
     return settings
 
 
+def _optional_positive_int(options: Mapping[str, Any], name: str) -> int | None:
+    value = options.get(name)
+    if value is None:
+        return None
+    if type(value) is not int or value < 1:
+        raise ValueError(f"sglang.{name} must be a positive integer")
+    return value
+
+
+@dataclass(frozen=True)
+class RolloutTopology:
+    """Resolved single-node SGLang parallelism for one inference replica."""
+
+    gpus_per_node: int
+    tp_size: int
+    replica_dp_size: int = 1
+    attn_dp_size: int = 1
+    ep_size: int = 1
+
+    @property
+    def attn_tp_size(self) -> int:
+        return self.tp_size // self.attn_dp_size
+
+    @property
+    def data_parallel_size(self) -> int:
+        return self.replica_dp_size * self.attn_dp_size
+
+    def container_max_running_requests(self, max_running_requests: int) -> int:
+        return max_running_requests * self.replica_dp_size
+
+    @classmethod
+    def from_config(
+        cls, gpus_per_node: int, options: Mapping[str, Any]
+    ) -> RolloutTopology:
+        if type(gpus_per_node) is not int or gpus_per_node < 1:
+            raise ValueError("inference_gpus_per_node must be a positive integer")
+        enable_dp_attention = options.get("enable_dp_attention", False)
+        if not isinstance(enable_dp_attention, bool):
+            raise ValueError("sglang.enable_dp_attention must be a boolean")
+        raw_dp = _optional_positive_int(options, "dp_size")
+        raw_attn_dp = _optional_positive_int(options, "attn_dp_size")
+        raw_tp = _optional_positive_int(options, "tp_size")
+        ep_size = _optional_positive_int(options, "ep_size") or 1
+
+        if enable_dp_attention:
+            if (raw_attn_dp or 1) > 1 and (raw_dp or 1) > 1:
+                raise ValueError(
+                    "cannot set both sglang.attn_dp_size and sglang.dp_size > 1"
+                )
+            replica_dp_size = 1
+            attn_dp = raw_attn_dp or 1
+            attn_dp_size = attn_dp if attn_dp > 1 else (raw_dp or 1)
+        else:
+            replica_dp_size = raw_dp or 1
+            attn_dp_size = raw_attn_dp or 1
+
+        if gpus_per_node % replica_dp_size:
+            raise ValueError(
+                f"sglang.dp_size ({replica_dp_size}) must divide the replica GPU "
+                f"allocation ({gpus_per_node})"
+            )
+        tp_size = raw_tp if raw_tp is not None else gpus_per_node // replica_dp_size
+        if tp_size * replica_dp_size != gpus_per_node:
+            raise ValueError(
+                f"sglang.tp_size * dp_size ({tp_size} * {replica_dp_size}) "
+                f"must equal the replica GPU allocation ({gpus_per_node})"
+            )
+        if tp_size % attn_dp_size:
+            raise ValueError(
+                f"sglang.attn_dp_size ({attn_dp_size}) must divide sglang.tp_size ({tp_size})"
+            )
+        if ep_size > 1 and tp_size % ep_size:
+            raise ValueError(
+                f"sglang.ep_size ({ep_size}) must divide sglang.tp_size ({tp_size})"
+            )
+        return cls(
+            gpus_per_node=gpus_per_node,
+            tp_size=tp_size,
+            replica_dp_size=replica_dp_size,
+            attn_dp_size=attn_dp_size,
+            ep_size=ep_size,
+        )
+
+
 def serving_options(spec, draft_model_path=None):
     options = dict(spec.sglang_cfg)
     reject_managed_options(options, SGLANG_MANAGED)
-    tp = options.get("tp_size", spec.inference_gpus_per_node)
-    if tp != spec.inference_gpus_per_node:
-        raise ValueError("sglang.tp_size must equal the replica GPU allocation")
+    RolloutTopology.from_config(spec.inference_gpus_per_node, options)
+    _optional_positive_int(options, "max_running_requests")
     if draft_model_path is not None:
         options["speculative_draft_model_path"] = draft_model_path
     return options
@@ -244,14 +332,18 @@ def resolve_backend_settings(spec, asset_path):
         and spec.sglang_cfg.get("speculative_algorithm") == "NEXTN"
     ):
         draft_model_path = asset_path
+    options = serving_options(spec, draft_model_path)
+    topology = RolloutTopology.from_config(spec.inference_gpus_per_node, options)
     inference = {
         "context_length": spec.max_context_length,
-        "tp_size": spec.inference_gpus_per_node,
+        "tp_size": topology.tp_size,
         "mem_fraction_static": 0.8,
-        "max_running_requests": 32,
+        "max_running_requests": (
+            DEFAULT_MAX_RUNNING_REQUESTS_PER_DP_RANK * topology.attn_dp_size
+        ),
         "enable_metrics": True,
         "weight_loader_disable_mmap": True,
-        **serving_options(spec, draft_model_path),
+        **options,
     }
     if spec.parameterization == "lora":
         if spec.backend == "loom":

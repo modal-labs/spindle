@@ -608,11 +608,7 @@ async def _sampler_pool(task: dict, stats: dict) -> SamplerPool:
     if parameterization not in {"full", "lora"}:
         raise ValueError(f"unsupported sampling definition: {definition_id}")
     definition = await module_for(definition_id)
-    rollout_world_size = definition.recipe.inference_gpus_per_node
-    rollout_tensor_parallel_size = definition.rollout_tensor_parallel_size
-    if rollout_world_size % rollout_tensor_parallel_size:
-        raise ValueError("rollout GPU count must be divisible by tensor parallel size")
-    data_parallel_size = rollout_world_size // rollout_tensor_parallel_size
+    data_parallel_size = definition.rollout_data_parallel_size
     stop_token_ids_only = bool(definition.inference_settings.get("skip_tokenizer_init"))
     if task["model_id"] is None:
         await _ensure_weights_ready(definition_id)
