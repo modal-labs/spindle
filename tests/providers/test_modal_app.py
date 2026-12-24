@@ -844,7 +844,7 @@ def test_execute_sample_routes_base_session_without_version(monkeypatch) -> None
         specs.append(spec)
         return "https://gateway"
 
-    async def sample(task, gateway, *, data_parallel_size, **_):
+    async def sample(task, gateway, **_):
         return {"gateway": gateway, "version": task["publish_version"]}
 
     monkeypatch.setenv("MODAL_PROXY_TOKEN_ID", "wk-a")
@@ -926,7 +926,7 @@ def test_execute_sample_routes_lora_models_to_shared_pool(monkeypatch) -> None:
 
     monkeypatch.setattr(modal_app, "sample_trace", trace)
 
-    async def sample(task, gateway, *, data_parallel_size, stats, **_):
+    async def sample(task, gateway, *, stats, **_):
         stats.update(
             prompt_tokens=7,
             generated_tokens=11,

@@ -7,11 +7,22 @@ from stitch.engines.sglang import SGLangEngine
 from stitch.service import serve
 from stitch.types import VersionRef
 
+from .affinity import apply_affinity, read_rank_count
 from .fft_bulletin import (
     FFTSnapshotBulletin,
     FFTSnapshotStore,
     PinnedFFTSnapshotStore,
 )
+
+
+class AffinityEngine(SGLangEngine):
+    def __init__(self, upstream_url: str, ranks: int) -> None:
+        super().__init__(upstream_url, delta_update_mode="cpu")
+        self.ranks = ranks
+
+    def stamp_request(self, request: dict, served: VersionRef) -> None:
+        super().stamp_request(request, served)
+        apply_affinity(request, self.ranks)
 
 
 def main() -> None:
@@ -42,10 +53,7 @@ def main() -> None:
             bulletin,
             VersionRef(args.run_id, args.pinned_version),
         )
-    engine = SGLangEngine(
-        args.upstream_url,
-        delta_update_mode="cpu",
-    )
+    engine = AffinityEngine(args.upstream_url, read_rank_count(args.upstream_url))
     if args.scoped_registry:
         import modal
         from .scoped_sidecar import AssignedSnapshotStore, serve_assigned

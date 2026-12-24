@@ -25,6 +25,7 @@ from spindle.stability import (
 )
 from spindle.startup_timing import timeline
 
+from .affinity import apply_affinity, read_rank_count
 from .bulletin import SnapshotBulletin, SnapshotNotFound
 from .request_replay import RequestReplay
 from .streaming import ClosingStreamingResponse
@@ -57,6 +58,7 @@ def create_app(
     *,
     transport: httpx.AsyncBaseTransport | None = None,
     upstream_admin_key: str | None = None,
+    ranks: int = 1,
     capture_store: CaptureStore | None = None,
     capture_num_layers: int | None = None,
     capture_experts_per_token: int | None = None,
@@ -279,6 +281,7 @@ def create_app(
             return served_version
 
         remember_request(payload, payload.get("lora_path", "base"))
+        apply_affinity(payload, ranks)
         response = await _post_generate(app.state.client, payload)
         version_headers = (
             {
@@ -646,11 +649,13 @@ def main() -> None:
         from spindle.providers.modal.capture_store import ModalDictCaptureStore
 
         capture_store = ModalDictCaptureStore(app_id=args.capture_app_id or None)
+    admin_key = os.environ.get("SPINDLE_SGLANG_ADMIN_KEY")
     uvicorn.run(
         create_app(
             bulletin,
             args.upstream_url,
-            upstream_admin_key=os.environ.get("SPINDLE_SGLANG_ADMIN_KEY"),
+            upstream_admin_key=admin_key,
+            ranks=read_rank_count(args.upstream_url, admin_key),
             capture_store=capture_store,
             capture_num_layers=args.capture_num_layers,
             capture_experts_per_token=args.capture_experts_per_token,

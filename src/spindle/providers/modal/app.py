@@ -510,7 +510,6 @@ async def execute_sample(task: dict) -> dict:
             result = await sample_task(
                 task,
                 pool.gateway,
-                data_parallel_size=pool.data_parallel_size,
                 headers=proxy_auth_headers(),
                 client=_pool_http_client(),
                 context_length=pool.definition.max_context_length,
@@ -596,7 +595,6 @@ def _pool_http_client() -> httpx.AsyncClient:
 class SamplerPool:
     definition: Any
     gateway: str
-    data_parallel_size: int
     stop_token_ids_only: bool
     on_wait: Callable[[], Awaitable[None]]
     router: Any = None
@@ -642,7 +640,6 @@ async def _sampler_pool(task: dict, stats: dict) -> SamplerPool:
         return SamplerPool(
             definition,
             gateway,
-            definition.sampler_ranks,
             stop_token_ids_only,
             keep_pool_ready,
             router,
@@ -669,7 +666,6 @@ async def _sampler_pool(task: dict, stats: dict) -> SamplerPool:
     return SamplerPool(
         definition,
         await pool_gateway(spec),
-        definition.sampler_ranks,
         stop_token_ids_only,
         lambda: _touch_fft_pool(spec),
     )

@@ -62,7 +62,6 @@ async def sample_task(
     *,
     timeout: float = 3000.0,
     retry_timeout: float = 3000.0,
-    data_parallel_size: int = 1,
     context_length: int | None = None,
     context_reserve_tokens: int = 1,
     stop_token_ids_only: bool = False,
@@ -143,23 +142,13 @@ async def sample_task(
             f"routed_experts_start_len ({routed_experts_start_len}) exceeds "
             f"prompt length ({prompt_length})"
         )
-    if data_parallel_size < 1:
-        raise ValueError("data_parallel_size must be positive")
     request_id = str(task["request_id"])
     cache_affinity_id = _cache_affinity_id(task)
-    routing_session_id = (
-        cache_affinity_id
-        or session_id
-        or _conversation_affinity_id(task, prompt)
-        or request_id
+    affinity = (
+        cache_affinity_id or session_id or _conversation_affinity_id(task, prompt)
     )
-    routed_dp_rank = (
-        int.from_bytes(
-            hashlib.sha256(routing_session_id.encode()).digest()[:8],
-            "big",
-        )
-        % data_parallel_size
-    )
+    if not affinity and num_samples > 1:
+        affinity = request_id
     headers = dict(headers or {})
     if api_key:
         headers["x-api-key"] = api_key
@@ -200,9 +189,8 @@ async def sample_task(
                     latest=latest,
                     index=index,
                     request_id=request_id,
-                    routing_session_id=routing_session_id,
                     cache_affinity_id=cache_affinity_id,
-                    routed_dp_rank=routed_dp_rank,
+                    affinity=affinity,
                     replay_flags=sglang_capture_flags,
                     sampling_logprobs_mode=sampling_logprobs_mode,
                     routed_experts_start_len=routed_experts_start_len,
@@ -285,9 +273,8 @@ async def _sample_one(
     latest: bool,
     index: int,
     request_id: str,
-    routing_session_id: str,
     cache_affinity_id: str | None,
-    routed_dp_rank: int,
+    affinity: str | None,
     replay_flags: dict[str, bool],
     sampling_logprobs_mode: str | None = None,
     routed_experts_start_len: int = 0,
@@ -309,8 +296,10 @@ async def _sample_one(
         "input_ids": prompt,
         "sampling_params": dict(params),
         "return_logprob": True,
-        "routed_dp_rank": routed_dp_rank,
     }
+    routing_session_id = affinity or request_id
+    if affinity:
+        body["routing_key"] = affinity
     if images:
         body["image_data"] = images
     body.update(
@@ -399,7 +388,6 @@ async def _sample_one(
                 **(trace_attrs or {}),
                 "sequence_index": index,
                 "attempt_number": physical_attempt,
-                "routed_dp_rank": routed_dp_rank,
                 "upstream": gateway_url,
                 "prompt_tokens": len(prompt),
             },
