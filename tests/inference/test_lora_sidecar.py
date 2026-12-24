@@ -1,5 +1,7 @@
 import asyncio
 import json
+from collections.abc import AsyncIterator
+from pathlib import Path
 
 import httpx
 import pytest
@@ -352,8 +354,9 @@ def test_lost_load_acknowledgement_recovers_on_retry(tmp_path):
             assert response.status_code == 200
             assert response.json()["output_ids"] == [42]
             assert response.json()["meta_info"]["weight_version_start"] == 6
+            again = await client.post("/generate", json={**payload, "rid": "again"})
+            assert again.json()["output_ids"] == [42]
             assert loads == 2
-            assert app.state.registered_adapters == {ref.identity: path}
 
     asyncio.run(scenario())
 
@@ -394,6 +397,207 @@ def test_load_error_is_not_hidden_without_registry_confirmation(
         assert response.status_code == 400
         assert response.json() == error
         assert not app.state.registered_adapters
+
+
+@pytest.mark.parametrize(
+    "route, stream",
+    [
+        ("/generate", False),
+        ("/generate", True),
+        ("/v1/completions", False),
+        ("/v1/completions", True),
+        ("/v1/chat/completions", True),
+    ],
+)
+def test_evicted_adapter_retries_the_saved_version(
+    tmp_path: Path, route: str, stream: bool
+) -> None:
+    bulletin = _publish(tmp_path, 3)
+    name = VersionRef("model-a", 3).identity
+    state = "absent"
+    message = f"Failed to implicitly load LoRA adapter {name}: missing weights"
+
+    def events(event: dict) -> httpx.Response:
+        async def chunks() -> AsyncIterator[bytes]:
+            yield b"data: "
+            yield json.dumps(event).encode() + b"\n\ndata: [DONE]\n\n"
+
+        return httpx.Response(
+            200, content=chunks(), headers={"content-type": "text/event-stream"}
+        )
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        nonlocal state
+        body = json.loads(request.content)
+        if request.url.path == "/load_lora_adapter":
+            assert body["lora_name"] == name
+            state = "loaded"
+            return httpx.Response(200, json={"success": True})
+        assert body["lora_path"] == name
+        if state == "evicted":
+            state = "absent"
+            error = {"message": message}
+            if stream and route != "/v1/completions":
+                return events({"error": error})
+            if route != "/generate":
+                return httpx.Response(
+                    400, json={"object": "error", **error, "code": 400}
+                )
+            return httpx.Response(400, json={"error": error})
+        assert state == "loaded"
+        if body.get("stream"):
+            return events({"text": "saved"})
+        return httpx.Response(200, json={"text": "saved"})
+
+    app = create_app(bulletin, "http://sglang", transport=httpx.MockTransport(upstream))
+    payload = {"weight_run_id": "model-a", "weight_version": {"exact_version": 3}}
+    with TestClient(app) as client:
+        assert client.post("/generate", json=payload).status_code == 200
+        _publish(tmp_path, 4)
+        state = "evicted"
+        attempt = {**payload, "rid": "retry", "stream": stream}
+        assert client.post(route, json=attempt).status_code == 503
+        result = client.post(route, json=attempt)
+        assert result.status_code == 200
+        if stream:
+            assert result.content == b'data: {"text": "saved"}\n\ndata: [DONE]\n\n'
+        else:
+            assert result.json()["text"] == "saved"
+        assert client.get("/routing-state").json()["active"] == 0
+
+
+@pytest.mark.parametrize(
+    "managed, message",
+    [
+        (True, "invalid sampling parameters"),
+        (
+            True,
+            "Failed to implicitly load LoRA adapter model-a/weight_v000030: missing",
+        ),
+        (
+            False,
+            "Failed to implicitly load LoRA adapter model-a/weight_v000003: missing",
+        ),
+    ],
+)
+def test_unrelated_rejections_pass_through(
+    tmp_path: Path, managed: bool, message: str
+) -> None:
+    error = {"error": {"message": message}}
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/load_lora_adapter":
+            return httpx.Response(200, json={"success": True})
+        assert request.url.path == "/generate"
+        return httpx.Response(400, json=error)
+
+    app = create_app(
+        _publish(tmp_path, 3), "http://sglang", transport=httpx.MockTransport(upstream)
+    )
+    payload = {"weight_run_id": "model-a"} if managed else {}
+    with TestClient(app) as client:
+        result = client.post("/generate", json=payload)
+        assert result.status_code == 400
+        assert result.json() == error
+
+
+@pytest.mark.parametrize("during_unload", [False, True])
+def test_late_failure_cannot_discard_a_repaired_adapter(
+    tmp_path: Path, during_unload: bool
+) -> None:
+    name = VersionRef("model-a", 3).identity
+    message = f"Failed to implicitly load LoRA adapter {name}: missing weights"
+    waiting = asyncio.Event()
+    release = asyncio.Event()
+    unloading = asyncio.Event()
+    resume = asyncio.Event()
+    state = "absent"
+    fail_unload = True
+
+    async def upstream(request: httpx.Request) -> httpx.Response:
+        nonlocal state, fail_unload
+        if request.url.path == "/load_lora_adapter":
+            if state == "partial":
+                return httpx.Response(
+                    400,
+                    json={
+                        "success": False,
+                        "error_message": f"LoRA adapter '{name}' has an incomplete unload. Retry the unload before loading it again.",
+                    },
+                )
+            assert state == "absent"
+            state = "loaded"
+            return httpx.Response(200, json={"success": True})
+        if request.url.path == "/unload_lora_adapter":
+            assert state == "partial" and json.loads(request.content) == {
+                "lora_name": name
+            }
+            if fail_unload:
+                fail_unload = False
+                return httpx.Response(400, json={"success": False})
+            unloading.set()
+            await resume.wait()
+            state = "absent"
+            return httpx.Response(200, json={"success": True})
+        assert request.url.path == "/generate"
+        rid = json.loads(request.content)["rid"]
+        if rid == "late":
+            waiting.set()
+            await release.wait()
+            late_error = (
+                f"Got LoRA adapter that has never been loaded: {name}\nAll loaded adapters: []"
+                if during_unload
+                else message
+            )
+            return httpx.Response(400, json={"error": {"message": late_error}})
+        if rid == "evicted":
+            state = "partial"
+            return httpx.Response(400, json={"error": {"message": message}})
+        assert state == "loaded"
+        return httpx.Response(200, json={"text": "saved"})
+
+    async def scenario() -> None:
+        app = create_app(
+            _publish(tmp_path, 3),
+            "http://sglang",
+            transport=httpx.MockTransport(upstream),
+        )
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
+            ) as client,
+            asyncio.timeout(5),
+        ):
+
+            async def sample(rid: str) -> int:
+                result = await client.post(
+                    "/generate",
+                    json={
+                        "rid": rid,
+                        "weight_run_id": "model-a",
+                        "weight_version": {"exact_version": 3},
+                    },
+                )
+                return result.status_code
+
+            late = asyncio.create_task(sample("late"))
+            await waiting.wait()
+            assert await sample("evicted") == 503
+            assert await sample("unload-failed") == 503
+            cancelled = asyncio.create_task(sample("disconnect"))
+            await unloading.wait()
+            cancelled.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cancelled
+            resume.set()
+            assert await sample("retry") == 200
+            release.set()
+            assert await late == 503
+            assert await sample("after") == 200
+            assert (await client.get("/routing-state")).json()["active"] == 0
+
+    asyncio.run(scenario())
 
 
 def test_volume_refresh_cannot_overlap_adapter_loading(tmp_path) -> None:
@@ -740,6 +944,14 @@ def test_openai_routes_resolve_the_adapter_and_stream_through(tmp_path) -> None:
     bulletin = _publish(tmp_path, 3)
     adapter = VersionRef("model-a", 3)
     forwarded = []
+    late_error = json.dumps(
+        {
+            "error": {
+                "message": f"Failed to implicitly load LoRA adapter {adapter.identity}: missing"
+            }
+        }
+    )
+    stream = f'data: {{"choices": []}}\n\ndata: {late_error}\n\n'
 
     def upstream(request):
         payload = json.loads(request.content)
@@ -748,8 +960,8 @@ def test_openai_routes_resolve_the_adapter_and_stream_through(tmp_path) -> None:
         forwarded.append((request.url.path, payload))
         if payload.get("stream"):
 
-            async def events():
-                yield b'data: {"choices": []}\n\n'
+            async def events() -> AsyncIterator[bytes]:
+                yield stream.encode()
                 yield b"data: [DONE]\n\n"
 
             return httpx.Response(
@@ -776,7 +988,7 @@ def test_openai_routes_resolve_the_adapter_and_stream_through(tmp_path) -> None:
         assert client.get("/routing-state").json()["active"] == 0
 
     assert completed.json() == {"choices": [{"text": "ok"}]}
-    assert streamed.text == 'data: {"choices": []}\n\ndata: [DONE]\n\n'
+    assert streamed.text == stream + "data: [DONE]\n\n"
     assert [path for path, _ in forwarded] == [
         "/v1/completions",
         "/v1/chat/completions",
