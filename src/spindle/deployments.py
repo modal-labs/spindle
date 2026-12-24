@@ -159,11 +159,7 @@ class DeploymentConfig(BaseModel):
         )
         recipe = deployment.recipe
         if routing is None:
-            routing = (
-                "cache_wait"
-                if recipe.parameterization == "lora" and deployment.sampler_ranks == 1
-                else "affinity"
-            )
+            routing = "cache_wait" if recipe.parameterization == "lora" else "affinity"
             recipe.inference_lora_routing = routing
         if routing == "cache_wait":
             if recipe.inference_routing_balance_absolute is None:

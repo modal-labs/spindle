@@ -6,7 +6,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ### Added
 
-- A sampler replica can run multiple SGLang data-parallel groups. For example, set `inference_gpus_per_node=4` and `dp_size=2` to run two groups on two GPUs each. Spindle sets `tp_size` to the GPUs per group, and autoscaling counts `max_running_requests` for each group.
+- A full-weight sampler replica can run multiple SGLang data-parallel groups. For example, set `inference_gpus_per_node=4` and `dp_size=2` to run two groups on two GPUs each. Spindle sets `tp_size` to the GPUs per group, and autoscaling counts `max_running_requests` for each group.
 - Add `qwen35-9b-vision-lora-16k`, a Qwen3.5-9B LoRA recipe that trains on prompts with images. Send images as `ImageChunk`s in `ModelInput`, for training and for sampling, or as base64 `image_url` parts in OpenAI chat messages; the vision tower stays frozen. See [Image inputs](docs/deployment-configs.md#image-inputs).
 - Add `qwen38-27b-vision-lora-16k`, the same image support on Qwen3.8-27B.
 - Add `qwen4-35b-a3b-vision-lora-16k`, the same image support on Qwen4-35B-A3B.
@@ -14,7 +14,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ### Changed
 
-- With SGLang attention data parallelism (`attn_dp_size`, or `dp_size` with `enable_dp_attention`), `sglang_cfg.max_running_requests` now defaults to 32 per attention rank, because SGLang divides it among the ranks. Before, it was 32 for the whole replica. Recipes that set it are unchanged.
+- With SGLang attention data parallelism (`attn_dp_size`, or `dp_size` with `enable_dp_attention`), `sglang_cfg.max_running_requests` now defaults to 32 per attention rank, because SGLang divides it among the ranks. Before, it was 32 for the whole replica. An explicit request limit still wins. Spindle now rejects multi-rank data parallelism for LoRA at deploy time because SGLang cannot load adapter versions on demand in that mode. Scale out with `inference_max_replicas` instead.
 - The OpenAI-compatible chat API takes images only as base64 data URLs, and only on configs that accept image inputs. Image links, file paths, video parts and audio parts now fail with a 400. Before, Qwen3.5 samplers fetched the link or opened the path.
 - The opt-in [Loom recipes](docs/loom.md) now use `loom-v0.3.0`. Custom recipes pinned to `loom-v0.2.0` should switch to the new trainer image. The Tinker client API is unchanged.
 - Each Loom recipe now lists its parallelism and microbatch size in a typed `LoomConfig`. In custom recipes, remove `dp` and set `cp`, `ep` and `fsdp` only when greater than 1. Each GPU processes whole documents independently by default. To keep splitting documents across GPUs, set `cp` to the GPU count. Set `ep` explicitly to keep sharding experts.
