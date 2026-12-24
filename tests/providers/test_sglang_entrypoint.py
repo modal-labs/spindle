@@ -100,3 +100,29 @@ def test_only_a_configured_expert_backend_is_marked_as_chosen(
         monkeypatch, row, MarkedServerArgs if has_marker else ServerArgs, calls
     )
     assert calls[1].get("_moe_a2a_backend_explicitly_set", False) is marked
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({"attn_dp_size": 4}, {"dp_size": 4, "enable_dp_attention": True}),
+        ({"attn_dp_size": 1, "dp_size": 2}, {"dp_size": 2}),
+    ],
+)
+def test_attention_width_on_older_sglang(
+    monkeypatch: pytest.MonkeyPatch, options: dict, expected: dict
+) -> None:
+    spec = load(config_path("qwen35-4b-fft-64k"))
+    spec.inference_gpus_per_node = 4
+    spec.sglang_cfg = options
+    calls = []
+
+    class ServerArgs:
+        def __init__(self, **kwargs: object) -> None:
+            calls.append(kwargs)
+            self.log_level = "info"
+
+    _run_entrypoint(monkeypatch, DeploymentConfig.create(spec), ServerArgs, calls)
+    assert "attn_dp_size" not in calls[1]
+    assert calls[1]["dp_size"] == expected["dp_size"]
+    assert calls[1].get("enable_dp_attention") == expected.get("enable_dp_attention")

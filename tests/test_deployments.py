@@ -337,7 +337,6 @@ def test_model_weights_override_assets_but_not_the_served_model():
         *(
             (dict(inference_lora_routing="cache_wait", **change), match)
             for change, match in [
-                (dict(sglang_cfg__dp_size=2), "data-parallel"),
                 (dict(inference_routing_balance_relative=0.5), "balance_relative"),
                 (dict(inference_routing_balance_absolute=-1), "balance_absolute"),
                 (dict(inference_routing_cache_threshold=1.5), "cache_threshold"),
@@ -354,7 +353,6 @@ def test_invalid_routing_fails_at_deploy(changes, match):
     ("preset", "changes", "routing"),
     [
         ("qwen35-9b-lora-16k", {}, "cache_wait"),
-        ("qwen35-9b-lora-16k", dict(sglang_cfg__dp_size=2), "affinity"),
         ("qwen35-4b-fft-64k", {}, "affinity"),
         ("qwen35-9b-lora-16k", dict(inference_lora_routing="affinity"), "affinity"),
     ],
@@ -364,6 +362,96 @@ def test_lora_pools_with_one_data_parallel_rank_default_to_cache_wait(
 ):
     row = resolved(recipe(preset, **changes))
     assert row.recipe.inference_lora_routing == routing
+
+
+@pytest.mark.parametrize(
+    ("options", "tp", "ranks", "running"),
+    [
+        ({}, 4, 1, 32),
+        ({"dp_size": 2}, 2, 2, 32),
+        ({"tp_size": 2, "dp_size": 2}, 2, 2, 32),
+        ({"attn_dp_size": 4}, 4, 4, 128),
+        ({"dwdp_size": 4}, 4, 4, 128),
+        ({"ep_size": 2, "moe_dp_size": 2, "attn_cp_size": 2}, 4, 1, 32),
+        ({"dp_size": 4, "enable_dp_attention": True}, 4, 4, 128),
+        ({"attn_dp_size": 4, "max_running_requests": 48}, 4, 4, 48),
+    ],
+)
+def test_sampler_layout_sets_tp_capacity_and_ranks(
+    options: dict, tp: int, ranks: int, running: int
+) -> None:
+    deployment = resolved(
+        recipe("qwen35-4b-fft-64k", inference_gpus_per_node=4, sglang_cfg=options)
+    )
+    assert deployment.inference_settings["tp_size"] == tp
+    assert deployment.inference_settings["max_running_requests"] == running
+    assert deployment.sampler_ranks == ranks
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"tp_size": 4, "dp_size": 2}, "requires 8 GPUs"),
+        ({"tp_size": 2}, "requires 2 GPUs"),
+        ({"dp_size": 3}, "dp_size=3 must divide the replica GPU allocation of 4"),
+        ({"dp_size": 0}, "dp_size must be a positive integer"),
+        (
+            {"max_running_requests": None},
+            "max_running_requests must be a positive integer",
+        ),
+        (
+            {"max_running_requests": False},
+            "max_running_requests must be a positive integer",
+        ),
+        ({"attn_cp_size": True}, "attn_cp_size must be a positive integer"),
+        ({"dp_size": 2}, "dynamic LoRA loading"),
+        ({"dwdp_size": 4}, "requires pinned adapters"),
+        ({"dwdp_size": 2}, "dwdp_size must equal tp_size"),
+        ({"dwdp_size": 2, "dp_size": 2}, "cannot combine"),
+        ({"moe_dp_size": 3}, "moe_dp_size"),
+        ({"moe_dp_size": 2}, "moe_dp_size must equal attn_cp_size"),
+        ({"moe_dp_size": 2, "attn_cp_size": 2, "ep_size": 4}, "ep_size .* moe_dp_size"),
+        ({"attn_dp_size": 4, "lora_backend": "triton"}, "requires pinned adapters"),
+        ({"dp_size": 4, "enable_dp_attention": True}, "requires pinned adapters"),
+        ({"tp_size": None}, "tp_size must be a positive integer"),
+        ({"attn_dp_size": True}, "attn_dp_size must be a positive integer"),
+        ({"ep_size": 2.0}, "ep_size must be a positive integer"),
+        ({"ep_size": 3}, "ep_size must divide tp_size"),
+        ({"enable_dp_attention": "true"}, "enable_dp_attention must be true or false"),
+        ({"attn_dp_size": 3}, "attn_dp_size must divide tp_size"),
+        ({"dp_size": 8, "enable_dp_attention": True}, "attn_dp_size must divide"),
+        ({"tp_size": 2, "dp_size": 2, "attn_dp_size": 2}, "cannot combine"),
+        ({"attn_dp_size": 4, "attn_cp_size": 2}, "attn_cp_size"),
+    ],
+)
+def test_invalid_sampler_layout_fails_at_deploy(options: dict, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        resolved(inference_gpus_per_node=4, sglang_cfg=options)
+
+
+@pytest.mark.parametrize(
+    "options", [{"attn_dp_size": 4}, {"dp_size": 4, "enable_dp_attention": True}]
+)
+def test_each_attention_rank_needs_a_request_slot(options: dict) -> None:
+    spec = recipe(
+        "qwen35-4b-fft-64k",
+        inference_gpus_per_node=4,
+        sglang_cfg={**options, "max_running_requests": 2},
+    )
+    with pytest.raises(ValueError, match="max_running_requests must be at least 4"):
+        resolved(spec)
+
+
+def test_cache_wait_requires_one_scheduler():
+    with pytest.raises(ValueError, match="publishes no routing observations"):
+        resolved(recipe("qwen35-35b-a3b-fft-64k", inference_lora_routing="cache_wait"))
+
+
+def test_zero_replica_gpus_cannot_infer_a_tensor_group():
+    with pytest.raises(
+        ValueError, match="inference_gpus_per_node must be a positive integer"
+    ):
+        resolved(inference_gpus_per_node=0, sglang_cfg={})
 
 
 @pytest.mark.parametrize(

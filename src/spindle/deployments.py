@@ -20,6 +20,7 @@ from spindle.backends.deployment import (
 )
 from spindle.backends.loom_config import resolve_loom_checkpoint
 from spindle.configuration import BaseConfig
+from spindle.inference.parallelism import SGLangParallelism
 from spindle.stability import RecipeStabilityConfig
 
 # Modal's smallest ephemeral disk request.
@@ -158,12 +159,7 @@ class DeploymentConfig(BaseModel):
         )
         recipe = deployment.recipe
         if routing is None:
-            routing = (
-                "cache_wait"
-                if recipe.parameterization == "lora"
-                and _one_data_parallel_rank(deployment)
-                else "affinity"
-            )
+            routing = "cache_wait" if recipe.parameterization == "lora" else "affinity"
             recipe.inference_lora_routing = routing
         if routing == "cache_wait":
             if recipe.inference_routing_balance_absolute is None:
@@ -217,11 +213,12 @@ class DeploymentConfig(BaseModel):
         return resolve_draft_asset_path(self.recipe)
 
     @property
-    def rollout_tensor_parallel_size(self) -> int:
-        serving = self.inference_settings
-        return serving.get("tp_size", self.recipe.inference_gpus_per_node) // (
-            serving.get("dp_size", 1) if serving.get("enable_dp_attention") else 1
-        )
+    def sampler_layout(self) -> SGLangParallelism:
+        return SGLangParallelism.from_options(self.inference_settings)
+
+    @property
+    def sampler_ranks(self) -> int:
+        return self.sampler_layout.ranks
 
     def trainer_identity(self) -> tuple:
         recipe = self.recipe
@@ -295,20 +292,16 @@ class DeploymentConfig(BaseModel):
         )
 
 
-def _one_data_parallel_rank(deployment: DeploymentConfig) -> bool:
-    # SGLang's routing observer publishes nothing under data parallelism.
-    engines = (
-        deployment.recipe.inference_gpus_per_node
-        // deployment.rollout_tensor_parallel_size
-    )
-    return deployment.inference_settings.get("dp_size", 1) == 1 and engines == 1
-
-
 def _validate_cache_wait(deployment: DeploymentConfig) -> None:
     """Reject settings the router would refuse on every sample."""
     recipe = deployment.recipe
-    if not _one_data_parallel_rank(deployment):
-        raise ValueError("cache_wait requires one SGLang data-parallel rank")
+    if deployment.sampler_ranks != 1:
+        raise ValueError(
+            "inference_lora_routing='cache_wait' requires one SGLang data-parallel "
+            f"rank, but this sampler runs {deployment.sampler_ranks}. SGLang "
+            "publishes no routing observations under data parallelism, so set "
+            "it to 'affinity'."
+        )
     relative = recipe.inference_routing_balance_relative
     if (
         not (isinstance(relative, (int, float)) and math.isfinite(relative))
