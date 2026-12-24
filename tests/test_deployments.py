@@ -337,10 +337,6 @@ def test_model_weights_override_assets_but_not_the_served_model():
         *(
             (dict(inference_lora_routing="cache_wait", **change), match)
             for change, match in [
-                (
-                    dict(inference_gpus_per_node=2, sglang_cfg__dp_size=2),
-                    "data-parallel rank, but this sampler runs 2",
-                ),
                 (dict(inference_routing_balance_relative=0.5), "balance_relative"),
                 (dict(inference_routing_balance_absolute=-1), "balance_absolute"),
                 (dict(inference_routing_cache_threshold=1.5), "cache_threshold"),
@@ -357,11 +353,6 @@ def test_invalid_routing_fails_at_deploy(changes, match):
     ("preset", "changes", "routing"),
     [
         ("qwen35-9b-lora-16k", {}, "cache_wait"),
-        (
-            "qwen35-9b-lora-16k",
-            dict(inference_gpus_per_node=2, sglang_cfg__dp_size=2),
-            "affinity",
-        ),
         ("qwen35-4b-fft-64k", {}, "affinity"),
         ("qwen35-9b-lora-16k", dict(inference_lora_routing="affinity"), "affinity"),
     ],
@@ -384,18 +375,15 @@ def test_lora_pools_with_one_data_parallel_rank_default_to_cache_wait(
         ({"attn_dp_size": 4, "max_running_requests": 48}, 4, 4, 48),
     ],
 )
-def test_sampler_layout_sets_tp_capacity_and_routing(
+def test_sampler_layout_sets_tp_capacity_and_ranks(
     options: dict, tp: int, ranks: int, running: int
 ) -> None:
-    deployment = resolved(inference_gpus_per_node=4, sglang_cfg=options)
+    deployment = resolved(
+        recipe("qwen35-4b-fft-64k", inference_gpus_per_node=4, sglang_cfg=options)
+    )
     assert deployment.inference_settings["tp_size"] == tp
     assert deployment.inference_settings["max_running_requests"] == running
-    if options.get("attn_dp_size") or options.get("enable_dp_attention"):
-        assert deployment.inference_settings["lora_backend"] == "triton"
     assert deployment.sampler_ranks == ranks
-    assert deployment.recipe.inference_lora_routing == (
-        "cache_wait" if ranks == 1 else "affinity"
-    )
 
 
 @pytest.mark.parametrize(
@@ -414,9 +402,9 @@ def test_sampler_layout_sets_tp_capacity_and_routing(
             "max_running_requests must be a positive integer",
         ),
         ({"attn_cp_size": True}, "attn_cp_size must be a positive integer"),
-        ({"attn_dp_size": 4, "lora_backend": "csgmv"}, "lora_backend"),
-        ({"attn_dp_size": 4, "lora_backend": "triton_v2"}, "lora_backend"),
-        ({"attn_dp_size": 4, "enable_lora_overlap_loading": True}, "overlap"),
+        ({"dp_size": 2}, "dynamic LoRA loading"),
+        ({"attn_dp_size": 4, "lora_backend": "triton"}, "requires pinned adapters"),
+        ({"dp_size": 4, "enable_dp_attention": True}, "requires pinned adapters"),
         ({"tp_size": None}, "tp_size must be a positive integer"),
         ({"attn_dp_size": True}, "attn_dp_size must be a positive integer"),
         ({"ep_size": 2.0}, "ep_size must be a positive integer"),
@@ -425,7 +413,6 @@ def test_sampler_layout_sets_tp_capacity_and_routing(
         ({"attn_dp_size": 3}, "attn_dp_size must divide tp_size"),
         ({"dp_size": 8, "enable_dp_attention": True}, "attn_dp_size must divide"),
         ({"tp_size": 2, "dp_size": 2, "attn_dp_size": 2}, "cannot combine"),
-        ({"attn_dp_size": 2}, "LoRA sampling with attention data parallelism"),
         ({"attn_dp_size": 4, "attn_cp_size": 2}, "attn_cp_size"),
     ],
 )
@@ -434,20 +421,16 @@ def test_invalid_sampler_layout_fails_at_deploy(options: dict, message: str) -> 
         resolved(inference_gpus_per_node=4, sglang_cfg=options)
 
 
+def test_cache_wait_requires_one_scheduler():
+    with pytest.raises(ValueError, match="publishes no routing observations"):
+        resolved(recipe("qwen35-35b-a3b-fft-64k", inference_lora_routing="cache_wait"))
+
+
 def test_zero_replica_gpus_cannot_infer_a_tensor_group():
     with pytest.raises(
         ValueError, match="inference_gpus_per_node must be a positive integer"
     ):
         resolved(inference_gpus_per_node=0, sglang_cfg={})
-
-
-def test_lora_attention_preserves_supported_backend():
-    deployment = resolved(
-        inference_image="sglang-v0.5.23-6ce41f3",
-        inference_gpus_per_node=2,
-        sglang_cfg={"attn_dp_size": 2, "lora_backend": "triton_v2"},
-    )
-    assert deployment.inference_settings["lora_backend"] == "triton_v2"
 
 
 @pytest.mark.parametrize(

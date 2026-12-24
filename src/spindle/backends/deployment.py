@@ -219,25 +219,16 @@ def serving_options(spec, draft_model_path=None):
     options = dict(spec.sglang_cfg)
     reject_managed_options(options, SGLANG_MANAGED)
     layout = SGLangParallelism.from_options(options, spec.inference_gpus_per_node)
-    if spec.parameterization == "lora" and layout.attn_dp_size > 1:
-        if layout.attn_dp_size != layout.tp_size:
-            raise ValueError(
-                "LoRA sampling with attention data parallelism requires "
-                "sglang.attn_dp_size equal to tp_size and attn_cp_size 1"
-            )
-        if options.get("enable_lora_overlap_loading"):
-            raise ValueError(
-                "LoRA overlap loading does not support attention data parallelism"
-            )
-        backend = options.setdefault("lora_backend", "triton")
-        supported = {"triton"}
-        if spec.inference_image == "sglang-v0.5.23-6ce41f3":
-            supported.add("triton_v2")
-        if ":" not in spec.inference_image and backend not in supported:
-            raise ValueError(
-                f"sglang.lora_backend={backend!r} does not support attention data "
-                "parallelism on this image. Set lora_backend='triton'."
-            )
+    if spec.parameterization == "lora" and layout.ranks > 1:
+        reason = (
+            "SGLang attention data parallelism requires pinned adapters"
+            if layout.attn_dp_size > 1
+            else "SGLang does not support dynamic LoRA loading with dp_size > 1"
+        )
+        raise ValueError(
+            f"{reason}. Use one data-parallel rank per LoRA sampler and "
+            "scale out with inference_max_replicas."
+        )
     options["tp_size"] = layout.tp_size
     # SGLang splits max_running_requests across attention data-parallel ranks.
     running = options.setdefault("max_running_requests", 32 * layout.attn_dp_size)

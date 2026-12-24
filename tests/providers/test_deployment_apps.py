@@ -721,12 +721,12 @@ def test_declared_compute_settings_reach_modal(builders):
 def test_rollout_target_concurrency_counts_every_data_parallel_group(
     builders, sglang_cfg: dict, target: int | None, expected: int
 ) -> None:
-    spec = load(config_path("qwen35-9b-lora-16k"))
+    spec = load(config_path("qwen35-4b-fft-64k"))
     spec.inference_gpus_per_node = 2
     spec.inference_target_concurrency = target
     spec.sglang_cfg = sglang_cfg
     row = DeploymentConfig.create(spec)
-    app, _ = deployment_apps.build_rollout_app(row, LoraPoolSpec(row.definition_id))
+    app, _ = deployment_apps.build_rollout_app(row, FFTPoolSpec.base(row.definition_id))
     settings, _ = app.servers["Server"]
     assert settings["target_concurrency"] == expected
 
