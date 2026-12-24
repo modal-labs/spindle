@@ -17,6 +17,7 @@ SAMPLER_PACKAGES = (
     *(p for p in CORE_PACKAGES if not p.startswith("opentelemetry-")),
     "opentelemetry-sdk==1.46.2",
     "opentelemetry-exporter-otlp-proto-http==1.46.2",
+    "pyyaml<6.0.4",  # aisim in the upstream image requires this upper bound.
 )
 
 trainer_image = (
