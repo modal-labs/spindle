@@ -93,7 +93,7 @@ class BaseConfig:
     inference_disk_mib = 0
     inference_min_replicas = 0
     inference_max_replicas = 8
-    # None scales out when a replica's max_running_requests slots are full.
+    # None uses max_running_requests per independent data-parallel group.
     inference_target_concurrency = None
     # None measures the rate from the pool's own prefills.
     inference_routing_prefill_tokens_per_second = None

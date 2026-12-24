@@ -220,8 +220,12 @@ class DeploymentConfig(BaseModel):
         return resolve_draft_asset_path(self.recipe)
 
     @property
+    def sampler_layout(self) -> SGLangParallelism:
+        return SGLangParallelism.from_options(self.inference_settings)
+
+    @property
     def sampler_ranks(self) -> int:
-        return SGLangParallelism.from_options(self.inference_settings).ranks
+        return self.sampler_layout.ranks
 
     def trainer_identity(self) -> tuple:
         recipe = self.recipe
@@ -300,7 +304,12 @@ def _validate_cache_wait(deployment: DeploymentConfig) -> None:
     """Reject settings the router would refuse on every sample."""
     recipe = deployment.recipe
     if deployment.sampler_ranks != 1:
-        raise ValueError("cache_wait requires one SGLang data-parallel rank")
+        raise ValueError(
+            "inference_lora_routing='cache_wait' requires one SGLang data-parallel "
+            f"rank, but this sampler runs {deployment.sampler_ranks}. SGLang "
+            "publishes no routing observations under data parallelism, so set "
+            "it to 'affinity'."
+        )
     relative = recipe.inference_routing_balance_relative
     if (
         not (isinstance(relative, (int, float)) and math.isfinite(relative))

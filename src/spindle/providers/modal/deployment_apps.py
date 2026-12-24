@@ -650,7 +650,7 @@ def build_rollout_app(
         min_containers=minimum,
         max_containers=maximum,
         target_concurrency=recipe.inference_target_concurrency
-        or options["max_running_requests"],
+        or options["max_running_requests"] * deployment.sampler_layout.dp_size,
         scaleup_window=recipe.inference_scaleup_window_s,
         scaledown_window=window,
         startup_timeout=recipe.inference_startup_timeout_s,

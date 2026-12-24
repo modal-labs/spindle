@@ -894,7 +894,7 @@ def test_frontend_picks_ranks_only_for_samplers_registered_before_sidecar_affini
         meta = {"finish_reason": "stop", "output_token_logprobs": [[-0.1, 5]]}
         return httpx.Response(200, json={"meta_info": meta})
 
-    monkeypatch.setattr(modal_app, "proxy_auth_headers", lambda: {})
+    monkeypatch.setattr(modal_app, "proxy_auth_headers", dict)
     client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
     monkeypatch.setattr(modal_app, "_pool_http_client", lambda: client)
 

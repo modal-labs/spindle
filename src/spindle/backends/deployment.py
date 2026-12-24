@@ -218,14 +218,31 @@ def backend_config(spec, asset_path="/assets/pending"):
 def serving_options(spec, draft_model_path=None):
     options = dict(spec.sglang_cfg)
     reject_managed_options(options, SGLANG_MANAGED)
-    options.setdefault("tp_size", spec.inference_gpus_per_node)
-    layout = SGLangParallelism.from_options(options)
-    if layout.gpus != spec.inference_gpus_per_node:
-        raise ValueError(
-            f"sglang.tp_size={layout.tp_size} with dp_size={layout.dp_size} "
-            f"requires {layout.gpus} GPUs, but the replica GPU allocation is "
-            f"{spec.inference_gpus_per_node}"
-        )
+    layout = SGLangParallelism.from_options(options, spec.inference_gpus_per_node)
+    if spec.parameterization == "lora" and layout.attn_dp_size > 1:
+        if layout.attn_dp_size != layout.tp_size:
+            raise ValueError(
+                "LoRA sampling with attention data parallelism requires "
+                "sglang.attn_dp_size equal to tp_size and attn_cp_size 1"
+            )
+        if options.get("enable_lora_overlap_loading"):
+            raise ValueError(
+                "LoRA overlap loading does not support attention data parallelism"
+            )
+        backend = options.setdefault("lora_backend", "triton")
+        supported = {"triton"}
+        if spec.inference_image == "sglang-v0.5.23-6ce41f3":
+            supported.add("triton_v2")
+        if ":" not in spec.inference_image and backend not in supported:
+            raise ValueError(
+                f"sglang.lora_backend={backend!r} does not support attention data "
+                "parallelism on this image. Set lora_backend='triton'."
+            )
+    options["tp_size"] = layout.tp_size
+    # SGLang splits max_running_requests across attention data-parallel ranks.
+    running = options.setdefault("max_running_requests", 32 * layout.attn_dp_size)
+    if type(running) is not int or running < 1:
+        raise ValueError("sglang.max_running_requests must be a positive integer")
     if draft_model_path is not None:
         options["speculative_draft_model_path"] = draft_model_path
     return options
@@ -253,7 +270,6 @@ def resolve_backend_settings(spec, asset_path):
     inference = {
         "context_length": spec.max_context_length,
         "mem_fraction_static": 0.8,
-        "max_running_requests": 32,
         "enable_metrics": True,
         "weight_loader_disable_mmap": True,
         **serving_options(spec, draft_model_path),
