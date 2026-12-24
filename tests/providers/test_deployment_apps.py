@@ -708,6 +708,27 @@ def test_declared_compute_settings_reach_modal(builders):
     assert server["ephemeral_disk"] == 550_000
 
 
+@pytest.mark.parametrize(
+    ("sglang_cfg", "target", "expected"),
+    [
+        ({"dp_size": 2, "max_running_requests": 48}, None, 96),
+        ({"attn_dp_size": 2}, None, 64),
+        ({"dp_size": 2}, 40, 40),
+    ],
+)
+def test_rollout_target_concurrency_counts_every_data_parallel_group(
+    builders, sglang_cfg: dict, target: int | None, expected: int
+) -> None:
+    spec = load(config_path("qwen35-9b-lora-16k"))
+    spec.inference_gpus_per_node = 2
+    spec.inference_target_concurrency = target
+    spec.sglang_cfg = sglang_cfg
+    row = DeploymentConfig.create(spec)
+    app, _ = deployment_apps.build_rollout_app(row, LoraPoolSpec(row.definition_id))
+    settings, _ = app.servers["Server"]
+    assert settings["target_concurrency"] == expected
+
+
 def test_recipes_select_trainer_images(builders, monkeypatch):
     image_for = deployment_apps.image_for
     assert image_for("miles") is miles_v011_image.image_02_52a7a99

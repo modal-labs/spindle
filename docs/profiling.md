@@ -206,7 +206,7 @@ means the KV cache is the limit.
 | --- | --- | --- |
 | **Cold starts** | Mean time per turn far above the median; replicas start mid-round. | `inference_min_replicas` at what one round needs, or `inference_scaledown_window_s` longer than your training step. |
 | **Capacity** | `#queue-req` above 0, `token usage` above 0.9, or 503s. | Raise `inference_max_replicas`. Lower `inference_target_concurrency` to scale out earlier. Raise `sglang_cfg.max_queued_requests` if requests are rejected. |
-| **KV cache** | `token usage` near 1. | Raise `sglang_cfg.mem_fraction_static`, or give each replica more GPUs (raise `sglang_cfg.tp_size` and set `inference_gpus_per_node` to the total across data-parallel groups). |
+| **KV cache** | `token usage` near 1. | Raise `sglang_cfg.mem_fraction_static`, or raise `inference_gpus_per_node` and adjust `sglang_cfg.tp_size` if you set it. |
 | **Too little batching** | `#running-req` well below `sglang_cfg.max_running_requests` while your loop waits. | Send a round's requests at once. Raise `max_running_requests` if memory allows. |
 | **Decode overhead** | Throughput per request drops once more requests run than CUDA graphs cover. | Keep `sglang_cfg.cuda_graph_max_bs_decode` ≥ `max_running_requests`. For small models at small batch sizes, try `sglang_cfg.enable_torch_compile: True` (slower replica start). |
 | **Prefill** | Long prompts, short outputs, low `cached_tokens` share. | `sglang_cfg.enable_mixed_chunk: True`. Spindle already routes each conversation to one replica. |
