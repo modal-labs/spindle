@@ -257,6 +257,24 @@ checkpoint instead. The GLM recipe retains its parent's BF16 target weights and
 eight inference GPUs. Reference runs and benchmark artifacts are maintained
 separately from these deployment recipes.
 
+## Fixed and live LoRA sampling clients
+
+With Tinker SDK 0.37 or later, the default LoRA sampling client keeps the
+weights it saved. Use it to compare a model before and after an update.
+For rollouts that can use newer weights, pass `kind="inflight"`.
+
+```python
+fixed = trainer.save_weights_and_get_sampling_client()
+live = trainer.save_weights_and_get_sampling_client(kind="inflight")
+```
+
+Each loaded version uses one slot in `max_loaded_loras`. Reusing an evicted
+version takes longer because the sampler has to reload it.
+
+Older SDKs and [full fine-tuning clients](full-fine-tunes.md#latest-and-exact-sampling-clients-use-different-pools)
+can always move to newer weights. For a fixed version on any SDK, use
+`save_weights_for_sampler(name)` and open the returned path.
+
 ## Reopening a named sampling checkpoint on a fresh deployment
 
 Named exports saved with this version persist their metadata on
@@ -282,7 +300,8 @@ required for LoRA sampling. New named exports write their metadata only to the
 volume, and export retries read it there too. Expiration still applies when the
 export has a TTL.
 FFT publications retain their existing dependencies on the base and preceding
-delta snapshots. Ephemeral latest clients retain their existing lifecycle.
+delta snapshots. Clients from `save_weights_and_get_sampling_client()` end with their
+training session.
 
 Older exports without volume metadata continue to resolve through their original
 artifacts Dict; retrying the original named export with the updated server writes

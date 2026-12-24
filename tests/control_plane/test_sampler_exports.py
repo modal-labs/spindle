@@ -37,7 +37,7 @@ class VersionedExecutor(TinkerStubExecutor):
         return await super().execute(model_id, kind, payload)
 
 
-async def plane_with_model(clock=lambda: 100.0):
+async def plane_with_model(clock=lambda: 100.0, parameterization="lora"):
     plane = ControlPlane(
         InMemoryKeyValueStore(),
         LocalEnginePlatform(DEFINITION, VersionedExecutor),
@@ -48,7 +48,11 @@ async def plane_with_model(clock=lambda: 100.0):
         session_id=session.session_id,
         model_seq_id=0,
         definition_id=DEFINITION,
-        spec={"base_model": BASE_MODEL},
+        spec={
+            "base_model": BASE_MODEL,
+            "parameterization": {"type": parameterization},
+            "lora_config": {"rank": 8} if parameterization == "lora" else None,
+        },
     )
     await plane.retrieve(creation.request_id)
     return plane, session.session_id, creation.model.model_id
@@ -161,6 +165,96 @@ def test_ephemeral_export_retry_keeps_first_sampling_session_sequence() -> None:
 
         assert session.session_id == session_id
         assert session.sampling_session_seq_id == 4
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("parameterization", "kind", "latest"),
+    [
+        ("lora", "snapshot", False),
+        ("lora", "inflight", True),
+        ("lora", None, True),
+        ("full", "snapshot", True),
+    ],
+)
+def test_only_lora_snapshot_clients_are_fixed(
+    parameterization: str, kind: str | None, latest: bool
+) -> None:
+    async def run() -> None:
+        plane, session_id, model_id = await plane_with_model(
+            parameterization=parameterization
+        )
+        request = export_request(
+            model_id, path=None, sampling_session_seq_id=0, kind=kind
+        )
+        request_id = await plane.submit_sampler_export(request)
+        # The SDK numbers the client again when it retries the save.
+        retry = {**request, "sampling_session_seq_id": 1}
+        assert await plane.submit_sampler_export(retry) == request_id
+        stored = await plane.kv.get(sampler_export_submission_key(model_id, 1))
+        assert ("fixed_weights" in stored) is not latest
+
+        result = (await plane.retrieve(request_id, timeout=1.0)).result
+        session = await plane.get_sampling_session(result["sampling_session_id"])
+        assert (session.latest, session.publish_version) == (latest, 7)
+        reopened = await plane.create_sampling_session(
+            session_id=session_id,
+            sampling_session_seq_id=2,
+            model_path=session.model_path,
+        )
+        assert (reopened.latest, reopened.publish_version) == (latest, 7)
+
+    asyncio.run(run())
+
+
+def test_reopened_snapshots_of_the_same_weights_expire_independently() -> None:
+    async def run() -> None:
+        now = 100.0
+        plane, session_id, model_id = await plane_with_model(lambda: now)
+
+        async def save(seq: int, ttl: int) -> str:
+            request = export_request(
+                model_id,
+                seq_id=seq,
+                path=None,
+                sampling_session_seq_id=seq,
+                ttl_seconds=ttl,
+                kind="snapshot",
+            )
+            result = await plane.retrieve(
+                await plane.submit_sampler_export(request), timeout=1.0
+            )
+            session = await plane.get_sampling_session(
+                result.result["sampling_session_id"]
+            )
+            assert session.model_path is not None
+            return session.model_path
+
+        short = await save(1, 10)
+        long = await save(2, 20)
+        now = 110.0
+        with pytest.raises(RecordUnavailable, match="expired"):
+            await plane.create_sampling_session(
+                session_id=session_id, sampling_session_seq_id=3, model_path=short
+            )
+        reopened = await plane.create_sampling_session(
+            session_id=session_id, sampling_session_seq_id=4, model_path=long
+        )
+        assert reopened.expires_at == 120.0
+        assert reopened.publish_version == 7
+        assert not reopened.latest
+
+    asyncio.run(run())
+
+
+def test_retry_cannot_turn_a_live_export_into_a_fixed_one() -> None:
+    async def run() -> None:
+        plane, _, model_id = await plane_with_model()
+        live = export_request(model_id, path=None, sampling_session_seq_id=0)
+        await plane.submit_sampler_export(live)
+        with pytest.raises(SequenceConflict):
+            await plane.submit_sampler_export({**live, "kind": "snapshot"})
 
     asyncio.run(run())
 
