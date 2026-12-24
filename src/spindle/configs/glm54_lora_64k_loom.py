@@ -28,7 +28,7 @@ class Config(BaseConfig):
     trainer_memory_mib = 1_048_576
     trainer_disk_mib = 900_000
 
-    inference_image = "sglang-fd9254c-glm54"
+    inference_image = "sglang-afcfe66-glm54"
     inference_gpu = "B300"
     inference_gpus_per_node = 8
     inference_cpu = 40
