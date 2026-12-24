@@ -102,9 +102,10 @@ jobs:
           bridge=$(sed -n 's/^BRIDGE_COMMIT = "\(.*\)"$/\1/p' src/spindle/backends/miles_runtime/host_syncs.py)
           megatron=$(curl -sL "https://raw.githubusercontent.com/modal-projects/miles/$miles/release-lock.json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["megatron_commit"])')
           test -n "$miles" && test -n "$bridge" && test -n "$megatron"
-          uv pip install --python .venv/bin/python --no-deps "git+https://github.com/modal-projects/miles.git@$miles"
-          uv pip install --python .venv/bin/python --no-deps "git+https://github.com/NVIDIA-NeMo/Megatron-Bridge.git@$bridge"
-          uv pip install --python .venv/bin/python --no-deps "git+https://github.com/radixark/Megatron-LM.git@$megatron"
+          uv pip install --python .venv/bin/python --no-deps \
+            "https://github.com/modal-projects/miles/archive/$miles.tar.gz" \
+            "https://github.com/NVIDIA-NeMo/Megatron-Bridge/archive/$bridge.tar.gz" \
+            "https://github.com/radixark/Megatron-LM/archive/$megatron.tar.gz"
       # The v0.2.0 modules need a newer Miles than the newest miles_v011_image.py commit.
       - if: steps.changes.outputs.docs_only != 'true' && matrix.tinker == '0.26.0'
         run: >-
