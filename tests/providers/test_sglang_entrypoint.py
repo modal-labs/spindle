@@ -15,13 +15,18 @@ def _run_entrypoint(
     row: DeploymentConfig,
     server_args: type,
     calls: list,
+    *,
+    server_args_attrs: dict[str, object] | None = None,
 ) -> None:
     modules = {
         "sglang": {"__path__": []},
         "sglang.srt": {"__path__": []},
         "sglang.launch_server": {"run_server": lambda args: calls.append("run")},
         "sglang.srt.plugins": {"load_plugins": lambda: calls.append("plugins")},
-        "sglang.srt.server_args": {"ServerArgs": server_args},
+        "sglang.srt.server_args": {
+            "ServerArgs": server_args,
+            **(server_args_attrs or {}),
+        },
         "sglang.srt.utils": {"kill_process_tree": lambda *a, **k: calls.append("stop")},
     }
     for name, attrs in modules.items():
@@ -100,3 +105,34 @@ def test_only_a_configured_expert_backend_is_marked_as_chosen(
         monkeypatch, row, MarkedServerArgs if has_marker else ServerArgs, calls
     )
     assert calls[1].get("_moe_a2a_backend_explicitly_set", False) is marked
+
+
+def test_sglang_entrypoint_translates_renamed_kwargs_when_available(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("SPINDLE_SGLANG_ADMIN_KEY", raising=False)
+    row = DeploymentConfig.create(load(config_path("qwen35-9b-lora-16k")))
+    calls = []
+
+    def translate(kwargs: dict[str, object]) -> None:
+        if "max_loaded_loras" in kwargs:
+            kwargs["max_host_loras"] = kwargs.pop("max_loaded_loras")
+        if "max_loras_per_batch" in kwargs:
+            kwargs["max_device_loras"] = kwargs.pop("max_loras_per_batch")
+
+    class ServerArgsV1:
+        def __init__(self, **kwargs: object) -> None:
+            assert "max_loaded_loras" not in kwargs
+            assert "max_loras_per_batch" not in kwargs
+            calls.append(kwargs)
+            self.log_level = "info"
+
+    _run_entrypoint(
+        monkeypatch,
+        row,
+        ServerArgsV1,
+        calls,
+        server_args_attrs={"translate_renamed_kwargs": translate},
+    )
+    assert calls[1]["max_host_loras"] == row.inference_settings["max_loaded_loras"]
+    assert calls[1]["max_device_loras"] == row.inference_settings["max_loras_per_batch"]
