@@ -19,9 +19,16 @@ class SGLangParallelism:
         attention = _size(options, "attn_dp_size")
         ep = _size(options, "ep_size")
         cp = _size(options, "attn_cp_size")
+        moe_dp = _size(options, "moe_dp_size")
+        dwdp = _size(options, "dwdp_size")
         # SGLang's deprecated enable_dp_attention uses dp_size for attention groups.
         if legacy_attention and attention == 1:
             dp, attention = 1, dp
+        if dwdp > 1:
+            if dp > 1:
+                raise ValueError("SGLang cannot combine dp_size and dwdp_size above 1")
+            # SGLang's DWDP hook overrides the attention and expert groups.
+            attention, ep, moe_dp = dwdp, dwdp, 1
         if dp > 1 and attention > 1:
             raise ValueError("SGLang cannot combine dp_size and attn_dp_size above 1")
         if "tp_size" in options:
@@ -39,6 +46,13 @@ class SGLangParallelism:
                 f"sglang.tp_size={tp} with dp_size={dp} requires {tp * dp} GPUs, "
                 f"but the replica GPU allocation is {gpus}"
             )
+        if dwdp > 1 and dwdp != tp:
+            raise ValueError("sglang.dwdp_size must equal tp_size")
+        if moe_dp > 1:
+            if moe_dp != cp:
+                raise ValueError("sglang.moe_dp_size must equal attn_cp_size")
+            if ep > 1 and ep * moe_dp != tp:
+                raise ValueError("sglang.ep_size * moe_dp_size must equal tp_size")
         if tp % attention:
             raise ValueError("sglang.attn_dp_size must divide tp_size")
         if tp % (attention * cp):
@@ -46,6 +60,10 @@ class SGLangParallelism:
         if tp % ep:
             raise ValueError("sglang.ep_size must divide tp_size")
         return cls(tp, dp, attention)
+
+    def request_capacity(self, max_running_requests: int) -> int:
+        per_rank = max_running_requests // self.attn_dp_size
+        return per_rank * self.ranks
 
     @property
     def ranks(self) -> int:

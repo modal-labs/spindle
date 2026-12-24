@@ -713,6 +713,9 @@ def test_declared_compute_settings_reach_modal(builders):
     [
         ({"dp_size": 2, "max_running_requests": 48}, None, 96),
         ({"attn_dp_size": 2}, None, 64),
+        ({"dwdp_size": 2}, None, 64),
+        ({"attn_dp_size": 2, "max_running_requests": 7}, None, 6),
+        ({"attn_dp_size": 2, "max_running_requests": 7}, 5, 5),
         ({"dp_size": 2}, 40, 40),
     ],
 )

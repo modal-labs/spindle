@@ -234,6 +234,11 @@ def serving_options(spec, draft_model_path=None):
     running = options.setdefault("max_running_requests", 32 * layout.attn_dp_size)
     if type(running) is not int or running < 1:
         raise ValueError("sglang.max_running_requests must be a positive integer")
+    if running < layout.attn_dp_size:
+        raise ValueError(
+            f"sglang.max_running_requests must be at least {layout.attn_dp_size} "
+            "to give each attention rank a request slot"
+        )
     if draft_model_path is not None:
         options["speculative_draft_model_path"] = draft_model_path
     return options

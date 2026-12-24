@@ -371,6 +371,8 @@ def test_lora_pools_with_one_data_parallel_rank_default_to_cache_wait(
         ({"dp_size": 2}, 2, 2, 32),
         ({"tp_size": 2, "dp_size": 2}, 2, 2, 32),
         ({"attn_dp_size": 4}, 4, 4, 128),
+        ({"dwdp_size": 4}, 4, 4, 128),
+        ({"ep_size": 2, "moe_dp_size": 2, "attn_cp_size": 2}, 4, 1, 32),
         ({"dp_size": 4, "enable_dp_attention": True}, 4, 4, 128),
         ({"attn_dp_size": 4, "max_running_requests": 48}, 4, 4, 48),
     ],
@@ -403,6 +405,12 @@ def test_sampler_layout_sets_tp_capacity_and_ranks(
         ),
         ({"attn_cp_size": True}, "attn_cp_size must be a positive integer"),
         ({"dp_size": 2}, "dynamic LoRA loading"),
+        ({"dwdp_size": 4}, "requires pinned adapters"),
+        ({"dwdp_size": 2}, "dwdp_size must equal tp_size"),
+        ({"dwdp_size": 2, "dp_size": 2}, "cannot combine"),
+        ({"moe_dp_size": 3}, "moe_dp_size"),
+        ({"moe_dp_size": 2}, "moe_dp_size must equal attn_cp_size"),
+        ({"moe_dp_size": 2, "attn_cp_size": 2, "ep_size": 4}, "ep_size .* moe_dp_size"),
         ({"attn_dp_size": 4, "lora_backend": "triton"}, "requires pinned adapters"),
         ({"dp_size": 4, "enable_dp_attention": True}, "requires pinned adapters"),
         ({"tp_size": None}, "tp_size must be a positive integer"),
@@ -419,6 +427,19 @@ def test_sampler_layout_sets_tp_capacity_and_ranks(
 def test_invalid_sampler_layout_fails_at_deploy(options: dict, message: str) -> None:
     with pytest.raises(ValueError, match=message):
         resolved(inference_gpus_per_node=4, sglang_cfg=options)
+
+
+@pytest.mark.parametrize(
+    "options", [{"attn_dp_size": 4}, {"dp_size": 4, "enable_dp_attention": True}]
+)
+def test_each_attention_rank_needs_a_request_slot(options: dict) -> None:
+    spec = recipe(
+        "qwen35-4b-fft-64k",
+        inference_gpus_per_node=4,
+        sglang_cfg={**options, "max_running_requests": 2},
+    )
+    with pytest.raises(ValueError, match="max_running_requests must be at least 4"):
+        resolved(spec)
 
 
 def test_cache_wait_requires_one_scheduler():
