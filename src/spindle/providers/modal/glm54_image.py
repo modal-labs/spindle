@@ -10,7 +10,7 @@ from .loom_image import base_image
 from .rollout_image import SGLANG_REPOSITORY
 
 LOOM_COMMIT = "8a8f5ea919f218ecaf54efd27e239d4ad7f49e4b"
-SGLANG_COMMIT = "0ea5b141d7e1c2587acce46537fb17f18b14a88b"
+SGLANG_COMMIT = "526700c1027630ead801e06089fbd5abee76521f"
 BASE_IMAGE = "lmsysorg/sglang:v1.0.1@sha256:a5e89fd879e37fe08dedf8f764c3a9af54a018350b5e316b73f4dea3942f1850"
 FLASHINFER = "0.7.8"
 SAMPLER_PACKAGES = (
