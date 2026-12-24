@@ -7,6 +7,7 @@ from spindle.backends.loom_config import LoomBackendConfig
 from spindle.backends.megatron_config import parse_backend_config
 from spindle.backends.miles_config import MilesBackendConfig
 from spindle.config_validation import reject_managed_options
+from spindle.inference.parallelism import SGLangParallelism
 
 ERGO_KV_HEADS = 8
 # The reduced-depth types load test checkpoints.
@@ -217,9 +218,14 @@ def backend_config(spec, asset_path="/assets/pending"):
 def serving_options(spec, draft_model_path=None):
     options = dict(spec.sglang_cfg)
     reject_managed_options(options, SGLANG_MANAGED)
-    tp = options.get("tp_size", spec.inference_gpus_per_node)
-    if tp != spec.inference_gpus_per_node:
-        raise ValueError("sglang.tp_size must equal the replica GPU allocation")
+    options.setdefault("tp_size", spec.inference_gpus_per_node)
+    layout = SGLangParallelism.from_options(options)
+    if layout.gpus != spec.inference_gpus_per_node:
+        raise ValueError(
+            f"sglang.tp_size={layout.tp_size} with dp_size={layout.dp_size} "
+            f"requires {layout.gpus} GPUs, but the replica GPU allocation is "
+            f"{spec.inference_gpus_per_node}"
+        )
     if draft_model_path is not None:
         options["speculative_draft_model_path"] = draft_model_path
     return options
@@ -246,7 +252,6 @@ def resolve_backend_settings(spec, asset_path):
         draft_model_path = asset_path
     inference = {
         "context_length": spec.max_context_length,
-        "tp_size": spec.inference_gpus_per_node,
         "mem_fraction_static": 0.8,
         "max_running_requests": 32,
         "enable_metrics": True,

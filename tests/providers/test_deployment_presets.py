@@ -127,7 +127,7 @@ def test_moe_rollout_preserves_attention_data_parallelism():
     assert options["enable_dp_attention"] is True
     definition = DeploymentConfig.create(spec)
     assert definition.recipe.inference_gpus_per_node == 4
-    assert definition.rollout_tensor_parallel_size == 1
+    assert definition.sampler_ranks == 4
 
 
 @pytest.mark.parametrize("context,cp", [(16384, 1), (65536, 2), (131072, 4)])

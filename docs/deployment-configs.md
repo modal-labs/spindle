@@ -61,6 +61,8 @@ When several clients share a trainer, it trains all of their queued batches toge
 
 Checkpoint saves persist in the background on a single checkpoint I/O lane (`checkpoint_persistence_concurrency = 1` by default), keeping peak host memory at one snapshot. On Miles LoRA trainers with enough host RAM for several queued host snapshots, raise `checkpoint_persistence_concurrency` so additional models can capture snapshots and resume GPU training while earlier writes finish in sequence; Loom and Megatron full-parameter trainers require `1`.
 
+Set `inference_gpus_per_node` to the GPU count for one sampler replica. By default, SGLang uses all of them for tensor parallelism. To run two independent groups on four GPUs, set `inference_gpus_per_node = 4` and `sglang_cfg = {"tp_size": 2, "dp_size": 2}`. Attention data parallelism splits a tensor-parallel group without adding GPUs. Set `attn_dp_size` to a divisor of `tp_size` and leave `dp_size` at 1. The older `enable_dp_attention=True` spelling uses `dp_size` for the attention groups.
+
 Sampler replicas scale between `inference_min_replicas` and `inference_max_replicas`. Each sampled sequence counts as one request, so `num_samples=4` counts four times. By default another replica starts once every replica holds `sglang_cfg.max_running_requests` requests. Set `inference_target_concurrency` lower to scale out earlier. Idle replicas stop after `inference_scaledown_window_s`, so replicas added in one sampling round stay up for the next.
 
 `inference_scaleup_window_s` delays scale-out until load has stayed above the target that long. Leave it unset for training loops that sample in repeated rounds. See the next section for when to set it.

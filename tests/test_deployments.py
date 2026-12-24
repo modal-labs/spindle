@@ -337,7 +337,10 @@ def test_model_weights_override_assets_but_not_the_served_model():
         *(
             (dict(inference_lora_routing="cache_wait", **change), match)
             for change, match in [
-                (dict(sglang_cfg__dp_size=2), "data-parallel"),
+                (
+                    dict(inference_gpus_per_node=2, sglang_cfg__dp_size=2),
+                    "data-parallel",
+                ),
                 (dict(inference_routing_balance_relative=0.5), "balance_relative"),
                 (dict(inference_routing_balance_absolute=-1), "balance_absolute"),
                 (dict(inference_routing_cache_threshold=1.5), "cache_threshold"),
@@ -354,7 +357,11 @@ def test_invalid_routing_fails_at_deploy(changes, match):
     ("preset", "changes", "routing"),
     [
         ("qwen35-9b-lora-16k", {}, "cache_wait"),
-        ("qwen35-9b-lora-16k", dict(sglang_cfg__dp_size=2), "affinity"),
+        (
+            "qwen35-9b-lora-16k",
+            dict(inference_gpus_per_node=2, sglang_cfg__dp_size=2),
+            "affinity",
+        ),
         ("qwen35-4b-fft-64k", {}, "affinity"),
         ("qwen35-9b-lora-16k", dict(inference_lora_routing="affinity"), "affinity"),
     ],
@@ -364,6 +371,40 @@ def test_lora_pools_with_one_data_parallel_rank_default_to_cache_wait(
 ):
     row = resolved(recipe(preset, **changes))
     assert row.recipe.inference_lora_routing == routing
+
+
+@pytest.mark.parametrize(
+    ("options", "ranks"),
+    [
+        ({}, 1),
+        ({"tp_size": 2, "dp_size": 2}, 2),
+        ({"attn_dp_size": 4}, 4),
+        ({"dp_size": 4, "enable_dp_attention": True}, 4),
+    ],
+)
+def test_sampler_layout_controls_rank_routing(options: dict, ranks: int) -> None:
+    deployment = resolved(inference_gpus_per_node=4, sglang_cfg=options)
+    assert deployment.inference_settings["tp_size"] == options.get("tp_size", 4)
+    assert deployment.sampler_ranks == ranks
+    assert deployment.recipe.inference_lora_routing == (
+        "cache_wait" if ranks == 1 else "affinity"
+    )
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"tp_size": 4, "dp_size": 2}, "requires 8 GPUs"),
+        ({"tp_size": 2}, "requires 2 GPUs"),
+        ({"dp_size": 0}, "dp_size must be a positive integer"),
+        ({"attn_dp_size": 3}, "attn_dp_size must divide tp_size"),
+        ({"dp_size": 8, "enable_dp_attention": True}, "attn_dp_size must divide"),
+        ({"tp_size": 2, "dp_size": 2, "attn_dp_size": 2}, "cannot combine"),
+    ],
+)
+def test_invalid_sampler_layout_fails_at_deploy(options: dict, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        resolved(inference_gpus_per_node=4, sglang_cfg=options)
 
 
 @pytest.mark.parametrize(
