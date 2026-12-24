@@ -341,6 +341,25 @@ def test_rows_from_before_sampler_affinity_refresh_multi_rank_samplers(
     assert deployed.calls == ["frontend"]
 
 
+@pytest.mark.parametrize("listed", [False, True])
+def test_unregistered_multi_rank_sampler_refreshes_with_its_base_pool(deployed, listed):
+    row = DeploymentConfig.create(load(config_path("qwen35-35b-a3b-fft-64k")))
+    cli.deploy([row])
+    assert deployed.calls == ["trainer", "inference", "frontend"]
+    base = FFTPoolSpec.base(row.name)
+    deployed.apps.add(base.app_name)
+    # A stopped frontend loses its registry, maybe its pool listing; old apps stay.
+    deployed.configs, deployed.platform = [], None
+    deployed.pools = [base.as_dict()] if listed else []
+    deployed.calls.clear()
+    cli.deploy([row])
+    assert deployed.calls == ["inference", "pool", "frontend"]
+    assert [name for name, _ in deployed.rollout_builds] == [base.app_name]
+    deployed.calls.clear()
+    cli.deploy([row])
+    assert deployed.calls == ["frontend"]
+
+
 def test_configs_saved_before_versioning_report_0_1_0():
     saved = deployment().model_dump(mode="json")
     del saved["spindle_version"]
