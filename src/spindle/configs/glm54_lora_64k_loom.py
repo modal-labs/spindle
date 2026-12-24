@@ -32,7 +32,7 @@ class Config(BaseConfig):
     inference_gpu = "B300"
     inference_gpus_per_node = 8
     inference_cpu = 40
-    inference_memory_mib = 1_048_576
+    inference_memory_mib = 1_310_720
     inference_disk_mib = 900_000
     inference_max_replicas = 1
     inference_startup_timeout_s = 7200
