@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import modal
 import pytest
 
@@ -654,9 +655,10 @@ def test_prepare_model_assets_kicks_all_siblings_sharing_weights(monkeypatch) ->
     assert other.definition_id not in kicked
 
 
-def test_spawn_engine_with_revision_snapshots_config_once(monkeypatch) -> None:
+@pytest.mark.parametrize("preset", ["qwen35-9b-lora-16k", "qwen35-35b-a3b-fft-64k"])
+def test_spawn_engine_with_revision_snapshots_config_once(monkeypatch, preset) -> None:
     modal_app = importlib.import_module("spindle.providers.modal.app")
-    first = DeploymentConfig.create(load(config_path("qwen35-9b-lora-16k")))
+    first = DeploymentConfig.create(load(config_path(preset)))
     second = first.model_copy(deep=True)
     second.recipe.trainer_env = {**second.recipe.trainer_env, "BUMP": "1"}
     configs = iter([first, second])
@@ -686,7 +688,11 @@ def test_spawn_engine_with_revision_snapshots_config_once(monkeypatch) -> None:
     )
     assert call_id == "fc-1"
     assert revision == first.trainer_revision()
-    assert spawned == [("engine-1", first.model_dump_json(), "ap-frontend")]
+    [(instance_id, config_json, frontend_app_id)] = spawned
+    assert (instance_id, frontend_app_id) == ("engine-1", "ap-frontend")
+    config = json.loads(config_json)
+    assert "sampler_handles_affinity" not in config
+    assert DeploymentConfig.model_validate(config).trainer_revision() == revision
 
 
 @pytest.mark.parametrize("downloading", [True, False])
@@ -867,6 +873,57 @@ def test_execute_sample_routes_base_session_without_version(monkeypatch) -> None
         "version": None,
     }
     assert specs == [FFTPoolSpec.base(FULL_DEFINITION)]
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_frontend_picks_ranks_only_for_samplers_registered_before_sidecar_affinity(
+    monkeypatch, legacy: bool
+) -> None:
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    row = DeploymentConfig.create(load(config_path("qwen35-35b-a3b-fft-64k")))
+    saved = row.model_dump(mode="json")
+    if legacy:
+        del saved["sampler_handles_affinity"]
+    definition = DeploymentConfig.from_registry(saved)
+    pool = modal_app.SamplerPool(definition, "https://gateway", False, AsyncMock())
+    monkeypatch.setattr(modal_app, "_sampler_pool", AsyncMock(return_value=pool))
+    sent = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        meta = {"finish_reason": "stop", "output_token_logprobs": [[-0.1, 5]]}
+        return httpx.Response(200, json={"meta_info": meta})
+
+    monkeypatch.setattr(modal_app, "proxy_auth_headers", lambda: {})
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    monkeypatch.setattr(modal_app, "_pool_http_client", lambda: client)
+
+    def ranks(request_id: str, **payload) -> list[int | None]:
+        sent.clear()
+        task = {
+            **base_task(row.definition_id),
+            "request_id": request_id,
+            "sampling_session_id": "sample-a",
+            "payload": {
+                "prompt": {"chunks": [{"type": "encoded_text", "tokens": [1]}]},
+                "sampling_params": {"max_tokens": 1, "seed": 10},
+                **payload,
+            },
+        }
+        asyncio.run(modal_app.execute_sample.local(task))
+        return [body.get("routed_dp_rank") for body in sent]
+
+    independent = ranks("independent")
+    grouped = ranks("grouped", num_samples=4)
+    keyed = ranks("keyed", cache_affinity_key="trajectory")
+    asyncio.run(client.aclose())
+    assert independent == [None]
+    if legacy:
+        assert len(set(grouped)) == 1
+        assert grouped[0] in range(row.sampler_ranks)
+        assert keyed[0] in range(row.sampler_ranks)
+    else:
+        assert grouped + keyed == [None] * 5
 
 
 @pytest.mark.parametrize(

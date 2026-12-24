@@ -319,6 +319,28 @@ def test_new_spindle_version_redeploys_trainer_and_inference(deployed):
     assert deployed.calls == ["trainer", "inference", "frontend"]
 
 
+@pytest.mark.parametrize(
+    ("preset", "calls"),
+    [
+        ("qwen35-35b-a3b-fft-64k", ["inference", "frontend"]),
+        ("qwen35-9b-lora-16k", ["frontend"]),
+    ],
+)
+def test_rows_from_before_sampler_affinity_refresh_multi_rank_samplers(
+    deployed, preset, calls
+):
+    row = DeploymentConfig.create(load(config_path(preset)))
+    cli.deploy([row])
+    for config in deployed.configs:
+        config.pop("sampler_handles_affinity", None)
+    deployed.calls.clear()
+    cli.deploy([row])
+    assert deployed.calls == calls
+    deployed.calls.clear()
+    cli.deploy([row])
+    assert deployed.calls == ["frontend"]
+
+
 def test_configs_saved_before_versioning_report_0_1_0():
     saved = deployment().model_dump(mode="json")
     del saved["spindle_version"]

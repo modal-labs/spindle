@@ -20,6 +20,9 @@ def read_rank_count(upstream_url: str, admin_key: str | None = None) -> int:
 
 
 def apply_affinity(payload: dict, ranks: int) -> None:
+    rank = payload.get("routed_dp_rank")
+    if type(rank) is int and rank >= ranks:
+        payload["routed_dp_rank"] = rank % ranks
     key = payload.get("routing_key")
     if ranks > 1 and isinstance(key, str) and key and "routed_dp_rank" not in payload:
         digest = sha256(key.encode()).digest()

@@ -515,6 +515,9 @@ async def execute_sample(task: dict) -> dict:
                 context_length=pool.definition.max_context_length,
                 stop_token_ids_only=pool.stop_token_ids_only,
                 image_token_id=pool.definition.image_token_id,
+                legacy_ranks=1
+                if pool.definition.sampler_handles_affinity
+                else pool.definition.sampler_ranks,
                 router=pool.router,
                 on_wait=pool.on_wait,
                 stats=stats,
@@ -792,7 +795,8 @@ async def _spawn_engine_with_revision(
         deployment = await module_for(definition_id)
     call = await _trainer_function_for(deployment).spawn.aio(
         instance_id,
-        deployment.model_dump_json(),
+        # Trainer apps from earlier releases reject fields they do not know.
+        deployment.model_dump_json(exclude={"sampler_handles_affinity"}),
         current_app_id(),
     )
     return call.object_id, deployment.trainer_revision()

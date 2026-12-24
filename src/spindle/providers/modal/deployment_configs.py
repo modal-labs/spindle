@@ -118,8 +118,10 @@ def pool_config(definition_id):
 
 
 def provision_pool(deployment, pool, platform, *, frontend_app_id=None):
-    # Inference apps left from before trainer_refresh existed reject unknown fields.
-    config_json = deployment.model_dump_json(exclude={"trainer_refresh"})
+    # Inference apps from earlier releases reject fields they do not know.
+    config_json = deployment.model_dump_json(
+        exclude={"trainer_refresh", "sampler_handles_affinity"}
+    )
     provision = modal.Function.from_name(
         deployment.inference_app_name,
         "provision",

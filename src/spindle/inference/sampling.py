@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from .native_router import NativeRouter as Router
 
 from spindle.errors import RequestRejected, without_image_data
+from spindle.inference.affinity import apply_affinity
 from spindle.telemetry.sample_stats import SampleAttempt, event_sink, timing_metadata
 from spindle.telemetry.http_trace import HTTPTrace
 from spindle.stability import (
@@ -66,6 +67,7 @@ async def sample_task(
     context_reserve_tokens: int = 1,
     stop_token_ids_only: bool = False,
     image_token_id: int | None = None,
+    legacy_ranks: int = 1,
     transport: httpx.AsyncBaseTransport | None = None,
     client: httpx.AsyncClient | None = None,
     api_key: str | None = None,
@@ -191,6 +193,7 @@ async def sample_task(
                     request_id=request_id,
                     cache_affinity_id=cache_affinity_id,
                     affinity=affinity,
+                    legacy_ranks=legacy_ranks,
                     replay_flags=sglang_capture_flags,
                     sampling_logprobs_mode=sampling_logprobs_mode,
                     routed_experts_start_len=routed_experts_start_len,
@@ -275,6 +278,7 @@ async def _sample_one(
     request_id: str,
     cache_affinity_id: str | None,
     affinity: str | None,
+    legacy_ranks: int,
     replay_flags: dict[str, bool],
     sampling_logprobs_mode: str | None = None,
     routed_experts_start_len: int = 0,
@@ -300,6 +304,7 @@ async def _sample_one(
     routing_session_id = affinity or request_id
     if affinity:
         body["routing_key"] = affinity
+        apply_affinity(body, legacy_ranks)
     if images:
         body["image_data"] = images
     body.update(

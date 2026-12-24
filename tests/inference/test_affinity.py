@@ -42,6 +42,8 @@ def test_retry_uses_the_destination_replica_ranks(tmp_path: Path, kind: str) -> 
     assert "routed_dp_rank" not in generate(1, body.copy())
     assert "routed_dp_rank" not in generate(4, {"input_ids": [1]})
     assert generate(4, dict(body, routed_dp_rank=1))["routed_dp_rank"] == 1
+    stale = generate(2, {"input_ids": [1], "routed_dp_rank": 3})
+    assert stale["routed_dp_rank"] == 1
 
 
 @pytest.mark.parametrize(
