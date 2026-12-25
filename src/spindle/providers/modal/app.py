@@ -319,7 +319,14 @@ async def ensure_fft_pool(spec: dict) -> str:
     retries=2,
     secrets=[proxy_secret],
 )
-async def ensure_lora_pool(spec: dict) -> str:
+async def ensure_lora_pool(spec: dict, idle_record: dict | None = None) -> str | None:
+    """Deploy the pool, or stop it if it is still the idle one in `idle_record`.
+
+    One function does both because it runs one call at a time.
+    """
+    if idle_record is not None:
+        await _stop_idle_lora_pool(idle_record)
+        return None
     # Trainers do not know which kind of pool this frontend's registry asks for.
     pool = await _lora_pool(str(spec["definition_id"]))
     gateway = await asyncio.to_thread(ensure_lora_pool_app, pool)
@@ -328,6 +335,37 @@ async def ensure_lora_pool(spec: dict) -> str:
         pool_key(pool), {**pool.as_dict(), **run, "touched_at": time.time()}
     )
     return gateway
+
+
+async def _stop_idle_lora_pool(record: dict) -> None:
+    pool = LoraPoolSpec.from_dict(record)
+    registry = shared_kv()
+    # A retry of an interrupted stop finds no record.
+    if await registry.get(pool_key(pool)) not in (None, record):
+        return
+    if not await _lora_pool_is_idle(pool, record):
+        return
+    await registry.delete(pool_key(pool))
+    # Samplers touch the pool, then read its record. Any that read it before the
+    # delete show up here; the rest wait for this call and then deploy a new pool.
+    if not await _lora_pool_is_idle(pool, record):
+        await registry.put_if_absent(pool_key(pool), record)
+        return
+    try:
+        await asyncio.to_thread(stop_lora_pool, pool)
+    except Exception:
+        await registry.put_if_absent(pool_key(pool), record)
+        raise
+    await registry.delete(_lora_touch_key(pool))
+    _lora_pool_gateways.pop(pool.app_name, None)
+
+
+async def _lora_pool_is_idle(pool: LoraPoolSpec, record: dict) -> bool:
+    touch = await shared_kv().get(_lora_touch_key(pool)) or {}
+    touched_at = max(float(value.get("touched_at", 0.0)) for value in (record, touch))
+    # Samplers may use a pool for a whole check interval after they touch it.
+    idle_after = max(LORA_POOL_IDLE_TIMEOUT, LORA_POOL_CHECK_INTERVAL)
+    return touched_at <= time.time() - idle_after
 
 
 async def _lora_pool(definition_id: str) -> LoraPoolSpec:
@@ -495,6 +533,10 @@ async def _ready_lora_pool(spec: LoraPoolSpec) -> str:
         cached = _lora_pool_gateways.get(key)
         if cached is not None and cached[0] > time.monotonic():
             return cached[1]
+        expires_at = time.monotonic() + LORA_POOL_CHECK_INTERVAL
+        # Before reading the record, so that an idle stop sees this touch. Apart from
+        # the record, so a touch never restores a replaced start_id.
+        await shared_kv().put(_lora_touch_key(spec), {"touched_at": time.time()})
         try:
             gateway = await lora_pool_gateway(spec)
             missing = await shared_kv().get(pool_key(spec)) is None
@@ -504,13 +546,7 @@ async def _ready_lora_pool(spec: LoraPoolSpec) -> str:
             # The remote function retains single concurrency, and rechecks
             # existence before deploying to avoid competing deploys.
             gateway = await ensure_lora_pool.remote.aio(spec.as_dict())
-        else:
-            # Apart from the record, so a touch never restores a replaced start_id.
-            await shared_kv().put(_lora_touch_key(spec), {"touched_at": time.time()})
-        _lora_pool_gateways[key] = (
-            time.monotonic() + LORA_POOL_CHECK_INTERVAL,
-            gateway,
-        )
+        _lora_pool_gateways[key] = (expires_at, gateway)
         return gateway
 
 
@@ -533,6 +569,7 @@ async def _publish_adapter(spec: LoraPoolSpec, identity: str) -> None:
         await publish_snapshot_async(run, identity)
     except ModeConflictError:
         # The pool was redeployed from scratch; the sample's next attempt publishes again.
+        _lora_pool_gateways.pop(spec.app_name, None)
         await ensure_lora_pool.remote.aio(spec.as_dict())
     except StitchError as error:
         logging.getLogger(__name__).warning("could not stage %s: %s", identity, error)
@@ -1346,28 +1383,22 @@ async def _cleanup_fft_pools() -> tuple[str, ...]:
 
 
 async def _cleanup_lora_pools() -> tuple[str, ...]:
-    registry = shared_kv()
+    """Ask for a stop of each idle pool; returns their app names."""
     models = await _lora_models()
-    stopped = []
-    for key, value in await registry.list_items("lora_pool:"):
+    idle = []
+    for key, value in await shared_kv().list_items("lora_pool:"):
         try:
             spec = LoraPoolSpec.from_dict(value)  # ty: ignore[invalid-argument-type]
             if spec.app_name in models:
                 continue
-            touch = await registry.get(_lora_touch_key(spec)) or {}
-            touched_at = max(
-                float(record.get("touched_at", 0.0)) for record in (value, touch)
-            )
-            if touched_at > time.time() - LORA_POOL_IDLE_TIMEOUT:
+            if not await _lora_pool_is_idle(spec, value):  # ty: ignore[invalid-argument-type]
                 continue
-            await asyncio.to_thread(stop_lora_pool, spec)
-            await registry.delete(key)
-            await registry.delete(_lora_touch_key(spec))
-            stopped.append(spec.app_name)
+            await ensure_lora_pool.spawn.aio(spec.as_dict(), value)  # ty: ignore[invalid-argument-type]
+            idle.append(spec.app_name)
         except Exception:
             # One failed stop must not starve cleanup of other shared pools.
             logging.getLogger(__name__).exception("Failed to clean LoRA pool %s", key)
-    return tuple(stopped)
+    return tuple(idle)
 
 
 async def _lora_models() -> dict[str, set[str]]:

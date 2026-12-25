@@ -4,7 +4,7 @@ import importlib
 import json
 import subprocess
 import time
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -81,6 +81,66 @@ def recorded_pools(*specs: LoraPoolSpec) -> InMemoryKeyValueStore:
     for spec in specs:
         asyncio.run(registry.put(f"lora_pool:{spec.app_name}", spec.as_dict()))
     return registry
+
+
+class SerialEnsure:
+    """Runs `ensure_lora_pool` one call at a time, as Modal does."""
+
+    def __init__(self, function: modal.Function) -> None:
+        self.function = function
+        self.turn = asyncio.Lock()
+        self.calls: list[asyncio.Task[str | None]] = []
+        self.remote = SimpleNamespace(aio=self.run)
+        self.spawn = SimpleNamespace(aio=self.start)
+
+    async def run(self, *args: dict) -> str | None:
+        async with self.turn:
+            return await self.function.local(*args)
+
+    async def start(self, *args: dict) -> None:
+        self.calls.append(asyncio.create_task(self.run(*args)))
+
+
+class LoraPoolApps:
+    """The deployed LoRA pools, for tests of when the frontend deploys and stops them."""
+
+    def __init__(self, registry: InMemoryKeyValueStore, *running: LoraPoolSpec) -> None:
+        self.registry = registry
+        self.running = {spec.app_name for spec in running}
+        self.events: list[str] = []
+        self.on_stop: Callable[[LoraPoolSpec], None] = lambda spec: None
+
+    def deploy(self, spec: LoraPoolSpec) -> str:
+        if spec.app_name not in self.running:
+            self.running.add(spec.app_name)
+            self.events.append(f"deploy:{spec.app_name}")
+        return f"https://{spec.app_name}"
+
+    def stop(self, spec: LoraPoolSpec) -> None:
+        self.on_stop(spec)
+        self.running.remove(spec.app_name)
+        self.events.append(f"stop:{spec.app_name}")
+
+    async def gateway(self, spec: LoraPoolSpec) -> str:
+        if spec.app_name not in self.running:
+            raise modal.exception.NotFoundError(spec.app_name)
+        return f"https://{spec.app_name}"
+
+
+@pytest.fixture
+def lora_apps(monkeypatch: pytest.MonkeyPatch) -> LoraPoolApps:
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    registry = InMemoryKeyValueStore()
+    apps = LoraPoolApps(registry, LoraPoolSpec(LORA_DEFINITION))
+    monkeypatch.setattr(modal_app, "shared_kv", lambda: RoutedTestStore(registry))
+    monkeypatch.setattr(modal_app, "ensure_lora_pool_app", apps.deploy)
+    monkeypatch.setattr(modal_app, "stop_lora_pool", apps.stop)
+    monkeypatch.setattr(modal_app, "lora_pool_gateway", apps.gateway)
+    monkeypatch.setattr(modal_app, "start_run", lambda pool: {"start_id": "new"})
+    monkeypatch.setattr(
+        modal_app, "ensure_lora_pool", SerialEnsure(modal_app.ensure_lora_pool)
+    )
+    return apps
 
 
 def weights_ready(monkeypatch, *definitions):
@@ -1244,13 +1304,13 @@ def test_cleanup_redeploys_pool_touched_while_stopping(monkeypatch) -> None:
     assert events == [f"stop:{spec.app_name}", f"deploy:{spec.app_name}"]
 
 
-def test_cleanup_stops_superseded_lora_pool(monkeypatch) -> None:
+def test_cleanup_stops_superseded_lora_pool(lora_apps: LoraPoolApps) -> None:
     modal_app = importlib.import_module("spindle.providers.modal.app")
-    registry = InMemoryKeyValueStore()
+    registry = lora_apps.registry
     current = LoraPoolSpec(LORA_DEFINITION)
     superseded = LoraPoolSpec(LORA_DEFINITION, stitch=False)
     in_use = LoraPoolSpec("other-lora")
-    stopped = []
+    lora_apps.running.update(spec.app_name for spec in (superseded, in_use))
 
     model = ModelRecord(
         model_id="model-a",
@@ -1261,13 +1321,6 @@ def test_cleanup_stops_superseded_lora_pool(monkeypatch) -> None:
         created_at=1.0,
     )
 
-    monkeypatch.setattr(modal_app, "shared_kv", lambda: RoutedTestStore(registry))
-    monkeypatch.setattr(
-        modal_app,
-        "stop_lora_pool",
-        lambda spec: stopped.append(spec.app_name),
-    )
-
     async def run() -> tuple[str, ...]:
         await registry.put(model_key(model.model_id), model.model_dump(mode="json"))
         await registry.put(f"lora_pool:{current.app_name}", current.as_dict())
@@ -1276,10 +1329,12 @@ def test_cleanup_stops_superseded_lora_pool(monkeypatch) -> None:
         await registry.put(
             f"lora_pool_touch:{in_use.app_name}", {"touched_at": time.time()}
         )
-        return await modal_app._cleanup_lora_pools()
+        idle = await modal_app._cleanup_lora_pools()
+        await asyncio.gather(*modal_app.ensure_lora_pool.calls)
+        return idle
 
     assert asyncio.run(run()) == (superseded.app_name,)
-    assert stopped == [superseded.app_name]
+    assert lora_apps.events == [f"stop:{superseded.app_name}"]
     assert asyncio.run(registry.get(f"lora_pool:{current.app_name}")) is not None
     assert asyncio.run(registry.get(f"lora_pool:{in_use.app_name}")) is not None
     assert asyncio.run(registry.get(f"lora_pool:{superseded.app_name}")) is None
@@ -1699,32 +1754,104 @@ def test_lora_readiness_cache_is_per_definition(monkeypatch):
     assert [spec.definition_id for spec in lookups] == [LORA_DEFINITION, "other-lora"]
 
 
-def test_lora_cleanup_continues_after_failure_and_retries(monkeypatch, caplog):
+def test_lora_cleanup_continues_after_failure_and_retries(
+    lora_apps: LoraPoolApps,
+) -> None:
     modal_app = importlib.import_module("spindle.providers.modal.app")
-    registry = InMemoryKeyValueStore()
-    specs = [LoraPoolSpec("failed-lora"), LoraPoolSpec("healthy-lora")]
-    fail = True
+    registry = lora_apps.registry
+    failed, healthy = LoraPoolSpec("failed-lora"), LoraPoolSpec("healthy-lora")
+    lora_apps.running = {failed.app_name, healthy.app_name}
 
-    def stop(spec):
-        if spec.definition_id == "failed-lora" and fail:
+    def fail(spec: LoraPoolSpec) -> None:
+        if spec == failed:
             raise RuntimeError("stop unavailable")
 
-    monkeypatch.setattr(modal_app, "shared_kv", lambda: RoutedTestStore(registry))
-    monkeypatch.setattr(modal_app, "stop_lora_pool", stop)
+    async def clean() -> list[str | BaseException | None]:
+        modal_app.ensure_lora_pool.calls.clear()
+        await modal_app._cleanup_lora_pools()
+        return await asyncio.gather(
+            *modal_app.ensure_lora_pool.calls, return_exceptions=True
+        )
 
-    async def run():
-        nonlocal fail
-        for spec in specs:
+    async def run() -> None:
+        for spec in (failed, healthy):
             await registry.put(f"lora_pool:{spec.app_name}", spec.as_dict())
-        assert await modal_app._cleanup_lora_pools() == (specs[1].app_name,)
-        assert await registry.get(f"lora_pool:{specs[0].app_name}") is not None
-        assert await registry.get(f"lora_pool:{specs[1].app_name}") is None
-        fail = False
-        assert await modal_app._cleanup_lora_pools() == (specs[0].app_name,)
+        lora_apps.on_stop = fail
+        [error, _] = await clean()
+        assert str(error) == "stop unavailable"
+        assert [key for key, _ in await registry.list_items("lora_pool:")] == [
+            f"lora_pool:{failed.app_name}"
+        ]
+        lora_apps.on_stop = lambda spec: None
+        await clean()
         assert not await registry.list_items("lora_pool:")
 
     asyncio.run(run())
-    assert "stop unavailable" in caplog.text
+    assert lora_apps.events == [f"stop:{healthy.app_name}", f"stop:{failed.app_name}"]
+
+
+def test_a_sample_during_an_idle_stop_gets_a_new_pool(lora_apps: LoraPoolApps) -> None:
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    registry = lora_apps.registry
+    spec = LoraPoolSpec(LORA_DEFINITION)
+    record_key = f"lora_pool:{spec.app_name}"
+
+    async def run() -> None:
+        loop = asyncio.get_running_loop()
+        samples = []
+
+        def sample_arrives(stopping: LoraPoolSpec) -> None:
+            async def start() -> None:
+                samples.append(asyncio.create_task(modal_app._ready_lora_pool(spec)))
+                while await registry.get(f"lora_pool_touch:{spec.app_name}") is None:
+                    await asyncio.sleep(0)
+
+            asyncio.run_coroutine_threadsafe(start(), loop).result(timeout=5)
+
+        lora_apps.on_stop = sample_arrives
+        await registry.put(record_key, {**spec.as_dict(), "start_id": "old"})
+        await modal_app._cleanup_lora_pools()
+        await asyncio.gather(*modal_app.ensure_lora_pool.calls)
+        assert await samples[0] == f"https://{spec.app_name}"
+        assert (await registry.get(record_key))["start_id"] == "new"
+
+    asyncio.run(run())
+    assert lora_apps.events == [f"stop:{spec.app_name}", f"deploy:{spec.app_name}"]
+
+
+@pytest.mark.parametrize(
+    "change", ["replaced", "touched", "touched at the last moment"]
+)
+def test_an_idle_stop_leaves_a_pool_that_came_back_into_use(
+    lora_apps: LoraPoolApps, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    registry = lora_apps.registry
+    spec = LoraPoolSpec(LORA_DEFINITION)
+    idle = {**spec.as_dict(), "start_id": "old"}
+    expected = {**idle, "start_id": "new"} if change == "replaced" else idle
+    record_key = f"lora_pool:{spec.app_name}"
+
+    async def touch() -> None:
+        await registry.put(
+            f"lora_pool_touch:{spec.app_name}", {"touched_at": time.time()}
+        )
+
+    async def delete(key: str) -> None:
+        await InMemoryKeyValueStore.delete(registry, key)
+        await touch()
+
+    async def run() -> None:
+        await registry.put(record_key, expected)
+        if change == "touched":
+            await touch()
+        elif change == "touched at the last moment":
+            monkeypatch.setattr(registry, "delete", delete)
+        await modal_app.ensure_lora_pool.run(spec.as_dict(), idle)
+        assert await registry.get(record_key) == expected
+
+    asyncio.run(run())
+    assert lora_apps.events == []
 
 
 def test_startup_failure_expires_so_transient_errors_do_not_disable_training(
