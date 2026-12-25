@@ -1,4 +1,4 @@
-"""SGLang stability capture for rollouts and legacy sidecar requests."""
+"""SGLang stability capture for rollouts."""
 
 from collections.abc import Generator
 from contextlib import contextmanager

@@ -1,4 +1,3 @@
-import asyncio
 import json
 
 import pytest
@@ -110,16 +109,3 @@ def test_resolve_rejects_corrupted_snapshot(tmp_path):
 
     with pytest.raises(FileNotFoundError):
         board.resolve(ref)
-
-
-def test_refresh_retries_transient_open_files(tmp_path):
-    attempts = 0
-
-    def refresh():
-        nonlocal attempts
-        attempts += 1
-        if attempts < 3:
-            raise RuntimeError("there are open files preventing the operation")
-
-    asyncio.run(SnapshotBulletin(tmp_path, refresh=refresh).refresh())
-    assert attempts == 3

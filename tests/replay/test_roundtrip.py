@@ -15,8 +15,7 @@ from spindle.backends.miles_runtime.data import _datum_row, pad_slot_rows
 from spindle.backends.miles_runtime.replay_data import add_replay_to_train_data
 from spindle.engine.ingress import decode_forward_backward
 from spindle.engine.operations import serialize_operation_payload
-from spindle.inference.bulletin import SnapshotBulletin
-from spindle.inference.lora_sidecar import create_app as create_sidecar_app
+from spindle.inference.lora_server import create_app
 from spindle.inference.sampling import sample_task
 from spindle.stability import (
     CapturePlan,
@@ -57,7 +56,7 @@ def _provenance_datum(seq_id: str) -> types.Datum:
 
 
 @pytest.mark.parametrize("encoding", ["json", "protobuf"])
-def test_sampler_sidecar_to_miles_training_roundtrip(tmp_path, encoding):
+def test_sampler_server_to_miles_training_roundtrip(tmp_path, encoding):
     sent = []
     store = InMemoryCaptureStore()
 
@@ -65,17 +64,16 @@ def test_sampler_sidecar_to_miles_training_roundtrip(tmp_path, encoding):
         sent.append(json.loads(req.content))
         return httpx.Response(200, json={"meta_info": captured()})
 
-    sidecar = create_sidecar_app(
-        SnapshotBulletin(tmp_path / "bulletin"),
-        "http://sglang",
+    server = create_app(
+        tmp_path / "bulletin",
         transport=httpx.MockTransport(sglang),
     )
 
     async def sample_and_assemble():
         async with (
-            sidecar.router.lifespan_context(sidecar),
+            server.router.lifespan_context(server),
             httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=sidecar), base_url="http://sidecar"
+                transport=httpx.ASGITransport(app=server), base_url="http://sampler"
             ) as client,
         ):
             result = await sample_task(
@@ -99,7 +97,7 @@ def test_sampler_sidecar_to_miles_training_roundtrip(tmp_path, encoding):
                         "num_samples": 2,
                     },
                 },
-                "http://sidecar",
+                "http://sampler",
                 client=client,
                 capture_store=store,
                 capture_num_layers=2,
@@ -311,17 +309,16 @@ def test_sampling_probabilities_roundtrip(tmp_path: Path, unfiltered: bool) -> N
             200, json={"meta_info": meta, "text": "", "output_ids": [5, 6]}
         )
 
-    sidecar = create_sidecar_app(
-        SnapshotBulletin(tmp_path / "bulletin"),
-        "http://sglang",
+    server = create_app(
+        tmp_path / "bulletin",
         transport=httpx.MockTransport(sglang),
     )
 
     async def run() -> types.ForwardBackwardInput:
         async with (
-            sidecar.router.lifespan_context(sidecar),
+            server.router.lifespan_context(server),
             httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=sidecar), base_url="http://sidecar"
+                transport=httpx.ASGITransport(app=server), base_url="http://sampler"
             ) as client,
         ):
             await sample_task(
@@ -348,7 +345,7 @@ def test_sampling_probabilities_roundtrip(tmp_path: Path, unfiltered: bool) -> N
                         "num_samples": 1,
                     },
                 },
-                "http://sidecar",
+                "http://sampler",
                 client=client,
                 capture_store=store,
             )

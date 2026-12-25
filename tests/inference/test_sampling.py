@@ -11,6 +11,7 @@ import pytest
 from spindle.errors import RequestRejected
 from spindle.inference import sampling
 from spindle.inference.sampling import sample_task
+from spindle.inference.version_headers import ADAPTER_MISSING_HEADER
 from spindle.stability import InMemoryCaptureStore
 
 
@@ -708,6 +709,35 @@ def test_sampling_backs_off_version_conflicts() -> None:
     assert result["sequences"][0]["tokens"] == [5]
 
 
+def missing_adapter() -> httpx.Response:
+    return httpx.Response(409, headers={ADAPTER_MISSING_HEADER: "1"})
+
+
+@pytest.mark.parametrize("latest", [False, True])
+def test_sampling_stages_a_missing_adapter_before_backing_off(latest: bool) -> None:
+    replies = iter((missing_adapter(), missing_adapter(), response(7)))
+    staged = []
+
+    async def stage(identity: str) -> None:
+        staged.append((identity, sleep.await_count))
+
+    sleep = AsyncMock()
+    with patch("spindle.inference.sampling.asyncio.sleep", sleep):
+        result = asyncio.run(
+            sample_task(
+                task(latest=latest),
+                "http://rollout",
+                transport=httpx.MockTransport(lambda _: next(replies)),
+                on_missing_adapter=stage,
+            )
+        )
+
+    # The second reply may come from a replica that is still starting.
+    assert staged == [("model-a/weight_v000007", 0)] * 2
+    sleep.assert_awaited_once()
+    assert result["sequences"][0]["tokens"] == [5]
+
+
 def test_sampling_reroutes_immediate_overload_response() -> None:
     sessions = []
 
@@ -1045,6 +1075,17 @@ def test_openai_request_pins_the_checkpoint_and_retries_until_it_loads() -> None
     assert sent[1]["max_tokens"] == 12
     assert sent[1]["weight_run_id"] == "model-a"
     assert sent[1]["weight_version"] == {"min_version": None, "exact_version": 7}
+
+
+def test_openai_request_stages_a_missing_adapter() -> None:
+    replies = iter((missing_adapter(), httpx.Response(200, json={"model": "default"})))
+    stage = AsyncMock()
+    body = {"model": "tinker://run", "prompt": [1], "max_tokens": 1}
+    chunks, _ = openai_run(
+        "completions", body, lambda _: next(replies), on_missing_adapter=stage
+    )
+    assert chunks[0]["status"] == 200
+    stage.assert_awaited_once_with("model-a/weight_v000007")
 
 
 INLINE_IMAGE = {

@@ -52,6 +52,7 @@ KEY_STORES = {
     "model_assets_ready": "engines",
     "model_assets_call": "engines",
     "lora_pool": "engines",
+    "lora_pool_touch": "engines",
     "sampler_warm": "engines",
     "deployment_failure": "engines",
     "app_deploy": "engines",

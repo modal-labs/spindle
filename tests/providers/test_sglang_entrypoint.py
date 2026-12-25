@@ -34,14 +34,9 @@ def _run_entrypoint(
     runpy.run_module("spindle.inference.sglang", run_name="__main__")
 
 
-@pytest.mark.parametrize("admin_key", [None, "internal-test-key"])
 def test_sglang_constructor_receives_recorded_settings(
-    monkeypatch: pytest.MonkeyPatch, admin_key: str | None
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    if admin_key:
-        monkeypatch.setenv("SPINDLE_SGLANG_ADMIN_KEY", admin_key)
-    else:
-        monkeypatch.delenv("SPINDLE_SGLANG_ADMIN_KEY", raising=False)
     row = DeploymentConfig.create(load(config_path("qwen35-9b-lora-16k")))
     calls = []
 
@@ -58,7 +53,6 @@ def test_sglang_constructor_receives_recorded_settings(
             "host": "127.0.0.1",
             "port": 8001,
             **row.inference_settings,
-            **({"admin_api_key": admin_key} if admin_key else {}),
         },
         "run",
         "stop",
@@ -78,7 +72,6 @@ def test_sglang_constructor_receives_recorded_settings(
 def test_only_a_configured_expert_backend_is_marked_as_chosen(
     monkeypatch: pytest.MonkeyPatch, name: str, has_marker: bool, marked: bool
 ) -> None:
-    monkeypatch.delenv("SPINDLE_SGLANG_ADMIN_KEY", raising=False)
     row = DeploymentConfig.create(load(config_path(name)))
     calls = []
 

@@ -1,119 +1,31 @@
 import asyncio
 import base64
 import json
-from collections.abc import AsyncIterator
+import shutil
+from collections.abc import AsyncIterator, MutableMapping
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
 import pytest
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 from starlette.requests import ClientDisconnect
 
 from spindle.inference.bulletin import SnapshotBulletin
-from spindle.inference.lora_sidecar import (
-    ACCEPT_VERSION_HEADERS_HEADER,
-    MAX_INLINE_STAMP_BYTES,
-    create_app,
-)
+from spindle.inference.lora_server import LoraMiddleware, create_app
 from spindle.inference.sampling import sample_task
-from spindle.stability import SGLANG_CAPTURE_META_KEYS, InMemoryCaptureStore
+from spindle.inference.version_headers import (
+    ACCEPT_VERSION_HEADERS_HEADER,
+    ADAPTER_MISSING_HEADER,
+    WEIGHT_VERSION_END_HEADER,
+    WEIGHT_VERSION_START_HEADER,
+)
+from spindle.stability import InMemoryCaptureStore
 from spindle.weight_sync.types import VersionRef
 
 
-def test_generation_concurrency_does_not_block_health_or_metrics(tmp_path):
-    async def scenario():
-        arrived = 0
-        all_arrived = asyncio.Event()
-        release = asyncio.Event()
-
-        async def upstream(reader, writer):
-            nonlocal arrived
-            headers = await reader.readuntil(b"\r\n\r\n")
-            for header in headers.split(b"\r\n")[1:]:
-                if header.lower().startswith(b"content-length:"):
-                    await reader.readexactly(int(header.split(b":", 1)[1]))
-            if headers.startswith(b"POST /generate "):
-                arrived += 1
-                if arrived == 128:
-                    all_arrived.set()
-                await release.wait()
-            writer.write(
-                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-                b"Content-Length: 2\r\nConnection: close\r\n\r\n{}"
-            )
-            await writer.drain()
-            writer.close()
-            await writer.wait_closed()
-
-        server = await asyncio.start_server(upstream, "127.0.0.1", 0)
-        port = server.sockets[0].getsockname()[1]
-        app = create_app(
-            SnapshotBulletin(tmp_path / "bulletin"), f"http://127.0.0.1:{port}"
-        )
-        async with (
-            server,
-            app.router.lifespan_context(app),
-            httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
-            ) as client,
-        ):
-            requests = [
-                asyncio.create_task(client.post("/generate", json={"input_ids": [1]}))
-                for _ in range(128)
-            ]
-            try:
-                await asyncio.wait_for(all_arrived.wait(), 5)
-                health = await asyncio.wait_for(client.get("/health"), 2)
-                assert health.status_code == 200
-                metrics = await asyncio.wait_for(client.get("/metrics"), 2)
-                assert metrics.status_code == 200
-            finally:
-                release.set()
-                responses = await asyncio.wait_for(asyncio.gather(*requests), 5)
-                assert all(response.status_code == 200 for response in responses)
-
-    asyncio.run(scenario())
-
-
-@pytest.mark.parametrize("status", [200, 503])
-def test_metrics_preserves_prometheus_response_without_an_adapter(tmp_path, status):
-    body = b"# TYPE sglang:num_running_reqs gauge\nsglang:num_running_reqs 3\n"
-    content_type = "text/plain; version=0.0.4; charset=utf-8"
-
-    def upstream(request):
-        assert request.method == "GET"
-        assert request.url.path == "/metrics"
-        return httpx.Response(
-            status, content=body, headers={"content-type": content_type}
-        )
-
-    app = create_app(
-        SnapshotBulletin(tmp_path / "bulletin"),
-        "http://sglang",
-        transport=httpx.MockTransport(upstream),
-    )
-    with TestClient(app) as client:
-        response = client.get("/metrics")
-
-    assert response.status_code == status
-    assert response.content == body
-    assert response.headers["content-type"] == content_type
-
-
-def test_metrics_returns_service_unavailable_when_engine_times_out(tmp_path):
-    def upstream(request):
-        raise httpx.ReadTimeout("engine unavailable", request=request)
-
-    app = create_app(
-        SnapshotBulletin(tmp_path / "bulletin"),
-        "http://sglang",
-        transport=httpx.MockTransport(upstream),
-    )
-    with TestClient(app) as client:
-        assert client.get("/metrics").status_code == 503
-
-
-def _publish(tmp_path, version):
+def _publish(tmp_path: Path, version: int) -> Path:
     source = tmp_path / f"source-{version}"
     source.mkdir()
     (source / "adapter_model.safetensors").write_bytes(f"v{version}".encode())
@@ -121,27 +33,23 @@ def _publish(tmp_path, version):
         json.dumps({"r": 8}),
         encoding="utf-8",
     )
-    bulletin = SnapshotBulletin(tmp_path / "bulletin")
-    bulletin.publish(VersionRef("model-a", version), source)
-    return bulletin
+    adapters = tmp_path / "bulletin"
+    SnapshotBulletin(adapters).publish(VersionRef("model-a", version), source)
+    return adapters
 
 
-@pytest.mark.parametrize("admin_key", [None, "internal-test-key"])
-def test_sidecar_resolves_exact_adapter_and_stamps_response(
-    tmp_path, admin_key
+def test_server_resolves_exact_adapter_and_stamps_response(
+    tmp_path: Path,
 ) -> None:
-    bulletin = _publish(tmp_path, 3)
+    adapters = _publish(tmp_path, 3)
     adapter = VersionRef("model-a", 3)
 
-    def upstream(request):
-        assert request.headers.get("authorization") == (
-            f"Bearer {admin_key}" if admin_key else None
-        )
+    def upstream(request: httpx.Request) -> httpx.Response:
         payload = json.loads(request.content)
         if request.url.path == "/load_lora_adapter":
             assert payload == {
                 "lora_name": adapter.identity,
-                "lora_path": str(bulletin.resolve(adapter)),
+                "lora_path": str(adapters / adapter.identity),
                 "pinned": False,
             }
             return httpx.Response(200, json={"success": True})
@@ -153,10 +61,8 @@ def test_sidecar_resolves_exact_adapter_and_stamps_response(
         return httpx.Response(200, json={"meta_info": {}, "text": "ok"})
 
     app = create_app(
-        bulletin,
-        "http://sglang",
+        adapters,
         transport=httpx.MockTransport(upstream),
-        upstream_admin_key=admin_key,
     )
     with TestClient(app) as client:
         response = client.post(
@@ -175,22 +81,21 @@ def test_sidecar_resolves_exact_adapter_and_stamps_response(
     }
 
 
-def test_sidecar_uses_latest_adapter_satisfying_minimum(tmp_path) -> None:
-    bulletin = _publish(tmp_path, 4)
+def test_server_uses_latest_adapter_satisfying_minimum(tmp_path: Path) -> None:
+    adapters = _publish(tmp_path, 4)
     adapter = VersionRef("model-a", 4)
 
-    def upstream(request):
+    def upstream(request: httpx.Request) -> httpx.Response:
         payload = json.loads(request.content)
         if request.url.path == "/load_lora_adapter":
             assert payload["lora_name"] == adapter.identity
-            assert payload["lora_path"] == str(bulletin.resolve(adapter))
+            assert payload["lora_path"] == str(adapters / adapter.identity)
             return httpx.Response(200, json={"success": True})
         assert payload["lora_path"] == adapter.identity
         return httpx.Response(200, json={"meta_info": {}})
 
     app = create_app(
-        bulletin,
-        "http://sglang",
+        adapters,
         transport=httpx.MockTransport(upstream),
     )
     with TestClient(app) as client:
@@ -207,17 +112,18 @@ def test_sidecar_uses_latest_adapter_satisfying_minimum(tmp_path) -> None:
     assert response.json()["meta_info"]["weight_version_start"] == 4
 
 
-def test_sidecar_returns_retryable_conflict_when_adapter_is_missing(tmp_path) -> None:
+def test_server_returns_retryable_conflict_when_adapter_is_missing(
+    tmp_path: Path,
+) -> None:
     called = False
 
-    def upstream(_request):
+    def upstream(_request: httpx.Request) -> httpx.Response:
         nonlocal called
         called = True
         return httpx.Response(200, json={})
 
     app = create_app(
-        SnapshotBulletin(tmp_path / "bulletin"),
-        "http://sglang",
+        tmp_path / "bulletin",
         transport=httpx.MockTransport(upstream),
     )
     with TestClient(app) as client:
@@ -231,18 +137,18 @@ def test_sidecar_returns_retryable_conflict_when_adapter_is_missing(tmp_path) ->
         )
 
     assert response.status_code == 409
+    assert response.headers[ADAPTER_MISSING_HEADER] == "1"
     assert not called
 
 
-def test_sidecar_passes_base_model_requests_without_lora(tmp_path) -> None:
-    def upstream(request):
+def test_server_passes_base_model_requests_without_lora(tmp_path: Path) -> None:
+    def upstream(request: httpx.Request) -> httpx.Response:
         payload = json.loads(request.content)
         assert "lora_path" not in payload
         return httpx.Response(200, json={"meta_info": {}})
 
     app = create_app(
-        SnapshotBulletin(tmp_path / "bulletin"),
-        "http://sglang",
+        tmp_path / "bulletin",
         transport=httpx.MockTransport(upstream),
     )
     with TestClient(app) as client:
@@ -252,11 +158,11 @@ def test_sidecar_passes_base_model_requests_without_lora(tmp_path) -> None:
     assert response.json()["meta_info"] == {}
 
 
-def test_sidecar_registers_each_adapter_once(tmp_path) -> None:
-    bulletin = _publish(tmp_path, 5)
+def test_server_registers_each_adapter_once(tmp_path: Path) -> None:
+    adapters = _publish(tmp_path, 5)
     loads = 0
 
-    def upstream(request):
+    def upstream(request: httpx.Request) -> httpx.Response:
         nonlocal loads
         if request.url.path == "/load_lora_adapter":
             loads += 1
@@ -264,8 +170,7 @@ def test_sidecar_registers_each_adapter_once(tmp_path) -> None:
         return httpx.Response(200, json={"meta_info": {}})
 
     app = create_app(
-        bulletin,
-        "http://sglang",
+        adapters,
         transport=httpx.MockTransport(upstream),
     )
     payload = {
@@ -280,18 +185,17 @@ def test_sidecar_registers_each_adapter_once(tmp_path) -> None:
     assert loads == 1
 
 
-def test_sidecar_propagates_adapter_registration_failure(tmp_path) -> None:
-    bulletin = _publish(tmp_path, 6)
+def test_server_propagates_adapter_registration_failure(tmp_path: Path) -> None:
+    adapters = _publish(tmp_path, 6)
 
-    def upstream(request):
+    def upstream(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/models":
             return httpx.Response(200, json={"data": []})
         assert request.url.path == "/load_lora_adapter"
         return httpx.Response(400, json={"success": False, "error": "invalid adapter"})
 
     app = create_app(
-        bulletin,
-        "http://sglang",
+        adapters,
         transport=httpx.MockTransport(upstream),
     )
     with TestClient(app) as client:
@@ -308,16 +212,16 @@ def test_sidecar_propagates_adapter_registration_failure(tmp_path) -> None:
     assert response.json()["error"] == "invalid adapter"
 
 
-def test_lost_load_acknowledgement_recovers_on_retry(tmp_path):
-    bulletin = _publish(tmp_path, 6)
+def test_lost_load_acknowledgement_recovers_on_retry(tmp_path: Path) -> None:
+    adapters = _publish(tmp_path, 6)
     ref = VersionRef("model-a", 6)
-    path = str(bulletin.resolve(ref))
+    path = str(adapters / ref.identity)
 
-    async def scenario():
+    async def scenario() -> None:
         loads = 0
         registered = False
 
-        async def upstream(request):
+        async def upstream(request: httpx.Request) -> httpx.Response:
             nonlocal loads, registered
             if request.url.path == "/load_lora_adapter":
                 loads += 1
@@ -336,13 +240,11 @@ def test_lost_load_acknowledgement_recovers_on_retry(tmp_path):
             assert json.loads(request.content)["lora_path"] == ref.identity
             return httpx.Response(200, json={"output_ids": [42], "meta_info": {}})
 
-        app = create_app(
-            bulletin, "http://sglang", transport=httpx.MockTransport(upstream)
-        )
+        app = create_app(adapters, transport=httpx.MockTransport(upstream))
         async with (
             app.router.lifespan_context(app),
             httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
+                transport=httpx.ASGITransport(app=app), base_url="http://sampler"
             ) as client,
         ):
             payload = {
@@ -368,13 +270,13 @@ def test_lost_load_acknowledgement_recovers_on_retry(tmp_path):
     ["absent", "wrong-path", "unavailable"],
 )
 def test_load_error_is_not_hidden_without_registry_confirmation(
-    tmp_path, registry_state
-):
-    bulletin = _publish(tmp_path, 6)
+    tmp_path: Path, registry_state: str
+) -> None:
+    adapters = _publish(tmp_path, 6)
     ref = VersionRef("model-a", 6)
     error = {"success": False, "error_message": "already loaded"}
 
-    def upstream(request):
+    def upstream(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/load_lora_adapter":
             return httpx.Response(400, json=error)
         assert request.url.path == "/v1/models", "generation must not be attempted"
@@ -386,7 +288,7 @@ def test_load_error_is_not_hidden_without_registry_confirmation(
         }
         return httpx.Response(200, json={"data": models[registry_state]})
 
-    app = create_app(bulletin, "http://sglang", transport=httpx.MockTransport(upstream))
+    app = create_app(adapters, transport=httpx.MockTransport(upstream))
     with TestClient(app) as client:
         response = client.post(
             "/generate",
@@ -414,7 +316,7 @@ def test_load_error_is_not_hidden_without_registry_confirmation(
 def test_evicted_adapter_retries_the_saved_version(
     tmp_path: Path, route: str, stream: bool
 ) -> None:
-    bulletin = _publish(tmp_path, 3)
+    adapters = _publish(tmp_path, 3)
     name = VersionRef("model-a", 3).identity
     state = "absent"
     message = f"Failed to implicitly load LoRA adapter {name}: missing weights"
@@ -451,7 +353,7 @@ def test_evicted_adapter_retries_the_saved_version(
             return events({"text": "saved"})
         return httpx.Response(200, json={"text": "saved"})
 
-    app = create_app(bulletin, "http://sglang", transport=httpx.MockTransport(upstream))
+    app = create_app(adapters, transport=httpx.MockTransport(upstream))
     payload = {"weight_run_id": "model-a", "weight_version": {"exact_version": 3}}
     with TestClient(app) as client:
         assert client.post("/generate", json=payload).status_code == 200
@@ -493,9 +395,7 @@ def test_unrelated_rejections_pass_through(
         assert request.url.path == "/generate"
         return httpx.Response(400, json=error)
 
-    app = create_app(
-        _publish(tmp_path, 3), "http://sglang", transport=httpx.MockTransport(upstream)
-    )
+    app = create_app(_publish(tmp_path, 3), transport=httpx.MockTransport(upstream))
     payload = {"weight_run_id": "model-a"} if managed else {}
     with TestClient(app) as client:
         result = client.post("/generate", json=payload)
@@ -561,13 +461,12 @@ def test_late_failure_cannot_discard_a_repaired_adapter(
     async def scenario() -> None:
         app = create_app(
             _publish(tmp_path, 3),
-            "http://sglang",
             transport=httpx.MockTransport(upstream),
         )
         async with (
             app.router.lifespan_context(app),
             httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
+                transport=httpx.ASGITransport(app=app), base_url="http://sampler"
             ) as client,
             asyncio.timeout(5),
         ):
@@ -602,216 +501,17 @@ def test_late_failure_cannot_discard_a_repaired_adapter(
     asyncio.run(scenario())
 
 
-def test_volume_refresh_cannot_overlap_adapter_loading(tmp_path) -> None:
-    bulletin = _publish(tmp_path, 7)
+def test_cancelled_waiter_does_not_cancel_shared_adapter_registration(
+    tmp_path: Path,
+) -> None:
+    adapters = _publish(tmp_path, 15)
 
-    async def scenario():
-        loading = asyncio.Event()
-        release = asyncio.Event()
-        refreshes = []
-
-        async def refresh():
-            assert not loading.is_set(), "volume refreshed during SGLang file reads"
-            refreshes.append(True)
-
-        bulletin._refresh = refresh
-
-        async def upstream(request):
-            if request.url.path == "/load_lora_adapter":
-                loading.set()
-                await release.wait()
-                loading.clear()
-            return httpx.Response(200, json={"meta_info": {}})
-
-        app = create_app(
-            bulletin, "http://sglang", transport=httpx.MockTransport(upstream)
-        )
-        payload = {
-            "input_ids": [1],
-            "weight_run_id": "model-a",
-            "weight_version": {"exact_version": 7},
-        }
-        async with (
-            app.router.lifespan_context(app),
-            httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
-            ) as client,
-        ):
-            first = asyncio.create_task(client.post("/generate", json=payload))
-            await asyncio.wait_for(loading.wait(), 2)
-            second = asyncio.create_task(
-                client.post(
-                    "/generate",
-                    json={
-                        **payload,
-                        "weight_version": {"min_version": 7},
-                    },
-                )
-            )
-            await asyncio.sleep(0.05)
-            assert len(refreshes) == 0
-            release.set()
-            results = await asyncio.wait_for(asyncio.gather(first, second), 2)
-            assert all(result.status_code == 200 for result in results)
-            assert len(refreshes) == 1
-
-    asyncio.run(scenario())
-
-
-def test_loaded_exact_version_bypasses_refresh_and_registration_lock(tmp_path) -> None:
-    bulletin = _publish(tmp_path, 8)
-
-    async def scenario():
-        refreshes = []
-        loads = []
-
-        async def refresh():
-            refreshes.append(True)
-
-        bulletin._refresh = refresh
-
-        def upstream(request):
-            if request.url.path == "/load_lora_adapter":
-                loads.append(True)
-            return httpx.Response(200, json={"meta_info": {}})
-
-        app = create_app(
-            bulletin, "http://sglang", transport=httpx.MockTransport(upstream)
-        )
-        payload = {
-            "input_ids": [1],
-            "weight_run_id": "model-a",
-            "weight_version": {"exact_version": 8},
-        }
-        async with (
-            app.router.lifespan_context(app),
-            httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
-            ) as client,
-        ):
-            assert (await client.post("/generate", json=payload)).status_code == 200
-            async with app.state.adapter_lock:
-                response = await asyncio.wait_for(
-                    client.post("/generate", json=payload), 2
-                )
-            assert response.status_code == 200
-            assert response.json()["meta_info"]["weight_version_start"] == 8
-            assert len(refreshes) == 0
-            assert len(loads) == 1
-            payload["weight_version"] = {"min_version": 8}
-            assert (await client.post("/generate", json=payload)).status_code == 200
-            assert len(refreshes) == 1
-            assert len(loads) == 1
-
-    asyncio.run(scenario())
-
-
-def test_latest_validates_each_version_once_and_observes_publications(
-    tmp_path, monkeypatch
-):
-    bulletin = _publish(tmp_path, 8)
-    resolved = []
-    loaded = []
-    original = bulletin.resolve
-
-    def resolve(ref):
-        resolved.append(ref.version)
-        return original(ref)
-
-    monkeypatch.setattr(bulletin, "resolve", resolve)
-
-    def upstream(request):
-        if request.url.path == "/load_lora_adapter":
-            loaded.append(json.loads(request.content)["lora_name"])
-        return httpx.Response(200, json={"meta_info": {}})
-
-    app = create_app(bulletin, "http://sglang", transport=httpx.MockTransport(upstream))
-    payload = {
-        "input_ids": [1],
-        "weight_run_id": "model-a",
-        "weight_version": {"min_version": 8},
-    }
-    with TestClient(app) as client:
-        for _ in range(3):
-            response = client.post("/generate", json=payload)
-            assert response.status_code == 200
-            assert response.json()["meta_info"]["weight_version_start"] == 8
-        _publish(tmp_path, 9)
-        for _ in range(2):
-            response = client.post("/generate", json=payload)
-            assert response.json()["meta_info"]["weight_version_start"] == 9
-        payload["weight_version"] = {"min_version": 10}
-        assert client.post("/generate", json=payload).status_code == 409
-    assert resolved == [8, 9]
-    assert loaded == [VersionRef("model-a", v).identity for v in (8, 9)]
-
-
-def test_concurrent_latest_requests_share_one_refresh(tmp_path):
-    bulletin = _publish(tmp_path, 12)
-
-    async def scenario():
-        entered = asyncio.Event()
-        release = asyncio.Event()
-        refreshes = 0
-        loads = 0
-
-        async def refresh():
-            nonlocal refreshes
-            refreshes += 1
-            entered.set()
-            await release.wait()
-
-        bulletin._refresh = refresh
-
-        def upstream(request):
-            nonlocal loads
-            if request.url.path == "/load_lora_adapter":
-                loads += 1
-            return httpx.Response(200, json={"meta_info": {}})
-
-        app = create_app(
-            bulletin, "http://sglang", transport=httpx.MockTransport(upstream)
-        )
-        payload = {
-            "input_ids": [1],
-            "weight_run_id": "model-a",
-            "weight_version": {"min_version": 12},
-        }
-        async with (
-            app.router.lifespan_context(app),
-            httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
-            ) as client,
-        ):
-            requests = [
-                asyncio.create_task(client.post("/generate", json=payload))
-                for _ in range(8)
-            ]
-            await asyncio.wait_for(entered.wait(), 1)
-            await asyncio.sleep(0.01)
-            release.set()
-            responses = await asyncio.wait_for(asyncio.gather(*requests), 2)
-            assert all(r.status_code == 200 for r in responses)
-            assert refreshes == 1
-            assert loads == 1
-            # A later request still checks for a newer publication.
-            _publish(tmp_path, 13)
-            response = await client.post("/generate", json=payload)
-            assert response.json()["meta_info"]["weight_version_start"] == 13
-            assert refreshes == 2
-
-    asyncio.run(scenario())
-
-
-def test_cancelled_waiter_does_not_cancel_shared_adapter_registration(tmp_path):
-    bulletin = _publish(tmp_path, 15)
-
-    async def scenario():
+    async def scenario() -> None:
         entered = asyncio.Event()
         release = asyncio.Event()
         loads = 0
 
-        async def upstream(request):
+        async def upstream(request: httpx.Request) -> httpx.Response:
             nonlocal loads
             if request.url.path == "/load_lora_adapter":
                 loads += 1
@@ -819,9 +519,7 @@ def test_cancelled_waiter_does_not_cancel_shared_adapter_registration(tmp_path):
                 await release.wait()
             return httpx.Response(200, json={"meta_info": {}})
 
-        app = create_app(
-            bulletin, "http://sglang", transport=httpx.MockTransport(upstream)
-        )
+        app = create_app(adapters, transport=httpx.MockTransport(upstream))
         payload = {
             "input_ids": [1],
             "weight_run_id": "model-a",
@@ -830,7 +528,7 @@ def test_cancelled_waiter_does_not_cancel_shared_adapter_registration(tmp_path):
         async with (
             app.router.lifespan_context(app),
             httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
+                transport=httpx.ASGITransport(app=app), base_url="http://sampler"
             ) as client,
         ):
             first = asyncio.create_task(client.post("/generate", json=payload))
@@ -848,102 +546,13 @@ def test_cancelled_waiter_does_not_cancel_shared_adapter_registration(tmp_path):
             release.set()
             assert (await asyncio.wait_for(second, 1)).status_code == 200
             assert loads == 1
-            assert not app.state.adapter_resolutions
+            assert not app.state.adapter_loads
 
     asyncio.run(scenario())
 
 
-def test_shared_resolution_failure_is_retryable_and_minimums_are_distinct(tmp_path):
-    bulletin = _publish(tmp_path, 16)
-
-    async def scenario():
-        entered = asyncio.Event()
-        release = asyncio.Event()
-        calls = 0
-
-        async def refresh():
-            nonlocal calls
-            calls += 1
-            if calls == 1:
-                entered.set()
-                await release.wait()
-                raise RuntimeError("refresh failed")
-
-        bulletin._refresh = refresh
-        app = create_app(
-            bulletin,
-            "http://sglang",
-            transport=httpx.MockTransport(
-                lambda request: httpx.Response(200, json={"meta_info": {}})
-            ),
-        )
-        payload = {
-            "input_ids": [1],
-            "weight_run_id": "model-a",
-            "weight_version": {"min_version": 16},
-        }
-        async with (
-            app.router.lifespan_context(app),
-            httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
-            ) as client,
-        ):
-            first = asyncio.create_task(client.post("/generate", json=payload))
-            await asyncio.wait_for(entered.wait(), 1)
-            second = asyncio.create_task(client.post("/generate", json=payload))
-            await asyncio.sleep(0.01)
-            release.set()
-            results = await asyncio.gather(first, second, return_exceptions=True)
-            assert all(isinstance(r, RuntimeError) for r in results)
-            assert calls == 1
-            assert not app.state.adapter_resolutions
-            current, future = await asyncio.gather(
-                client.post("/generate", json=payload),
-                client.post(
-                    "/generate",
-                    json={**payload, "weight_version": {"min_version": 17}},
-                ),
-            )
-            assert current.status_code == 200
-            assert future.status_code == 409
-            assert calls == 3
-
-    asyncio.run(scenario())
-
-
-def test_exact_version_refreshes_only_when_snapshot_is_missing(tmp_path):
-    bulletin = SnapshotBulletin(tmp_path / "bulletin")
-    refreshes = []
-
-    def refresh():
-        refreshes.append(True)
-        _publish(tmp_path, 21)
-
-    bulletin._refresh = refresh
-    app = create_app(
-        bulletin,
-        "http://sglang",
-        transport=httpx.MockTransport(
-            lambda request: httpx.Response(200, json={"meta_info": {}})
-        ),
-    )
-    with TestClient(app) as client:
-        for _ in range(2):
-            response = client.post(
-                "/generate",
-                json={
-                    "input_ids": [1],
-                    "weight_run_id": "model-a",
-                    "weight_version": {"exact_version": 21},
-                },
-            )
-            assert response.status_code == 200
-            assert response.json()["meta_info"]["weight_version_start"] == 21
-    assert refreshes == [True]
-
-
-def test_openai_routes_resolve_the_adapter_and_stream_through(tmp_path) -> None:
-    bulletin = _publish(tmp_path, 3)
+def test_openai_routes_resolve_the_adapter_and_stream_through(tmp_path: Path) -> None:
+    adapters = _publish(tmp_path, 3)
     adapter = VersionRef("model-a", 3)
     forwarded = []
     late_error = json.dumps(
@@ -955,7 +564,7 @@ def test_openai_routes_resolve_the_adapter_and_stream_through(tmp_path) -> None:
     )
     stream = f'data: {{"choices": []}}\n\ndata: {late_error}\n\n'
 
-    def upstream(request):
+    def upstream(request: httpx.Request) -> httpx.Response:
         payload = json.loads(request.content)
         if request.url.path == "/load_lora_adapter":
             return httpx.Response(200, json={"success": True})
@@ -971,7 +580,7 @@ def test_openai_routes_resolve_the_adapter_and_stream_through(tmp_path) -> None:
             )
         return httpx.Response(200, json={"choices": [{"text": "ok"}]})
 
-    app = create_app(bulletin, "http://sglang", transport=httpx.MockTransport(upstream))
+    app = create_app(adapters, transport=httpx.MockTransport(upstream))
     request = {
         "model": "default",
         "weight_run_id": "model-a",
@@ -1002,15 +611,17 @@ def test_openai_routes_resolve_the_adapter_and_stream_through(tmp_path) -> None:
         assert "weight_version" not in payload
 
 
-def test_openai_stream_left_before_it_starts_aborts_the_generation(tmp_path) -> None:
-    async def scenario():
+def test_openai_stream_left_before_it_starts_aborts_the_generation(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
         aborted = []
 
-        async def events():
+        async def events() -> AsyncIterator[bytes]:
             yield b"data: {}\n\n"
             await asyncio.Event().wait()
 
-        def upstream(request):
+        def upstream(request: httpx.Request) -> httpx.Response:
             if request.url.path == "/abort_request":
                 aborted.append(json.loads(request.content)["rid"])
                 return httpx.Response(200, json={})
@@ -1019,19 +630,18 @@ def test_openai_stream_left_before_it_starts_aborts_the_generation(tmp_path) -> 
             )
 
         app = create_app(
-            SnapshotBulletin(tmp_path / "bulletin"),
-            "http://sglang",
+            tmp_path / "bulletin",
             transport=httpx.MockTransport(upstream),
         )
         body = json.dumps({"messages": [], "stream": True}).encode()
         messages = [{"type": "http.request", "body": body, "more_body": False}]
 
-        async def receive():
+        async def receive() -> dict:
             if messages:
                 return messages.pop()
             await asyncio.Event().wait()
 
-        async def send(message):
+        async def send(message: MutableMapping) -> None:
             if message["type"] == "http.response.start":
                 raise OSError("client disconnected")
 
@@ -1047,7 +657,7 @@ def test_openai_stream_left_before_it_starts_aborts_the_generation(tmp_path) -> 
             "root_path": "",
             "headers": [(b"content-type", b"application/json")],
             "client": ("client", 1),
-            "server": ("sidecar", 8000),
+            "server": ("sampler", 8000),
         }
         async with app.router.lifespan_context(app):
             with pytest.raises(ClientDisconnect):
@@ -1058,47 +668,26 @@ def test_openai_stream_left_before_it_starts_aborts_the_generation(tmp_path) -> 
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize(
-    "oversized, accept_headers, status",
-    [
-        (False, False, 200),
-        (False, True, 200),
-        (True, False, 200),
-        (True, True, 200),
-        (True, False, 500),
-        (True, True, 500),
-    ],
-)
-def test_sidecar_weight_version_at_inline_limit(
-    tmp_path, oversized, accept_headers, status
+@pytest.mark.parametrize("status", [200, 500])
+@pytest.mark.parametrize("accept_headers", [False, True])
+def test_only_workers_without_header_support_get_a_rewritten_body(
+    tmp_path: Path, accept_headers: bool, status: int
 ) -> None:
-    bulletin = _publish(tmp_path, 5)
-    size = MAX_INLINE_STAMP_BYTES + int(oversized)
-    raw_body = b'{ "meta_info": {} }'.ljust(size)
-    expect_passthrough = status != 200 or (oversized and accept_headers)
+    adapters = _publish(tmp_path, 5)
+    raw_body = b'{ "meta_info": {} }'
 
-    def upstream(request):
+    def upstream(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/load_lora_adapter":
             return httpx.Response(200, json={"success": True})
-        response = httpx.Response(
+        return httpx.Response(
             status, content=raw_body, headers={"content-type": "application/json"}
         )
-        if expect_passthrough:
-            response.json = lambda: pytest.fail(
-                "sidecar parsed a pass-through response"
-            )
-        return response
 
-    app = create_app(
-        bulletin,
-        "http://sglang",
-        transport=httpx.MockTransport(upstream),
-    )
-    headers = {ACCEPT_VERSION_HEADERS_HEADER: "1"} if accept_headers else {}
+    app = create_app(adapters, transport=httpx.MockTransport(upstream))
     with TestClient(app) as client:
         response = client.post(
             "/generate",
-            headers=headers,
+            headers={ACCEPT_VERSION_HEADERS_HEADER: "1"} if accept_headers else {},
             json={
                 "input_ids": [1],
                 "weight_run_id": "model-a",
@@ -1107,138 +696,132 @@ def test_sidecar_weight_version_at_inline_limit(
         )
 
     assert response.status_code == status
-    if status == 500:
-        assert response.content == raw_body
-        assert "x-spindle-weight-version-start" not in response.headers
-        assert "x-spindle-weight-version-end" not in response.headers
-        return
-    assert response.headers["x-spindle-weight-version-start"] == "5"
-    assert response.headers["x-spindle-weight-version-end"] == "5"
-    if expect_passthrough:
-        assert response.content == raw_body
-    else:
-        assert response.json()["meta_info"]["weight_version_start"] == 5
-        assert response.json()["meta_info"]["weight_version_end"] == 5
-
-
-@pytest.mark.parametrize("with_lora", [False, True])
-def test_legacy_worker_sidecar_capture(tmp_path: Path, with_lora: bool) -> None:
-    bulletin = _publish(tmp_path, 5)
-    store = InMemoryCaptureStore()
-
-    def upstream(request):
-        if request.url.path == "/load_lora_adapter":
-            return httpx.Response(200, json={"success": True})
-        return httpx.Response(
-            200,
-            json={
-                "meta_info": {
-                    "output_token_logprobs": [[-0.1, 42], [-0.2, 43]],
-                    "routed_experts": "AQIDBA==",
-                    "routed_experts_dtype": "uint8",
-                },
-                "text": "A" * MAX_INLINE_STAMP_BYTES,
-            },
-        )
-
-    app = create_app(
-        bulletin,
-        "http://sglang",
-        transport=httpx.MockTransport(upstream),
-        capture_store=store,
-        capture_num_layers=1,
-        capture_experts_per_token=2,
-    )
-    payload = {
-        "input_ids": [1],
-        "_spindle_capture": {
-            "session_id": "sess-1",
-            "sequence_id": "req-1:0",
-            "plan": {"routed_experts": True},
-            "temperature": 1.0,
-        },
+    stamps = {
+        name: response.headers.get(name)
+        for name in (WEIGHT_VERSION_START_HEADER, WEIGHT_VERSION_END_HEADER)
     }
-    if with_lora:
-        payload["weight_run_id"] = "model-a"
-        payload["weight_version"] = {"exact_version": 5, "min_version": None}
+    assert set(stamps.values()) == ({"5"} if status == 200 else {None})
+    if status == 200 and not accept_headers:
+        assert response.json()["meta_info"] == {
+            "weight_version_start": 5,
+            "weight_version_end": 5,
+        }
+    else:
+        assert response.content == raw_body
 
+
+def test_loaded_version_serves_after_its_files_are_withdrawn(tmp_path: Path) -> None:
+    adapters = _publish(tmp_path, 5)
+    loads = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/load_lora_adapter":
+            loads.append(json.loads(request.content)["lora_name"])
+            return httpx.Response(200, json={"success": True})
+        return httpx.Response(200, json={"meta_info": {}})
+
+    app = create_app(adapters, transport=httpx.MockTransport(upstream))
+    exact = {
+        "input_ids": [1],
+        "weight_run_id": "model-a",
+        "weight_version": {"exact_version": 5},
+    }
+    newer = {**exact, "weight_version": {"min_version": 6}}
     with TestClient(app) as client:
-        response = client.post(
-            "/generate", json=payload, headers={ACCEPT_VERSION_HEADERS_HEADER: "1"}
-        )
+        assert client.post("/generate", json=exact).status_code == 200
+        missing = client.post("/generate", json=newer)
+        _publish(tmp_path, 6)
+        assert client.post("/generate", json=newer).status_code == 200
+        shutil.rmtree(adapters / "model-a/weight_v000005")
+        assert client.post("/generate", json=exact).status_code == 200
 
-    assert response.status_code == 200
-    body = response.json()
-    assert "routed_experts" not in body["meta_info"]
-    if with_lora:
-        assert response.headers["x-spindle-weight-version-start"] == "5"
-        assert body["meta_info"]["weight_version_start"] == 5
-    captured = asyncio.run(store.read_sequence("sess-1", "req-1:0"))
-    assert captured is not None
-    assert captured.routed_experts is not None
-    assert captured.routed_experts.tolist() == [[[1, 2]], [[3, 4]]]
+    assert missing.status_code == 409
+    assert missing.headers[ADAPTER_MISSING_HEADER] == "1"
+    assert loads == ["model-a/weight_v000005", "model-a/weight_v000006"]
 
 
-@pytest.mark.parametrize("finish_reason", ["abort", {"type": "abort"}])
-def test_sidecar_skips_capture_on_aborted_generation(tmp_path, finish_reason) -> None:
-    bulletin = _publish(tmp_path, 5)
-    store = InMemoryCaptureStore()
+def test_version_withdrawn_while_loading_is_reported_missing(tmp_path: Path) -> None:
+    adapters = _publish(tmp_path, 5)
 
-    def upstream(_request):
-        return httpx.Response(
-            200,
-            json={
-                "meta_info": {
-                    "finish_reason": finish_reason,
-                    "output_token_logprobs": [[-0.1, 42]],
-                    "routed_experts": "not-base64!" * 1024,
-                    "routed_experts_dtype": "uint8",
-                    "routed_experts_num_layers": 2,
-                    "routed_experts_per_token": 4,
-                    "output_token_sampling_mask": [[42, 43]],
-                    "output_token_sampling_logprobs": [[-0.1, -2.3]],
-                },
-                "text": "",
-            },
-        )
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": []})
+        (adapters / "model-a/weight_v000005/adapter_model.safetensors").unlink()
+        return httpx.Response(400, json={"error_message": "no such file"})
 
-    app = create_app(
-        bulletin,
-        "http://sglang",
-        transport=httpx.MockTransport(upstream),
-        capture_store=store,
-        capture_num_layers=2,
-        capture_experts_per_token=4,
-    )
+    app = create_app(adapters, transport=httpx.MockTransport(upstream))
     with TestClient(app) as client:
         response = client.post(
             "/generate",
             json={
-                "input_ids": [1, 2],
-                "_spindle_capture": {
-                    "session_id": "sess-1",
-                    "sequence_id": "req-abort:0",
-                    "plan": {
-                        "routed_experts": True,
-                        "sampling_mask": True,
-                        "sampling_probabilities": True,
-                    },
-                    "temperature": 1.0,
-                },
+                "input_ids": [1],
+                "weight_run_id": "model-a",
+                "weight_version": {"exact_version": 5},
             },
         )
 
-    assert response.status_code == 200
-    meta = response.json()["meta_info"]
-    assert meta["finish_reason"] == finish_reason
-    assert meta["output_token_logprobs"] == [[-0.1, 42]]
-    for key in SGLANG_CAPTURE_META_KEYS:
-        assert key not in meta
-    assert asyncio.run(store.read_sequence("sess-1", "req-abort:0")) is None
+    assert response.status_code == 409
+    assert response.headers[ADAPTER_MISSING_HEADER] == "1"
 
 
-def test_rollout_captures_large_routes_through_sidecar_once(tmp_path: Path) -> None:
-    legacy_store = InMemoryCaptureStore()
+@pytest.mark.parametrize("tokenizer", [True, False])
+def test_middleware_adds_the_lora_routes_to_a_running_server(
+    tmp_path: Path, tokenizer: bool
+) -> None:
+    adapters = _publish(tmp_path, 5)
+    events: list[object] = []
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        app.state.ready = "engine"
+        yield
+        events.append("engine stopped")
+
+    host = FastAPI(lifespan=lifespan)
+
+    @host.post("/load_lora_adapter")
+    async def load(request: Request) -> dict:
+        events.append((await request.json())["lora_name"])
+        return {"success": True}
+
+    @host.post("/generate")
+    async def generate(request: Request) -> dict:
+        return {"meta_info": {}, "ready": request.app.state.ready} | (
+            await request.json()
+        )
+
+    @host.get("/health")
+    async def health() -> str:
+        return "ok"
+
+    host.add_middleware(
+        LoraMiddleware, host=host, adapters=adapters, tokenizer=tokenizer
+    )
+    with TestClient(host) as client:
+        assert client.get("/health").json() == "ok"
+        assert client.get("/routing-state").json()["active"] == 0
+        warmup = client.post("/generate", json={"text": ["Hello"] * 2}).json()
+        sampled = client.post(
+            "/generate",
+            json={
+                "input_ids": [1],
+                "weight_run_id": "model-a",
+                "weight_version": {"exact_version": 5},
+            },
+        ).json()
+
+    assert warmup["ready"] == "engine"
+    if tokenizer:
+        assert warmup["text"] == ["Hello", "Hello"]
+    else:
+        assert "text" not in warmup
+        assert warmup["input_ids"] == [[0], [0]]
+    assert sampled["lora_path"] == "model-a/weight_v000005"
+    assert sampled["meta_info"]["weight_version_end"] == 5
+    assert events == ["model-a/weight_v000005", "engine stopped"]
+
+
+def test_rollout_captures_large_routes_through_the_server_once(tmp_path: Path) -> None:
     store = InMemoryCaptureStore()
     rows = 4096
     routes = base64.b64encode(b"\x01\xff" * (rows * 64 * 4)).decode()
@@ -1264,9 +847,7 @@ def test_rollout_captures_large_routes_through_sidecar_once(tmp_path: Path) -> N
 
     app = create_app(
         _publish(tmp_path, 5),
-        "http://sglang",
         transport=httpx.MockTransport(upstream),
-        capture_store=legacy_store,
     )
 
     async def run() -> None:
@@ -1284,7 +865,7 @@ def test_rollout_captures_large_routes_through_sidecar_once(tmp_path: Path) -> N
                     },
                     "payload": {"prompt": {"chunks": [chunk]}},
                 },
-                "http://sidecar",
+                "http://sampler",
                 transport=httpx.ASGITransport(app=app),
                 capture_store=store,
                 retry_timeout=0,
@@ -1293,7 +874,6 @@ def test_rollout_captures_large_routes_through_sidecar_once(tmp_path: Path) -> N
             {"tokens": [42], "logprobs": [-0.1], "stop_reason": "stop"}
         ]
         assert "routed_experts" not in json.dumps(result)
-        assert await legacy_store.read_sequence("s", "r:0") is None
         captured = await store.read_sequence("s", "r:0")
         assert captured is not None and captured.routed_experts is not None
         assert captured.routed_experts.shape == (rows, 64, 8)

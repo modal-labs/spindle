@@ -1,4 +1,4 @@
-"""Exercise duplicate HTTP delivery against the real sidecar entrypoint."""
+"""Exercise duplicate HTTP delivery against the real LoRA server."""
 
 import asyncio
 import json
@@ -7,8 +7,7 @@ import httpx
 import pytest
 from fastapi.responses import Response
 
-from spindle.inference.bulletin import SnapshotBulletin
-from spindle.inference.lora_sidecar import create_app
+from spindle.inference.lora_server import create_app
 from spindle.inference.request_replay import RequestReplay
 
 
@@ -31,14 +30,13 @@ def test_completed_errors_retry_only_admission_rejections(tmp_path, status, retr
             return httpx.Response(status if calls == 1 else 200, json={"calls": calls})
 
         app = create_app(
-            SnapshotBulletin(tmp_path),
-            "http://engine",
+            tmp_path,
             transport=httpx.MockTransport(engine),
         )
         async with (
             app.router.lifespan_context(app),
             httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
+                transport=httpx.ASGITransport(app=app), base_url="http://sampler"
             ) as client,
         ):
             payload = {"rid": "retry-same-id", "input_ids": [1, 2, 3]}
@@ -85,14 +83,13 @@ def test_replayed_generation_shares_work_and_preserves_active_count(
             return httpx.Response(200, json={})
 
         app = create_app(
-            SnapshotBulletin(tmp_path),
-            "http://engine",
+            tmp_path,
             transport=httpx.MockTransport(engine),
         )
         async with (
             app.router.lifespan_context(app),
             httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
+                transport=httpx.ASGITransport(app=app), base_url="http://sampler"
             ) as client,
         ):
             body = b'{ "rid": "same-attempt:0", "input_ids": [1, 2, 3] }'
@@ -241,14 +238,13 @@ def test_cancelled_original_does_not_cancel_connected_replay(tmp_path):
             return httpx.Response(200, json={"meta_info": {"completion_tokens": 1}})
 
         app = create_app(
-            SnapshotBulletin(tmp_path),
-            "http://engine",
+            tmp_path,
             transport=httpx.MockTransport(engine),
         )
         async with (
             app.router.lifespan_context(app),
             httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
+                transport=httpx.ASGITransport(app=app), base_url="http://sampler"
             ) as client,
         ):
             payload = {"rid": "original", "input_ids": [1]}
@@ -282,14 +278,13 @@ def test_last_cancellation_is_bounded_when_engine_abort_does_not_reply(tmp_path)
             await asyncio.Future()
 
         app = create_app(
-            SnapshotBulletin(tmp_path),
-            "http://engine",
+            tmp_path,
             transport=httpx.MockTransport(engine),
         )
         async with (
             app.router.lifespan_context(app),
             httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
+                transport=httpx.ASGITransport(app=app), base_url="http://sampler"
             ) as client,
         ):
             task = asyncio.create_task(
@@ -331,14 +326,13 @@ def test_batch_request_ids_preserve_pass_through_without_retaining_results(tmp_p
             return httpx.Response(200, json=[{"text": "a"}, {"text": "b"}])
 
         app = create_app(
-            SnapshotBulletin(tmp_path),
-            "http://engine",
+            tmp_path,
             transport=httpx.MockTransport(engine),
         )
         async with (
             app.router.lifespan_context(app),
             httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
+                transport=httpx.ASGITransport(app=app), base_url="http://sampler"
             ) as client,
         ):
             payload = {"rid": ["a", "b"], "input_ids": [[1], [2]]}
@@ -366,14 +360,13 @@ def test_batch_cancellation_aborts_each_engine_request(tmp_path):
             return httpx.Response(200, json={})
 
         app = create_app(
-            SnapshotBulletin(tmp_path),
-            "http://engine",
+            tmp_path,
             transport=httpx.MockTransport(engine),
         )
         async with (
             app.router.lifespan_context(app),
             httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
+                transport=httpx.ASGITransport(app=app), base_url="http://sampler"
             ) as client,
         ):
             task = asyncio.create_task(

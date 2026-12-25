@@ -25,7 +25,6 @@ REGISTRY_CLAIM_PREFIX = "registry_claim:"
 CLAIM_TIMEOUT_S = 60.0
 # How long a container serves its list between registry version checks.
 VERSION_CHECK_S = 1.0
-MAX_APP_NAME_LENGTH = 63
 FRONTEND_FIELDS = ("session_idle_timeout_s", "pool_idle_timeout_s", "sweep_interval_s")
 # Every recipe deploys a trainer and a base-model sampler, and both routes accept any listed name.
 SERVED = {"trainable": True, "sampleable": True}
@@ -255,12 +254,7 @@ class DeploymentRoutes:
             )
         except (ArithmeticError, KeyError, TypeError) as exc:
             raise ValueError(f"invalid config: {exc}") from exc
-        for app_name in (deployment.trainer_app_name, deployment.inference_app_name):
-            if len(app_name) > MAX_APP_NAME_LENGTH:
-                raise ValueError(
-                    f"name too long: app {app_name!r} would exceed "
-                    f"{MAX_APP_NAME_LENGTH} characters"
-                )
+        deployment.check_app_names()
         if FrontendSettings.from_recipe(deployment.recipe) != frontend:
             raise ValueError(
                 "deployments on one frontend must share lifecycle settings"

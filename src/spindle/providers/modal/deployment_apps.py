@@ -10,13 +10,11 @@ import importlib
 import json
 import logging
 import os
-import secrets
 import subprocess
 import sys
 import threading
 import time
 from collections.abc import Iterable, Mapping
-from pathlib import Path
 from typing import Any, TypedDict, cast
 
 import httpx
@@ -29,11 +27,9 @@ from spindle.inference.serving import (
     retire_container,
     sglang_busy,
     start_fft_sidecar,
-    start_lora_sidecar,
     supervise_children,
     terminate,
     wait_http,
-    watch_health,
 )
 from spindle.startup_timing import SAMPLER_COMPONENT, TRAINER_COMPONENT, timeline
 from spindle.stability import (
@@ -44,7 +40,7 @@ from spindle.stability import (
 from spindle.usage import ContainerUsage, poll_busy
 
 from .app_tags import app_tags
-from .capture_store import ModalDictCaptureStore, model_route_dimensions
+from .capture_store import ModalDictCaptureStore
 from . import (
     deepseek_v41_image,
     glm53_image,
@@ -87,6 +83,7 @@ from .megatron_image import fla_image as megatron_fla_image
 from .megatron_image import image as megatron_image
 from .ray_cluster import start_trainer_cluster
 from .serve import run_engine_with_backend
+from .stitch_control import StitchAdapterPublisher
 from .usage import USAGE_ROOT, sample_meter, start_usage_meter, usage_volume
 
 # Named images are frozen: add a new name instead of editing one. See docs/deployment-configs.md#images.
@@ -491,6 +488,11 @@ def run_trainer(
             base_model=recipe.model,
             started_at=startup.origin,
         ),
+        on_sampler_saved=StitchAdapterPublisher(
+            LoraPoolSpec(deployment.definition_id, platform["frontend"])
+        )
+        if recipe.parameterization == "lora"
+        else None,
     )
 
 
@@ -544,26 +546,17 @@ def _start_first_sampler(
         logging.getLogger(__name__).exception("start first sampler")
 
 
-def _model_route_dimensions(asset_path: str) -> tuple[int | None, int | None]:
-    try:
-        return model_route_dimensions((Path(asset_path) / "config.json").read_bytes())
-    except OSError:
-        return None, None
-
-
 def build_rollout_app(
     deployment: DeploymentConfig,
-    pool: LoraPoolSpec | FFTPoolSpec,
+    pool: FFTPoolSpec,
     platform: dict[str, Any] | None = None,
     *,
     image: modal.Image | None = None,
-    frontend_app_id: str | None = None,
 ) -> tuple[modal.App, modal.Server]:
-    """Create one frozen-base LoRA pool or one FFT latest/pinned/base pool."""
+    """Create one FFT latest/pinned/base pool."""
     if platform is None:
         platform = cast(dict[str, Any], deployment.recipe.platform)
     recipe = deployment.recipe
-    lora = recipe.parameterization == "lora"
     if pool.definition_id != deployment.definition_id:
         raise ValueError("pool does not match deployment")
     app = modal.App(
@@ -574,10 +567,9 @@ def build_rollout_app(
     minimum = recipe.inference_min_replicas
     maximum = recipe.inference_max_replicas
     window = recipe.inference_scaledown_window_s
-    if isinstance(pool, FFTPoolSpec):
-        minimum = minimum if pool.min_containers is None else pool.min_containers
-        maximum = maximum if pool.max_containers is None else pool.max_containers
-        window = window if pool.scaledown_window is None else pool.scaledown_window
+    minimum = minimum if pool.min_containers is None else pool.min_containers
+    maximum = maximum if pool.max_containers is None else pool.max_containers
+    window = window if pool.scaledown_window is None else pool.scaledown_window
 
     server = app.server(
         name="Server",
@@ -592,19 +584,7 @@ def build_rollout_app(
         volumes={**volumes_for(platform)},
         secrets=secrets_for(platform),
         env={
-            **deployment_env(
-                SGLANG_ENV
-                # Split-K speeds up decode-sized LoRA batches on H200 and B200.
-                | ({"SGLANG_ENABLE_LORA_CSGMV_SPLIT_K": "1"} if lora else {})
-                | recipe.inference_env
-                | (
-                    {
-                        "SGLANG_SPINDLE_ROUTING_OBSERVATIONS": "1",
-                    }
-                    if lora and recipe.inference_lora_routing == "cache_wait"
-                    else {}
-                )
-            ),
+            **deployment_env(SGLANG_ENV | recipe.inference_env),
             "SPINDLE_ROLLOUT_CONFIG": json.dumps(
                 {
                     "app_name": pool.app_name,
@@ -617,19 +597,8 @@ def build_rollout_app(
                     "fft": {
                         "run_id": pool.model_id,
                         "pinned_version": None if pool.latest else pool.version,
-                    }
-                    if isinstance(pool, FFTPoolSpec)
-                    else None,
+                    },
                 }
-            ),
-            **(
-                {"SPINDLE_FRONTEND_APP_ID": resolved_frontend_app_id}
-                if (
-                    resolved_frontend_app_id := (
-                        frontend_app_id or os.environ.get("SPINDLE_FRONTEND_APP_ID")
-                    )
-                )
-                else {}
             ),
         },
         min_containers=minimum,
@@ -663,13 +632,10 @@ class RolloutServer:
         self.busy_poll = None
         self.shutdown = threading.Event()
         settings = json.loads(os.environ["SPINDLE_ROLLOUT_CONFIG"])
-        fft = settings["fft"]
         log_scheduled_gpus("sampler")
         startup = timeline(SAMPLER_COMPONENT, pool=settings["app_name"])
         startup.mark("server_enter")
 
-        if os.environ.get("SPINDLE_SGLANG_ADMIN_AUTH") == "1":
-            os.environ["SPINDLE_SGLANG_ADMIN_KEY"] = secrets.token_urlsafe(32)
         self.sglang = subprocess.Popen(
             [
                 sys.executable,
@@ -687,32 +653,12 @@ class RolloutServer:
                 settings["startup_timeout_s"],
             )
             startup.mark("sglang_healthy")
-            kwargs = dict(
+            self.sidecar = start_fft_sidecar(
                 port=8000,
                 sglang_port=8001,
                 bulletin_root="/bulletin",
                 bulletin_volume=settings["bulletin_volume"],
-            )
-            lora_capture_kwargs: dict[str, Any] = {}
-            if fft is None:
-                frontend_app_id = os.environ.get("SPINDLE_FRONTEND_APP_ID")
-                if frontend_app_id:
-                    num_layers, experts_per_token = _model_route_dimensions(
-                        settings["asset_path"]
-                    )
-                    lora_capture_kwargs = {
-                        "capture_store": "dict",
-                        "capture_app_id": frontend_app_id,
-                        "capture_num_layers": num_layers,
-                        "capture_experts_per_token": experts_per_token,
-                    }
-            self.sidecar = (
-                start_lora_sidecar(**kwargs, **lora_capture_kwargs)  # ty: ignore[invalid-argument-type]
-                if fft is None
-                else start_fft_sidecar(
-                    **kwargs,  # ty: ignore[invalid-argument-type]
-                    **fft,
-                )
+                **settings["fft"],
             )
             self.supervisor = supervise_children(
                 self.sglang,
@@ -749,15 +695,6 @@ class RolloutServer:
                     started_at=startup.origin,
                 )
                 self.busy_poll = poll_busy(usage, busy)
-        if fft is None:
-            # FFT sidecars run a commit-aware watchdog; LoRA sidecars do not.
-            watch_health(
-                "http://127.0.0.1:8001/health",
-                sidecar=self.sidecar,
-                engine=self.sglang,
-                stop=self.shutdown,
-                on_unhealthy=retire_container,
-            )
 
     @modal.exit()
     def stop(self) -> None:
@@ -803,6 +740,7 @@ def build_inference_app(
     def provision(
         config_json: str,
         pool_data: dict[str, Any],
+        # Frontends from earlier releases send it.
         frontend_app_id: str | None = None,
     ) -> str:
         saved = DeploymentConfig.model_validate_json(config_json)
@@ -811,10 +749,9 @@ def build_inference_app(
         if pool_data["definition_id"] != saved.definition_id:
             raise ValueError("pool definition does not match deployment")
         if saved.parameterization == "lora":
-            lora_kwargs: dict[str, Any] = {"config": saved, "platform": platform}
-            if frontend_app_id:
-                lora_kwargs["frontend_app_id"] = frontend_app_id
-            return deploy_lora(LoraPoolSpec.from_dict(pool_data), **lora_kwargs)
+            pool = LoraPoolSpec.from_dict(pool_data)
+            deploy_lora(pool, saved, platform)
+            return pool.servers().gateway_url()
         return deploy_fft(
             FFTPoolSpec.from_dict(pool_data), config=saved, platform=platform
         )

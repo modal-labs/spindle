@@ -1,44 +1,77 @@
+"""Resolve Tinker policy versions to LoRA adapters inside the SGLang HTTP server."""
+
 from __future__ import annotations
 
-import argparse
 import asyncio
 import json
 import os
 import time
 import uuid
 from collections import Counter
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
-import modal
-import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
 
-from spindle.stability import (
-    SGLANG_CAPTURE_META_KEYS,
-    CapturePlan,
-    CaptureStore,
-)
 from spindle.startup_timing import timeline
-from spindle.weight_sync.types import VersionConstraint, VersionRef
+from spindle.weight_sync.types import WEIGHT_PREFIX, VersionConstraint, VersionRef
 
-from .affinity import apply_affinity, read_rank_count
-from .bulletin import SnapshotBulletin, SnapshotNotFound
-from .capture import extract_capture
+from .bulletin import SnapshotBulletin
 from .request_replay import RequestReplay
-from .streaming import ClosingStreamingResponse
-
+from .streaming import ClosingStreamingResponse, StreamingASGITransport
+from .version_headers import (
+    ACCEPT_VERSION_HEADERS_HEADER,
+    ADAPTER_MISSING_HEADER,
+    WEIGHT_VERSION_END_HEADER,
+    WEIGHT_VERSION_START_HEADER,
+)
 
 ABORT_TIMEOUT_SECONDS = 2.0
 ROUTING_CATALOG_PATH = Path("/tmp/spindle-routing-work.json")
 ROUTING_CATALOG_REFRESH_SECONDS = 0.5
-WEIGHT_VERSION_START_HEADER = "x-spindle-weight-version-start"
-WEIGHT_VERSION_END_HEADER = "x-spindle-weight-version-end"
-ACCEPT_VERSION_HEADERS_HEADER = "x-spindle-accept-version-headers"
-MAX_INLINE_STAMP_BYTES = 1 << 20
+LORA_PATHS = frozenset(
+    {"/generate", "/routing-state", "/v1/chat/completions", "/v1/completions"}
+)
+
+
+class AdapterNotStaged(LookupError):
+    """Stitch has not copied this version to the replica, or has withdrawn it."""
+
+
+class LoraMiddleware:
+    """Serve LORA_PATHS from the LoRA server, and everything else from SGLang."""
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        host: ASGIApp,
+        adapters: Path,
+        tokenizer: bool = True,
+    ) -> None:
+        async def engine(scope: Scope, receive: Receive, send: Send) -> None:
+            # SGLang's handlers read their state from the outer application.
+            await app({**scope, "app": host}, receive, send)
+
+        self.engine = app
+        self.lora = create_app(
+            adapters,
+            transport=StreamingASGITransport(engine),
+            tokenizer=tokenizer,
+        )
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "lifespan":
+            async with self.lora.router.lifespan_context(self.lora):
+                await self.engine(scope, receive, send)
+        elif scope["type"] == "http" and scope["path"] in LORA_PATHS:
+            await self.lora(scope, receive, send)
+        else:
+            await self.engine(scope, receive, send)
 
 
 def _routing_adapter(payload: dict) -> str:
@@ -50,39 +83,22 @@ def _routing_adapter(payload: dict) -> str:
     return payload.get("lora_path", "base")
 
 
-FETCH_METRICS_TIMEOUT_SECONDS = 2.0
-
-
 def create_app(
-    bulletin: SnapshotBulletin,
-    upstream_url: str,
+    adapters: Path,
     *,
-    transport: httpx.AsyncBaseTransport | None = None,
-    upstream_admin_key: str | None = None,
-    ranks: int = 1,
-    capture_store: CaptureStore | None = None,
-    capture_num_layers: int | None = None,
-    capture_experts_per_token: int | None = None,
+    transport: httpx.AsyncBaseTransport,
+    tokenizer: bool = True,
 ) -> FastAPI:
     @asynccontextmanager
-    async def lifespan(app: FastAPI):
+    async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         app.state.client = httpx.AsyncClient(
-            base_url=upstream_url.rstrip("/"),
+            base_url="http://sglang",
             timeout=3000,
             trust_env=False,
             transport=transport,
-            headers=(
-                {"Authorization": f"Bearer {upstream_admin_key}"}
-                if upstream_admin_key
-                else None
-            ),
-            # SGLang owns admission. Long generations must not exhaust the
-            # HTTP pool before its configured concurrency or block control calls.
-            limits=httpx.Limits(max_connections=None, max_keepalive_connections=20),
         )
-        app.state.adapter_lock = asyncio.Lock()
         app.state.registered_adapters = {}
-        app.state.adapter_resolutions = {}
+        app.state.adapter_loads = {}
         app.state.routing_requests = {}
         app.state.request_work = {}
         app.state.routing_catalog = {}
@@ -92,7 +108,7 @@ def create_app(
             yield
         finally:
             await app.state.request_replay.aclose()
-            pending = list(app.state.adapter_resolutions.values())
+            pending = list(app.state.adapter_loads.values())
             for task in pending:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
@@ -100,22 +116,8 @@ def create_app(
 
     app = FastAPI(lifespan=lifespan)
 
-    @app.get("/metrics")
-    async def metrics() -> Response:
-        try:
-            response = await app.state.client.get(
-                "/metrics", timeout=FETCH_METRICS_TIMEOUT_SECONDS
-            )
-        except httpx.RequestError:
-            return Response(status_code=503)
-        return Response(
-            content=response.content,
-            status_code=response.status_code,
-            media_type=response.headers.get("content-type"),
-        )
-
     @app.get("/routing-state")
-    async def routing_state():
+    async def routing_state() -> dict[str, object]:
         now = time.monotonic()
         if now - app.state.routing_read_at > ROUTING_CATALOG_REFRESH_SECONDS:
             app.state.routing_read_at = now
@@ -166,18 +168,12 @@ def create_app(
             "work": work,
         }
 
-    @app.get("/health")
-    async def health() -> Response:
-        response = await app.state.client.get("/health")
-        return Response(
-            content=response.content,
-            status_code=response.status_code,
-            media_type=response.headers.get("content-type"),
-        )
-
     @app.post("/generate")
     async def generate(request: Request) -> Response:
         payload = await request.json()
+        if not tokenizer and isinstance(payload.get("text"), list):
+            # Stitch warms engines up with text, which this SGLang would reject.
+            payload["input_ids"] = [[0] for _ in payload.pop("text")]
         rid = payload.setdefault("rid", f"spindle-{uuid.uuid4().hex}")
         # Deduplicate scalar attempts. Preserve the existing batch-ID path;
         # its separate engine request IDs do not identify one shared attempt.
@@ -235,7 +231,7 @@ def create_app(
         finally:
             forget_request(rid)
 
-    def forget_request(rid) -> None:
+    def forget_request(rid: object) -> None:
         if isinstance(rid, str):
             app.state.routing_requests.pop(rid, None)
             app.state.request_work.pop(rid, None)
@@ -248,12 +244,13 @@ def create_app(
             return None
         try:
             ref, registration_error = await _prepare_adapter(
-                app, bulletin, str(run_id), constraint
+                app, adapters, str(run_id), constraint
             )
-        except (SnapshotNotFound, ValueError) as exc:
+        except (AdapterNotStaged, ValueError) as exc:
             return JSONResponse(
                 {"error": f"adapter version is not ready: {exc}"},
                 status_code=409,
+                headers={ADAPTER_MISSING_HEADER: "1"},
             )
         if registration_error is not None:
             return Response(
@@ -286,7 +283,7 @@ def create_app(
         registered = app.state.registered_adapters
         name = ref.identity
         current_registration = registered.get(name) is ref
-        # Explicit unload also clears SGLang's path until the locked load completes.
+        # Explicit unload also clears SGLang's path until the next load completes.
         during_unload = not current_registration and message.startswith(
             f"Got LoRA adapter that has never been loaded: {name}\n"
         )
@@ -301,108 +298,40 @@ def create_app(
     async def generate_response(
         payload: dict, *, accept_version_headers: bool = False
     ) -> Response:
-        capture_spec = payload.pop("_spindle_capture", None)
-        output_top = capture_spec and capture_spec.get("plan", {}).get(
-            "use_output_top_logprobs"
-        )
-        if output_top:
-            # SGLang can return the top 32 without filtering the sampling distribution.
-            payload.pop("sampling_logprobs_mode", None)
-            payload.pop("return_sampling_mask", None)
-            prompt_top = payload.get("top_logprobs_num", 0)
-            payload["top_logprobs_num"] = max(32, prompt_top)
         ref = await resolve_adapter(payload)
         if isinstance(ref, Response):
             return ref
 
         remember_request(payload, payload.get("lora_path", "base"))
-        apply_affinity(payload, ranks)
         response = await _post_generate(app.state.client, payload)
         failure = reload_failure(ref, response)
         if failure is not None:
             return failure
-        served_version = ref.version if ref is not None else None
-        version_headers = (
-            {
-                WEIGHT_VERSION_START_HEADER: str(served_version),
-                WEIGHT_VERSION_END_HEADER: str(served_version),
-            }
-            if served_version is not None and response.is_success
-            else None
-        )
-        needs_capture = capture_spec is not None and response.is_success
-        needs_inline_stamp = version_headers is not None and (
-            not accept_version_headers
-            or len(response.content) <= MAX_INLINE_STAMP_BYTES
-        )
-        if not needs_capture and not needs_inline_stamp:
-            return Response(
-                content=response.content,
-                status_code=response.status_code,
-                media_type=response.headers.get("content-type"),
-                headers=version_headers,
-            )
-        try:
-            body = response.json()
-        except ValueError:
-            return Response(
-                content=response.content,
-                status_code=response.status_code,
-                media_type=response.headers.get("content-type"),
-                headers=version_headers,
-            )
-        if version_headers is not None and isinstance(body, dict):
-            metadata = body.setdefault("meta_info", {})
-            metadata["weight_version_start"] = served_version
-            metadata["weight_version_end"] = served_version
-        if needs_capture and isinstance(body, dict):
-            if output_top and 0 < prompt_top < 32:
-                for row in body.get("meta_info", {}).get("input_top_logprobs") or ():
-                    if row:
-                        del row[prompt_top:]
-            if _is_aborted_generation(body):
-                meta = body.get("meta_info")
-                if isinstance(meta, dict):
-                    for key in SGLANG_CAPTURE_META_KEYS:
-                        meta.pop(key, None)
-            else:
-                if capture_store is None:
-                    return JSONResponse(
-                        {
-                            "error": "stability capture store is not configured on this replica"
-                        },
-                        status_code=500,
-                    )
-                try:
-                    capture = await asyncio.to_thread(
-                        extract_capture,
-                        body,
-                        [int(t) for t in payload.get("input_ids") or ()],
-                        sequence_id=str(capture_spec["sequence_id"]),
-                        session_id=str(capture_spec["session_id"]),
-                        temperature=float(capture_spec.get("temperature", 1.0)),
-                        plan=CapturePlan.model_validate(capture_spec["plan"]),
-                        num_layers=capture_num_layers,
-                        experts_per_token=capture_experts_per_token,
-                    )
-                    await capture_store.write_sequence(capture)
-                except ValueError as exc:
-                    return JSONResponse({"error": str(exc)}, status_code=400)
-        return JSONResponse(
-            body, status_code=response.status_code, headers=version_headers
-        )
-
-    @app.post("/tokenize")
-    async def tokenize(request: Request) -> Response:
-        response = await app.state.client.post(
-            "/tokenize",
-            content=await request.body(),
-            headers={"content-type": "application/json"},
-        )
-        return Response(
+        unchanged = Response(
             content=response.content,
             status_code=response.status_code,
             media_type=response.headers.get("content-type"),
+        )
+        if ref is None or not response.is_success:
+            return unchanged
+        version_headers = {
+            WEIGHT_VERSION_START_HEADER: str(ref.version),
+            WEIGHT_VERSION_END_HEADER: str(ref.version),
+        }
+        unchanged.headers.update(version_headers)
+        if accept_version_headers:
+            return unchanged
+        try:
+            body = response.json()
+        except ValueError:
+            return unchanged
+        if not isinstance(body, dict):
+            return unchanged
+        metadata = body.setdefault("meta_info", {})
+        metadata["weight_version_start"] = ref.version
+        metadata["weight_version_end"] = ref.version
+        return JSONResponse(
+            body, status_code=response.status_code, headers=version_headers
         )
 
     @app.post("/v1/chat/completions")
@@ -505,80 +434,82 @@ async def _load_adapter(
     return None
 
 
+def _find_adapter(
+    adapters: Path, run_id: str, constraint: VersionConstraint
+) -> tuple[VersionRef, Path]:
+    if constraint.exact_version is not None:
+        ref = VersionRef(run_id, constraint.exact_version)
+    else:
+        staged = [
+            VersionRef.parse(f"{run_id}/{path.name}")
+            for path in (adapters / run_id).glob(f"{WEIGHT_PREFIX}*")
+        ]
+        if not staged:
+            raise AdapterNotStaged(run_id)
+        ref = max(staged, key=lambda item: item.version)
+        if not constraint.satisfied_by(ref.version):
+            raise AdapterNotStaged(
+                f"{run_id} latest={ref.version} required={constraint.min_version}"
+            )
+    path = SnapshotBulletin(adapters).snapshot_dir(ref)
+    if not _is_complete(path):
+        raise AdapterNotStaged(ref.identity)
+    return ref, path
+
+
+def _is_complete(path: Path) -> bool:
+    try:
+        manifest = json.loads((path / "snapshot.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return all((path / name).is_file() for name in manifest["files"])
+
+
+type _AdapterLoad = asyncio.Task[tuple[VersionRef, httpx.Response | None]]
+
+
 async def _prepare_adapter(
     app: FastAPI,
-    bulletin: SnapshotBulletin,
+    adapters: Path,
     run_id: str,
     constraint: VersionConstraint,
 ) -> tuple[VersionRef, httpx.Response | None]:
-    ref = (
-        VersionRef(run_id, constraint.exact_version)
-        if constraint.exact_version is not None
-        else None
-    )
     registered: dict[str, VersionRef | None] = app.state.registered_adapters
-    if ref is not None and (cached := registered.get(ref.identity)):
+    if constraint.exact_version is not None:
+        exact = VersionRef(run_id, constraint.exact_version)
+        # A loaded adapter outlives its staged files.
+        if cached := registered.get(exact.identity):
+            return cached, None
+    ref, path = _find_adapter(adapters, run_id, constraint)
+    name = ref.identity
+    if cached := registered.get(name):
         return cached, None
-    key = (run_id, constraint.exact_version, constraint.min_version)
-    pending = app.state.adapter_resolutions
-    task = pending.get(key)
+    pending: dict[str, _AdapterLoad] = app.state.adapter_loads
+    task = pending.get(name)
     if task is None:
 
-        async def prepare() -> tuple[VersionRef, httpx.Response | None]:
-            # Reload must not hide paths while SGLang reads a new adapter.
-            async with app.state.adapter_lock:
-                if ref is not None:
-                    if cached := registered.get(ref.identity):
-                        return cached, None
-                    resolved = ref
-                    try:
-                        path = await asyncio.to_thread(bulletin.resolve, resolved)
-                    except SnapshotNotFound:
-                        # Exact versions are immutable: reload only if this mount
-                        # does not yet contain the complete requested snapshot.
-                        await bulletin.refresh()
-                        path = await asyncio.to_thread(bulletin.resolve, resolved)
-                else:
-                    # Latest/minimum requests must see newly published policies.
-                    await bulletin.refresh()
-                    resolved = bulletin.read_latest(run_id)
-                    if resolved is None:
-                        raise SnapshotNotFound(run_id)
-                    if (
-                        constraint.min_version is not None
-                        and resolved.version < constraint.min_version
-                    ):
-                        raise SnapshotNotFound(
-                            f"{run_id} latest={resolved.version} required={constraint.min_version}"
-                        )
-                    if cached := registered.get(resolved.identity):
-                        return cached, None
-                    path = await asyncio.to_thread(bulletin.resolve, resolved)
-                error = await _load_adapter(
-                    app.state.client, resolved.identity, str(path)
-                )
-                if error is not None:
-                    return resolved, error
-                if not registered:
-                    timeline("sampler-sidecar").mark(
-                        "first_adapter_loaded", adapter=resolved.identity
-                    )
-                registered[resolved.identity] = resolved
-                return resolved, None
+        async def load() -> tuple[VersionRef, httpx.Response | None]:
+            error = await _load_adapter(app.state.client, name, str(path))
+            if error is not None:
+                if not _is_complete(path):
+                    raise AdapterNotStaged(f"{name} was withdrawn while loading")
+                return ref, error
+            if not registered:
+                timeline("sampler-lora").mark("first_adapter_loaded", adapter=name)
+            registered[name] = ref
+            return ref, None
 
-        task = asyncio.create_task(prepare())
-        pending[key] = task
+        task = asyncio.create_task(load())
+        pending[name] = task
 
-        def finished(completed):
-            if pending.get(key) is completed:
-                del pending[key]
+        def finished(completed: _AdapterLoad) -> None:
+            del pending[name]
             if not completed.cancelled():
                 # A disconnected caller may leave no waiter for this failure.
                 completed.exception()
 
         task.add_done_callback(finished)
-    # Share only in-flight work. Later requests still resolve the latest version.
-    # One disconnected request must not cancel registration for other callers.
+    # One disconnected request must not cancel the load for other callers.
     return await asyncio.shield(task)
 
 
@@ -650,7 +581,7 @@ async def _post_generate(
         raise
 
 
-async def _abort(client: httpx.AsyncClient, rid) -> None:
+async def _abort(client: httpx.AsyncClient, rid: object) -> None:
     rids = rid if isinstance(rid, list) else [rid]
     try:
         async with asyncio.timeout(ABORT_TIMEOUT_SECONDS):
@@ -663,56 +594,3 @@ async def _abort(client: httpx.AsyncClient, rid) -> None:
             )
     except TimeoutError:
         pass
-
-
-def _is_aborted_generation(body: dict) -> bool:
-    meta = body.get("meta_info")
-    if not isinstance(meta, dict):
-        return False
-    finish = meta.get("finish_reason")
-    if isinstance(finish, dict):
-        finish = finish.get("type")
-    return finish == "abort"
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--host", default="0.0.0.0")
-    parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--upstream-url", required=True)
-    parser.add_argument("--bulletin-root", required=True)
-    parser.add_argument("--bulletin-volume", default="")
-    parser.add_argument("--capture-store", choices=("none", "dict"), default="none")
-    parser.add_argument("--capture-app-id", default="")
-    parser.add_argument("--capture-num-layers", type=int, default=None)
-    parser.add_argument("--capture-experts-per-token", type=int, default=None)
-    args = parser.parse_args()
-
-    refresh = None
-    if args.bulletin_volume:
-        refresh = modal.Volume.from_name(args.bulletin_volume, version=2).reload
-    bulletin = SnapshotBulletin(Path(args.bulletin_root), refresh=refresh)
-    capture_store: CaptureStore | None = None
-    if args.capture_store == "dict":
-        # Avoid importing provider-specific Modal store when capture is disabled.
-        from spindle.providers.modal.capture_store import ModalDictCaptureStore
-
-        capture_store = ModalDictCaptureStore(app_id=args.capture_app_id or None)
-    admin_key = os.environ.get("SPINDLE_SGLANG_ADMIN_KEY")
-    uvicorn.run(
-        create_app(
-            bulletin,
-            args.upstream_url,
-            upstream_admin_key=admin_key,
-            ranks=read_rank_count(args.upstream_url, admin_key),
-            capture_store=capture_store,
-            capture_num_layers=args.capture_num_layers,
-            capture_experts_per_token=args.capture_experts_per_token,
-        ),
-        host=args.host,
-        port=args.port,
-    )
-
-
-if __name__ == "__main__":
-    main()

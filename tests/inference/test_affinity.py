@@ -1,41 +1,23 @@
 import asyncio
 import json
-from pathlib import Path
 from unittest.mock import patch
 
 import httpx
 import pytest
-from fastapi.testclient import TestClient
 
 from spindle.inference.affinity import read_rank_count
-from spindle.inference.bulletin import SnapshotBulletin
 from spindle.inference.full_sidecar import AffinityEngine
-from spindle.inference.lora_sidecar import create_app
 from spindle.inference.sampling import sample_task
 from spindle.stability import InMemoryCaptureStore
 from spindle.weight_sync.types import VersionRef
 
 
-@pytest.mark.parametrize("kind", ["lora", "full"])
-def test_retry_uses_the_destination_replica_ranks(tmp_path: Path, kind: str) -> None:
+def test_retry_uses_the_destination_replica_ranks() -> None:
     def generate(ranks: int, body: dict) -> dict:
-        if kind == "full":
-            engine = AffinityEngine("http://sglang", ranks)
-            engine.stamp_request(body, VersionRef("run", 7))
-            assert body["extra_key"].startswith("wv7;run/")
-            return body
-
-        def echo(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, json=json.loads(request.content))
-
-        app = create_app(
-            SnapshotBulletin(tmp_path),
-            "http://sglang",
-            ranks=ranks,
-            transport=httpx.MockTransport(echo),
-        )
-        with TestClient(app) as client:
-            return client.post("/generate", json=body).json()
+        engine = AffinityEngine("http://sglang", ranks)
+        engine.stamp_request(body, VersionRef("run", 7))
+        assert body["extra_key"].startswith("wv7;run/")
+        return body
 
     body = {"input_ids": [1], "routing_key": "group"}
     wide = generate(4, body.copy())
@@ -80,13 +62,15 @@ def test_replica_reads_resolved_ranks(settings: dict, ranks: int) -> None:
 
 @pytest.mark.parametrize("legacy_ranks", [1, 4])
 def test_group_capture_keeps_rank_affinity_and_telemetry(
-    tmp_path: Path, legacy_ranks: int
+    legacy_ranks: int,
 ) -> None:
     events = []
     store = InMemoryCaptureStore()
+    engine = AffinityEngine("http://sglang", 2)
 
     def upstream(req: httpx.Request) -> httpx.Response:
         body = json.loads(req.content)
+        engine.stamp_request(body, VersionRef("run", 7))
         assert body["routing_key"] == "group"
         rank = body["routed_dp_rank"]
         assert 0 <= rank < 2
@@ -102,13 +86,6 @@ def test_group_capture_keeps_rank_affinity_and_telemetry(
             },
         )
 
-    app = create_app(
-        SnapshotBulletin(tmp_path),
-        "http://sglang",
-        ranks=2,
-        transport=httpx.MockTransport(upstream),
-    )
-
     async def check_wire(request: httpx.Request) -> None:
         body = json.loads(request.content)
         assert "_spindle_capture" not in body
@@ -116,13 +93,10 @@ def test_group_capture_keeps_rank_affinity_and_telemetry(
         assert body["return_sampling_mask"] is True
 
     async def run() -> None:
-        async with (
-            app.router.lifespan_context(app),
-            httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app),
-                event_hooks={"request": [check_wire]},
-            ) as client,
-        ):
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(upstream),
+            event_hooks={"request": [check_wire]},
+        ) as client:
             await sample_task(
                 {
                     "request_id": "group",

@@ -1,7 +1,5 @@
-import asyncio
 import contextlib
 import hashlib
-import inspect
 import json
 import os
 import shutil
@@ -34,27 +32,11 @@ class SnapshotBulletin:
         self,
         root: str | Path,
         *,
-        refresh: Callable[[], Any] | None = None,
         commit: Callable[[], None] | None = None,
     ) -> None:
         self.root = Path(root)
-        self._refresh = refresh
         self._commit = commit
         self._lock = threading.RLock()
-
-    async def refresh(self) -> None:
-        if self._refresh is None:
-            return
-        for attempt in range(20):
-            try:
-                result = await asyncio.to_thread(self._refresh)
-                if inspect.isawaitable(result):
-                    await result
-                return
-            except RuntimeError as exc:
-                if "open files" not in str(exc) or attempt == 19:
-                    raise
-                await asyncio.sleep(0.25)
 
     def read_latest(self, run_id: str) -> VersionRef | None:
         path = self._run_dir(run_id) / _POINTER

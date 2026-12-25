@@ -14,7 +14,7 @@ Three layers (docs/design.md):
 
 - Control plane: stateless autoscaling web server (sessions, model placement, futures, sampling orchestration); state in Modal Dicts. `control_plane/service.py`, `providers/modal/kv.py`, `providers/modal/trainer_reconciler.py`.
 - Training engine: model state + distributed backend. `engine/api.py` protocol, `engine/server.py` scheduling + batching, `engine/spmd.py` rank broadcast, `engine/backend_http.py` subprocess bridge.
-- Sampling: published weights through Stitch bulletin volumes. `inference/bulletin.py` (LoRA adapters), `inference/fft_bulletin.py` (FFT deltas), `providers/modal/*_pool.py`.
+- Sampling: published weights through bulletin volumes. `inference/bulletin.py` (LoRA adapters), `inference/fft_bulletin.py` (FFT deltas), `providers/modal/*_pool.py`. LoRA pools are Stitch runs: `providers/modal/stitch_pool.py` describes the run, `providers/modal/stitch_control.py` publishes adapters to it, and `inference/sglang_plugin.py` adds `inference/lora_server.py` to its SGLang. Full-weight pools use the sync code in `weight_sync/`.
 
 Lanes: GPU ops serialize; `capture_*` runs on the GPU lane, `persist_*`/`publish_*` async off it. Backends must be lock-free: `capture_*` returns detached CPU state the persist call exclusively owns.
 

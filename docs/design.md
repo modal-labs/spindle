@@ -134,8 +134,11 @@ the training engine containers and entire sampling plane (and individual samplin
 To minimize transfer latency, publication format depends on the parameterization:
 
 - **LoRA:** each publication contains the full adapter weights. The adapter is
-  written to the shared Stitch bulletin Volume and can be loaded independently
-  by a sampler replica.
+  written to the shared bulletin Volume. The trainer then tells the pool's
+  Stitch run about it, and every replica copies it to local disk. If a sample
+  reaches a replica without its version, the rollout worker asks Stitch to copy
+  it and retries. Replicas keep the newest three versions of each model that is
+  still training.
 - **Full fine-tuning (FFT):** publications after the base version contain sparse
   weight deltas, as described below.
 
@@ -194,6 +197,12 @@ In full-parameter training, each trained model has its own autoscaling Modal ser
   LoRA adapter snapshots and tracks the latest version (LoRA sampler publication path)
 - [`inference/fft_bulletin.py`](../src/spindle/inference/fft_bulletin.py): stores
   and resolves versioned FFT weight updates (FFT sampler publication path)
+- [`inference/lora_server.py`](../src/spindle/inference/lora_server.py): resolves
+  each sample's policy version to an adapter inside the SGLang server
+- [`providers/modal/stitch_pool.py`](../src/spindle/providers/modal/stitch_pool.py):
+  describes a LoRA pool as a [Stitch](https://github.com/modal-projects/stitch) run
+- [`providers/modal/stitch_control.py`](../src/spindle/providers/modal/stitch_control.py):
+  tells the run which adapter versions its replicas keep on disk
 - [`providers/modal/fft_pool.py`](../src/spindle/providers/modal/fft_pool.py):
   creates, finds, wakes, and stops each FFT model's sampling service using Modal flash proxy
 
