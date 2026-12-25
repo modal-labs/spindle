@@ -310,7 +310,7 @@ def _build_model(
         )
     else:
         preset = build_model(
-            "glm-5.4-mxfp8" if spec.preset == GLM54 else spec.preset,
+            spec.preset,
             device=device,
             weights="pretrained",
             directory=directory,
@@ -354,12 +354,11 @@ def build_executor() -> DistributedExecutor:
             expert_weights, precision["expert_compute"] = expert_formats(
                 spec.preset, device, pretrained=True, lora_rank=spec.max_lora_rank
             )
-        if spec.preset == GLM54:
-            precision["sampler_tp_size"] = spec.ep
         config = loom.TrainingConfig(
             parallelism=layout,
             microbatch_tokens=spec.microbatch_tokens,
             head_chunk_size=spec.head_chunk_size,
+            offload_optimizer_state=spec.offload_optimizer_state,
             activation_checkpointing=ActivationCheckpointing(
                 spec.activation_checkpointing
             ),

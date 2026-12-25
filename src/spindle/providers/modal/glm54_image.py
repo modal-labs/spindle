@@ -9,8 +9,8 @@ from .image_dependencies import (
 from .loom_image import base_image
 from .rollout_image import SGLANG_REPOSITORY
 
-LOOM_COMMIT = "8a8f5ea919f218ecaf54efd27e239d4ad7f49e4b"
-SGLANG_COMMIT = "526700c1027630ead801e06089fbd5abee76521f"
+LOOM_COMMIT = "90f133d2d9f53e866a5d8adb9c32f7d42040705e"
+SGLANG_COMMIT = "a80525887e4162a79b4ff9c3dc8e2876bb5e1512"
 BASE_IMAGE = "lmsysorg/sglang:v1.0.1@sha256:a5e89fd879e37fe08dedf8f764c3a9af54a018350b5e316b73f4dea3942f1850"
 FLASHINFER = "0.7.8"
 SAMPLER_PACKAGES = (
@@ -31,7 +31,7 @@ sampler_image = (
     .entrypoint([])
     .run_commands(
         "python -m pip install --no-cache-dir --no-deps"
-        f" flashinfer-python=={FLASHINFER} nvidia-cudnn-frontend==1.35.1"
+        f" flashinfer-python=={FLASHINFER}"
         " nvidia-nccl-cu13==2.30.7 pillow==11.3.0",
         "python -m pip install --no-cache-dir --no-deps"
         f" --index-url https://flashinfer.ai/whl flashinfer-cubin=={FLASHINFER}",
@@ -53,8 +53,6 @@ sampler_image = (
         {
             "SPINDLE_SGLANG_ADMIN_AUTH": "1",
             "SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND": "python",
-            "SGLANG_DISABLE_CUDNN_CHECK": "1",
-            "SGLANG_ENABLE_LORA_CSGMV_SPLIT_K": "1",
             "SGLANG_REQUIRED_PLUGINS": "",
         }
     )

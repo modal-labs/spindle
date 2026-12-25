@@ -2,7 +2,7 @@ import pytest
 from tinker import LoraConfig
 
 from spindle.backends.loom_config import GLM54, resolve_lora_request
-from spindle.configs.glm54_lora_64k_loom import Config as Glm54Loom
+from spindle.configs.glm54_lora_256k_loom import Config as Glm54Loom
 from spindle.configs.qwen35_4b_lora_32k_loom import Config as Qwen35Loom
 from spindle.deployments import DeploymentConfig, config_path, load
 
@@ -156,6 +156,13 @@ def test_glm54_loom_deployment_targets_shared_outer_strict_loading() -> None:
     trainer = deployment.trainer_settings["loom"]
     sampler = deployment.inference_settings
     assert trainer["preset"] == GLM54
+    assert trainer["max_context_length"] == sampler["context_length"] == 262144
+    assert trainer["microbatch_tokens"] == 262144
+    assert trainer["max_lora_rank"] == sampler["max_lora_rank"] == 64
+    assert trainer["num_adapters"] == 8
+    assert deployment.recipe.sampler_persistence_concurrency == 1
+    assert trainer["head_chunk_size"] == 4096
+    assert trainer["offload_optimizer_state"] == 1.0
     assert trainer["weights_revision"] == "e123c583d8cea643b7fec941d9b4b925a4ca4c2b"
     assert trainer["ep"] == 8 and trainer["cp"] == 8 and trainer["fsdp"] == 8
     assert sampler["experts_shared_outer_loras"] is True
@@ -185,16 +192,16 @@ def test_glm54_keeps_the_output_head_frozen_with_client_defaults() -> None:
         )
 
 
-@pytest.mark.parametrize(
-    "override, message",
-    [
-        ({"loom_cfg.ep": 4}, "ep=8"),
-        ({"sglang_cfg.ep_size": 4}, "TP8 and EP8"),
-        ({"inference_gpus_per_node": 4}, "TP8 and EP8"),
-    ],
-)
-def test_glm54_rejects_unmatched_parallelism(
-    override: dict[str, int], message: str
-) -> None:
-    with pytest.raises(ValueError, match=message):
-        DeploymentConfig.create(Glm54Loom(overrides=override))
+def test_glm54_configures_each_worker_independently() -> None:
+    recipe = Glm54Loom(overrides={"loom_cfg.ep": 4})
+    deployment = DeploymentConfig.create(recipe)
+    assert deployment.trainer_settings["loom"]["ep"] == 4
+    assert deployment.inference_settings["ep_size"] == 8
+
+
+@pytest.mark.parametrize("offload", [-0.1, 1.1, float("nan")])
+def test_loom_rejects_invalid_optimizer_offload(offload: float) -> None:
+    with pytest.raises(ValueError, match="offload_optimizer_state"):
+        DeploymentConfig.create(
+            Glm54Loom(overrides={"loom_cfg.offload_optimizer_state": offload})
+        )

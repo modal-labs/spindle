@@ -19,10 +19,10 @@ def main() -> None:
     timeline("sampler-sglang").mark("sglang_imports_done")
     load_plugins()
     options = json.loads(sys.argv[2])
-    if key := os.environ.get("SPINDLE_SGLANG_ADMIN_KEY"):
-        options["admin_api_key"] = key
     if translate := getattr(sglang_server_args, "translate_renamed_kwargs", None):
         translate(options)
+    if key := os.environ.get("SPINDLE_SGLANG_ADMIN_KEY"):
+        options["admin_api_key"] = key
     # SGLang replaces this backend for some models unless it parsed the flag itself.
     marker = "_moe_a2a_backend_explicitly_set"
     if "moe_a2a_backend" in options and marker in signature(ServerArgs).parameters:

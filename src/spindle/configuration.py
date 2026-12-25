@@ -15,7 +15,8 @@ class LoomConfig(TypedDict, total=False):
     `cp`, `ep` and `fsdp` default to 1. Each GPU processes whole documents
     independently unless you set `cp` to the number of trainer GPUs.
     Each group packs up to `microbatch_tokens` tokens, including padding.
-    Activation checkpointing defaults to `preact_mxfp8`.
+    Activation checkpointing defaults to `preact_mxfp8`. `offload_optimizer_state`
+    sets the fraction of Adam state kept in host memory between steps.
     """
 
     cp: int
@@ -25,6 +26,7 @@ class LoomConfig(TypedDict, total=False):
     activation_checkpointing: LoomActivationCheckpointing
     max_lora_rank: int
     head_chunk_size: int
+    offload_optimizer_state: float
 
 
 def _apply_overrides(values, overrides):

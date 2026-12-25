@@ -25,11 +25,11 @@ The 32K recipes support 32,768 tokens per document and LoRA ranks from 1 through
 
 On B300, GPT-OSS uses MXFP4 for both weights and activations (W4A4) in the routed expert forward pass. Loom uses MXFP8 to compute input gradients for those experts.
 
-The long-context recipes support four concurrent adapters per trainer and four parallel sampler exports. They allow sampling mask and probability capture for score centering. For unfiltered probability capture use `temperature=1`. The sampler returns the 32 most likely tokens and the sampled token without changing the distribution. For other temperatures use greedy sampling or set `top_k` between 1 and 4096.
+GLM-5.4 supports eight concurrent adapters per trainer and publishes one sampler export at a time. The other long-context recipes support four concurrent adapters per trainer and four parallel sampler exports. They allow sampling mask and probability capture for score centering. For unfiltered probability capture use `temperature=1`. The sampler returns the 32 most likely tokens and the sampled token without changing the distribution. For other temperatures use greedy sampling or set `top_k` between 1 and 4096.
 
 | Recipe | Trainer | Microbatch | Per sampler | Max rank | Tinker LoRA settings |
 | --- | --- | ---: | --- | --- | --- |
-| `glm54-lora-64k-loom` | 8 × B300 | 64K | 8 × B300 | 32 | Defaults |
+| `glm54-lora-256k-loom` | 8 × B300 | 256K | 8 × B300 | 64 | Defaults |
 | `qwen4-35b-a3b-lora-64k-loom` | 2 × B300 | 64K | B300 | 64 | Defaults |
 | `qwen4-35b-a3b-lora-256k-loom` | 2 × B300 | 256K | B300 | 64 | Defaults |
 | `deepseek-v41-flash-1214-lora-128k-loom` | 4 × B300 | 128K | 4 × B300 | 32 | `train_unembed=False` |
@@ -38,7 +38,7 @@ The long-context recipes support four concurrent adapters per trainer and four p
 
 Pass the settings in the last column to `service.create_lora_training_client`. DeepSeek trains attention and shared experts. Inkling trains attention and the output head. Both leave routed experts frozen.
 
-The [GLM-5.4 recipe](../src/spindle/configs/glm54_lora_64k_loom.py) trains text adapters on the public MXFP8 weights. It trains attention, dense layers and both shared and routed experts by default. The output head stays frozen even when the SDK sends `train_unembed=True`. To train only attention or only the feed-forward layers, set `train_mlp=False` or `train_attn=False`. The trainer and sampler each compute their own routing and sparse attention choices.
+The [GLM-5.4 recipe](../src/spindle/configs/glm54_lora_256k_loom.py) trains text adapters on the public MXFP8 weights. It trains attention, dense layers and both shared and routed experts by default. The output head stays frozen even when the SDK sends `train_unembed=True`. To train only attention or only the feed-forward layers, set `train_mlp=False` or `train_attn=False`. The trainer and sampler each compute their own routing and sparse attention choices.
 
 If Loom is the only LoRA deployment for a model, you can keep using its Hugging Face ID as `base_model`. Adding a Loom recipe to an existing frontend leaves earlier recipes in place. In that case use the exact recipe name to select Loom. A Hugging Face ID selects the longest context for that training mode.
 

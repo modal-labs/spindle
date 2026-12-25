@@ -33,19 +33,18 @@ SPEC = ModelSpec("tiny", "lora", LoraConfig(rank=4, seed=4))
 ADAM = AdamParams(learning_rate=1e-3)
 
 
-def test_glm54_uses_native_sampler_weights(tmp_path: Path) -> None:
+def test_glm54_uses_the_released_loom_preset(tmp_path: Path) -> None:
     presets = pytest.importorskip("loom.models").PRESETS
-    if "glm-5.4-mxfp8" not in presets:
+    if "glm-5.4" not in presets:
         pytest.skip("Requires the GLM-5.4 Loom image")
-    recipe = load(config_path("glm54-lora-64k-loom"))
+    recipe = load(config_path("glm54-lora-256k-loom"))
     spec = LoomBackendConfig.from_recipe(recipe, str(tmp_path))
     with torch.device("meta"):
         model = _build_model(
             spec, loom.Parallelism(), torch.device("meta"), expert_weights=None
         )
-    assert presets["glm-5.4-mxfp8"].revision == spec.weights_revision
-    assert model.config.native_mxfp8
-    assert model.config.index_fp8
+    assert presets["glm-5.4"].revision == spec.weights_revision
+    assert model.config.expert_dtype == "mxfp8"
     assert model.max_lora_config.train_mlp
     assert not model.max_lora_config.train_unembed
 

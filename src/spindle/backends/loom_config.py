@@ -135,6 +135,9 @@ class LoomBackendConfig(BaseModel):
     max_lora_rank: PositiveInt = 32
     microbatch_tokens: PositiveInt
     head_chunk_size: PositiveInt = 4096
+    offload_optimizer_state: float = Field(
+        default=0.0, ge=0, le=1, exclude_if=lambda value: value == 0
+    )
     cp: PositiveInt = 1
     dp: PositiveInt = Field(default=1, exclude_if=lambda value: value == 1)
     ep: PositiveInt = 1
@@ -196,8 +199,6 @@ class LoomBackendConfig(BaseModel):
             raise ValueError(
                 "Expected a supported Loom preset and its pinned weights revision"
             )
-        if self.preset == GLM54 and self.ep != 8:
-            raise ValueError("GLM-5.4 requires ep=8 to match the sampler")
         if self.max_context_length > model.context:
             raise ValueError(f"{self.preset} supports at most {model.context} tokens")
         if self.dp > 1 and (self.cp, self.ep, self.fsdp) != (1, 1, 1):
