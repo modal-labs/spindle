@@ -110,11 +110,17 @@ modal.App.server = capture
 if platform["storage"].get("assets_environment"):
     expected = deployment_apps.assets_volume(platform)
     deployment_apps.assets_volume = lambda platform: expected
-from spindle.providers.modal.stitch_pool_app import app
+from spindle.providers.modal.stitch_pool_app import app, _server_with_assets
 assert modal.App.server is capture
 if platform["storage"].get("assets_environment"):
     assert mounts["/assets"] is expected
     assert mounts["/checkpoints"] is not expected
+    try:
+        _server_with_assets(capture, expected)(app, volumes={"/checkpoints": expected})
+    except RuntimeError as error:
+        assert "/assets" in str(error)
+    else:
+        raise AssertionError("deployed without the shared assets mount")
 print(app.name, sorted(app.registered_functions), app.registered_classes.keys())
 """
     result = subprocess.run(
@@ -236,6 +242,7 @@ def test_a_replica_with_the_lora_server_becomes_ready(
     replica: Callable[[dict[str, str]], SGLang],
 ) -> None:
     sglang = replica({})
+    assert sglang.endpoint.extra_env["SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION"] == "1"
     sglang.start()
     try:
         response = httpx.get(f"{sglang.endpoint.base_url}/routing-state")

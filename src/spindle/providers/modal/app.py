@@ -14,6 +14,7 @@ from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
 from typing import Any
+from weakref import WeakValueDictionary
 
 import httpx
 import modal
@@ -26,7 +27,11 @@ from spindle.control_plane import ControlPlane, create_control_plane_app
 from spindle.control_plane.usage import SessionUsageWriter
 from spindle.control_plane.deployments import DeploymentRoutes, RegistryUnavailable
 from spindle.control_plane.keys import model_key, placement_key, trainer_demand_key
-from spindle.control_plane.queues import RECENT_WINDOW_S, prune_queue_events
+from spindle.control_plane.queues import (
+    RECENT_WINDOW_S,
+    SharedSnapshot,
+    prune_queue_events,
+)
 from spindle.control_plane.records import ModelRecord
 from spindle.deployments import DeploymentConfig
 from spindle.errors import RequestRejected
@@ -141,6 +146,7 @@ _pool_touches: dict[str, float] = {}
 _lora_pool_gateways: dict[str, tuple[float, str]] = {}
 _lora_pool_checks: dict[str, asyncio.Lock] = {}
 _adapter_publishes: dict[str, asyncio.Task[None]] = {}
+_published_versions = WeakValueDictionary[str, SharedSnapshot[int | None]]()
 _weights_ready: set[str] = set()
 _route_dimensions: dict[str, tuple[int | None, int | None]] = {}
 _weights_starts: dict[str, asyncio.Lock] = {}
@@ -668,7 +674,19 @@ async def _follow_published_version(task: dict, definition: DeploymentConfig) ->
     """
     if not (definition.stitch_lora_pool and task["model_id"] and task.get("latest")):
         return task
-    version = await sampler_storage.published_version(str(task["model_id"]))
+    model_id = str(task["model_id"])
+    published = _published_versions.get(model_id)
+    if published is None:
+        published = _published_versions[model_id] = SharedSnapshot(
+            lambda _: sampler_storage.published_version(model_id),
+            time.monotonic,
+            max_age_s=0,
+        )
+    arrived_at = time.monotonic()
+    read_at, version = await published.get()
+    if read_at < arrived_at:
+        # An in-flight read can predate a save that this sample must see.
+        _, version = await published.get()
     if version is None:
         return task
     return {**task, "publish_version": max(int(task["publish_version"]), version)}

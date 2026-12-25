@@ -136,6 +136,8 @@ def _engine_env(
         **SGLANG_ENV,
         # Split-K speeds up decode-sized LoRA batches on H200 and B200.
         "SGLANG_ENABLE_LORA_CSGMV_SPLIT_K": "1",
+        # A plain HTTP check can pass while the scheduler is stuck.
+        "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "1",
         **env,
         ADAPTERS_ENV: BULLETIN_ROOT,
         "SGLANG_LORA_BACKFILL_ROOTS": BULLETIN_ROOT,

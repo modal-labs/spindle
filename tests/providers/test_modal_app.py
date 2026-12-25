@@ -1202,6 +1202,45 @@ def test_a_replaced_run_is_started_again_before_the_sample_retries(
     )
 
 
+def test_latest_samples_share_only_reads_started_after_they_arrive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    definition = asyncio.run(modal_app.module_for(LORA_DEFINITION))
+    task = {"model_id": "model-a", "publish_version": 1, "latest": True}
+    started, release = asyncio.Event(), asyncio.Event()
+    observed: list[int] = []
+    committed = 2
+
+    async def read_file(_: str) -> AsyncIterator[bytes]:
+        observed.append(committed)
+        pointer = VersionRef("model-a", committed).identity.encode()
+        started.set()
+        await release.wait()
+        yield pointer
+
+    volume = Mock(spec=modal.Volume)
+    volume.read_file.aio = read_file
+    monkeypatch.setattr(modal_app, "sampler_storage", ModalSamplerStorage(volume))
+
+    async def run() -> None:
+        nonlocal committed
+        before = asyncio.gather(
+            *(modal_app._follow_published_version(task, definition) for _ in range(50))
+        )
+        await asyncio.wait_for(started.wait(), timeout=5)
+        committed = 3
+        after = asyncio.gather(
+            *(modal_app._follow_published_version(task, definition) for _ in range(50))
+        )
+        release.set()
+        assert {r["publish_version"] for r in await before} == {2}
+        assert {r["publish_version"] for r in await after} == {3}
+
+    asyncio.run(run())
+    assert observed == [2, 3]
+
+
 @pytest.mark.parametrize("api", ["sample", "openai"])
 def test_a_latest_client_gets_the_new_version_when_the_trainer_could_not_announce_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, api: str

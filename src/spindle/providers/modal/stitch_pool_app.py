@@ -19,9 +19,10 @@ def _server_with_assets[**P, R](
 ) -> Callable[P, R]:
     @same_signature(server)
     def with_assets(*args: P.args, **options: P.kwargs) -> R:
-        volumes = options.get("volumes")
-        if isinstance(volumes, dict) and "/assets" in volumes:
-            volumes["/assets"] = assets
+        volumes = options["volumes"]
+        if not isinstance(volumes, dict) or "/assets" not in volumes:
+            raise RuntimeError("Stitch did not declare the expected /assets mount")
+        volumes["/assets"] = assets
         return server(*args, **options)
 
     return with_assets
