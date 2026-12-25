@@ -10,8 +10,6 @@ from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
 import httpx
-from stitch.publish import constrain_request
-from stitch.types import VersionRef
 
 if TYPE_CHECKING:
     from .native_router import NativeRouter as Router
@@ -30,6 +28,8 @@ from spindle.stability import (
 )
 from spindle.stability.config import sampling_filter_state
 from spindle.stability.store import gather_or_cancel
+from spindle.weight_sync.publish import constrain_request
+from spindle.weight_sync.types import VersionRef
 
 RETRY_INITIAL_DELAY_SECONDS = 1.0
 RETRY_MAX_DELAY_SECONDS = 5.0
@@ -387,7 +387,6 @@ async def _sample_one(
         if model_id is not None:
             constrain_request(
                 body,
-                headers,
                 latest=int(version) if latest else None,  # ty: ignore[invalid-argument-type]
                 exact=None if latest else int(version),  # ty: ignore[invalid-argument-type]
             )
@@ -572,7 +571,6 @@ async def openai_task(
         body["weight_run_id"] = model_id
         constrain_request(
             body,
-            headers,
             latest=version if latest else None,
             exact=None if latest else version,
         )

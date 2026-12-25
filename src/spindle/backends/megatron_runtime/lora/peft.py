@@ -12,9 +12,9 @@ import torch.distributed as dist
 from megatron.bridge.peft.multi_lora_layers import expose_adapter_slot
 from megatron.core import parallel_state
 from safetensors.torch import save_file
-from stitch.types import VersionRef
 
 from spindle.inference.bulletin import SnapshotBulletin
+from spindle.weight_sync.types import VersionRef
 
 from .bridge import patch_megatron_model
 

@@ -14,7 +14,6 @@ from typing import Any
 import httpx
 import modal
 from huggingface_hub import snapshot_download
-from stitch.pools.modal_flash import ModalFlashPool
 
 from spindle.control_plane import ControlPlane, create_control_plane_app
 from spindle.control_plane.usage import SessionUsageWriter
@@ -34,6 +33,7 @@ from spindle.startup_timing import StartupTimeline
 from spindle.telemetry.otlp import sample_trace
 from spindle.usage import label_keys_from_env, meter_sample, usage_window
 from spindle.version import COMMIT_ENV, deployment_tag, source_commit
+from spindle.weight_sync.modal_flash import ModalFlashPool
 
 from .app_tags import app_tags
 from .capture_store import ModalDictCaptureStore, model_route_dimensions

@@ -3,8 +3,6 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from stitch.sync import ConstraintUnmet
-from stitch.types import VersionConstraint, VersionRef
 
 from spindle.inference.scoped_sidecar import (
     AssignedReconciler,
@@ -13,6 +11,8 @@ from spindle.inference.scoped_sidecar import (
     _expected_run,
 )
 from spindle.providers.modal.scoped_assignment import claim_model
+from spindle.weight_sync.sync import ConstraintUnmet
+from spindle.weight_sync.types import VersionConstraint, VersionRef
 
 
 class Registry:
@@ -96,7 +96,7 @@ def test_retry_after_spawn_failure_keeps_assignment():
     asyncio.run(check())
 
 
-def test_stitch_run_switch_drains_old_requests_and_gates_new_identity():
+def test_run_switch_drains_old_requests_and_gates_new_identity():
     async def check():
         events = []
 

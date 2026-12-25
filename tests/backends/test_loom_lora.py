@@ -13,7 +13,6 @@ from unittest.mock import Mock
 import pytest
 import torch
 from safetensors.torch import load_file, save_file
-from stitch.types import VersionRef
 from tinker import AdamParams, Datum, LoraConfig, ModelInput, TensorData
 
 from spindle.backends.contract import ForwardBatch, ForwardItem, ModelSpec
@@ -26,6 +25,7 @@ from spindle.inference.bulletin import SnapshotBulletin
 loom = pytest.importorskip("loom")
 
 from spindle.backends.loom_lora import LoomBackend, _build_model  # noqa: E402
+from spindle.weight_sync.types import VersionRef  # noqa: E402
 
 SPEC = ModelSpec("tiny", "lora", LoraConfig(rank=4, seed=4))
 ADAM = AdamParams(learning_rate=1e-3)

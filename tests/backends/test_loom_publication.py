@@ -12,7 +12,6 @@ import pytest
 import torch
 import torch.distributed.checkpoint as dcp
 from safetensors.torch import load_file, save_file
-from stitch.types import VersionRef
 from tinker import LoraConfig
 
 from spindle.backends.loom_hf_checkpoint import peft_tensors, read_checkpoint
@@ -30,6 +29,7 @@ from spindle.backends.loom_sampler_publisher import (
 )
 from spindle.inference.bulletin import SnapshotBulletin
 from spindle.providers.modal.checkpoint_storage import RETIRING_PREFIX
+from spindle.weight_sync.types import VersionRef
 
 
 def test_failed_overwrite_preserves_last_checkpoint(tmp_path: Path) -> None:

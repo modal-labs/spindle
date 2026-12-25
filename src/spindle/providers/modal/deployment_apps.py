@@ -750,7 +750,7 @@ class RolloutServer:
                 )
                 self.busy_poll = poll_busy(usage, busy)
         if fft is None:
-            # FFT sidecars run Stitch's commit-aware watchdog; LoRA sidecars do not.
+            # FFT sidecars run a commit-aware watchdog; LoRA sidecars do not.
             watch_health(
                 "http://127.0.0.1:8001/health",
                 sidecar=self.sidecar,

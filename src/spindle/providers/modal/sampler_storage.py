@@ -18,12 +18,12 @@ import shutil
 import tempfile
 
 import modal
-from stitch.types import VersionRef
 
 from spindle.control_plane.records import SamplerArtifactRecord
 from spindle.control_plane.service import path_component
 from spindle.errors import RecordNotFound, SequenceConflict
 from spindle.inference.bulletin import PEFT_FILES, SnapshotBulletin
+from spindle.weight_sync.types import VersionRef
 
 BULLETIN_ROOT = "/bulletin"
 

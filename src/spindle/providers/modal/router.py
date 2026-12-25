@@ -1,8 +1,7 @@
 """Discover Modal workers; the native router owns observations and dispatch."""
 
-from stitch.pools.modal_flash import list_flash_containers_async
-
 from spindle.inference.native_router import NativeRouter
+from spindle.weight_sync.modal_flash import list_flash_containers_async
 
 from .fft_pool import proxy_auth_headers
 

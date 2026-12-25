@@ -15,7 +15,6 @@ import modal
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from stitch.types import VersionConstraint, VersionRef
 
 from spindle.stability import (
     SGLANG_CAPTURE_META_KEYS,
@@ -23,6 +22,7 @@ from spindle.stability import (
     CaptureStore,
 )
 from spindle.startup_timing import timeline
+from spindle.weight_sync.types import VersionConstraint, VersionRef
 
 from .affinity import apply_affinity, read_rank_count
 from .bulletin import SnapshotBulletin, SnapshotNotFound

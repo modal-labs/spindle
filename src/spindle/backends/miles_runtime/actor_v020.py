@@ -34,10 +34,10 @@ from miles.ray.specs import train as train_specs
 from miles.utils import distributed_utils
 from miles.utils.replay_base import routing_replay_manager
 from miles.utils.workers.rpc.common.metadata import rpc
-from stitch.types import VersionRef
 
 from spindle.backends.score_centering import REPLAY_LOSSES
 from spindle.inference.bulletin import SnapshotBulletin
+from spindle.weight_sync.types import VersionRef
 
 from .actor_shared import (
     ProfiledActor,

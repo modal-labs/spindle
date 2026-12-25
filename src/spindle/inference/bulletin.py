@@ -13,7 +13,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from stitch.types import VersionRef, decide_pointer_move
+from spindle.weight_sync.types import VersionRef, decide_pointer_move
+
 
 PEFT_FILES = ("adapter_model.safetensors", "adapter_config.json")
 _MANIFEST = "snapshot.json"

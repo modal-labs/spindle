@@ -13,8 +13,9 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from stitch.stores.base import Store
-from stitch.types import VersionManifest, VersionRef, decide_pointer_move
+from spindle.weight_sync.store import Store
+from spindle.weight_sync.types import VersionManifest, VersionRef, decide_pointer_move
+
 
 _INDEX = "model.safetensors.index.json"
 _MANIFEST = "snapshot.json"

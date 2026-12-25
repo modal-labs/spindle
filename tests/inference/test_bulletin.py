@@ -2,13 +2,13 @@ import asyncio
 import json
 
 import pytest
-from stitch.types import PointerRewind, VersionRef
 
 from spindle.inference import bulletin
 from spindle.inference.bulletin import (
     ImmutableSnapshotError,
     SnapshotBulletin,
 )
+from spindle.weight_sync.types import PointerRewind, VersionRef
 
 
 def export(tmp_path, name: str, payload: bytes):

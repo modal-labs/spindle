@@ -9,10 +9,10 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import modal
-from stitch.pools.modal_flash import ModalFlashPool
 
 from spindle.startup_timing import StartupTimeline
 from spindle.version import deployment_tag
+from spindle.weight_sync.modal_flash import ModalFlashPool
 
 from .deployment_configs import (
     PLATFORM_ENV,

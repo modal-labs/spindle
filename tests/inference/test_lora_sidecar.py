@@ -7,7 +7,6 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from starlette.requests import ClientDisconnect
-from stitch.types import VersionRef
 
 from spindle.inference.bulletin import SnapshotBulletin
 from spindle.inference.lora_sidecar import (
@@ -17,6 +16,7 @@ from spindle.inference.lora_sidecar import (
 )
 from spindle.inference.sampling import sample_task
 from spindle.stability import SGLANG_CAPTURE_META_KEYS, InMemoryCaptureStore
+from spindle.weight_sync.types import VersionRef
 
 
 def test_generation_concurrency_does_not_block_health_or_metrics(tmp_path):

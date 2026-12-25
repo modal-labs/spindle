@@ -7,13 +7,13 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
-from stitch.types import VersionRef
 
 from spindle.control_plane import ControlPlane, create_control_plane_app
 from spindle.control_plane import http as control_http
 from spindle.inference.bulletin import SnapshotBulletin
 from spindle.providers.local import InMemoryKeyValueStore, LocalEnginePlatform
 from spindle.providers.modal.sampler_storage import ModalSamplerStorage
+from spindle.weight_sync.types import VersionRef
 from tests.control_plane.test_http import DEFINITIONS
 from tests.control_plane.test_sampler_exports import (
     BASE_MODEL,

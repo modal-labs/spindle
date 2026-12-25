@@ -11,9 +11,9 @@ from dataclasses import dataclass, replace
 
 import torch
 from safetensors.torch import save
-from stitch.types import VersionRef
 
 from spindle.inference.bulletin import SnapshotBulletin
+from spindle.weight_sync.types import VersionRef
 
 from .loom_config import INKLING, inkling_sampler_target
 from .loom_hf_checkpoint import (

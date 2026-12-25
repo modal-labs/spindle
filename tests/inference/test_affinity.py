@@ -6,7 +6,6 @@ from unittest.mock import patch
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from stitch.types import VersionRef
 
 from spindle.inference.affinity import read_rank_count
 from spindle.inference.bulletin import SnapshotBulletin
@@ -14,6 +13,7 @@ from spindle.inference.full_sidecar import AffinityEngine
 from spindle.inference.lora_sidecar import create_app
 from spindle.inference.sampling import sample_task
 from spindle.stability import InMemoryCaptureStore
+from spindle.weight_sync.types import VersionRef
 
 
 @pytest.mark.parametrize("kind", ["lora", "full"])

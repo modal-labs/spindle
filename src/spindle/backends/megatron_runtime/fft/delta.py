@@ -18,7 +18,6 @@ import xxhash
 import zstandard
 from safetensors import safe_open
 from safetensors.numpy import save
-from stitch.types import VersionKind, VersionManifest, VersionRef
 
 from spindle.backends.fft_publication import (
     bulletin_board,
@@ -26,6 +25,7 @@ from spindle.backends.fft_publication import (
     publish_staged,
 )
 from spindle.inference.fft_bulletin import FFTSnapshotBulletin
+from spindle.weight_sync.types import VersionKind, VersionManifest, VersionRef
 
 _INDEX = "model.safetensors.index.json"
 _MAX_SHARD_BYTES = 512 << 20

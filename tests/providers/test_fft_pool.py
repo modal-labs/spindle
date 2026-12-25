@@ -2,9 +2,9 @@ import subprocess
 from types import SimpleNamespace
 
 import pytest
-from stitch.types import VersionRef
 
 from spindle.providers.modal import fft_pool
+from spindle.weight_sync.types import VersionRef
 
 
 def test_latest_pool_wakes_through_flash_gateway(monkeypatch) -> None:
