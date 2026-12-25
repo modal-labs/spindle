@@ -33,7 +33,7 @@ class Config(BaseConfig):
     inference_gpu = "B300"
     inference_gpus_per_node = 8
     inference_cpu = 40
-    inference_memory_mib = 1_310_720
+    inference_memory_mib = 1_572_864
     inference_disk_mib = 900_000
     inference_max_replicas = 1
     inference_startup_timeout_s = 7200
@@ -48,6 +48,8 @@ class Config(BaseConfig):
         "moe_runner_backend": "lora_cutedsl",
         "lora_strict_loading": True,
         "quantization": "mxfp8",
+        # Split-K tuning changes prefix scores when the batch crosses 32 rows.
+        "flashinfer_autotune_skip_ops": ["mxfp8_gemm"],
         "attention_backend": "dsa",
         "dsa_prefill_backend": "trtllm",
         "dsa_decode_backend": "trtllm",
@@ -64,8 +66,7 @@ class Config(BaseConfig):
         "max_queued_requests": 512,
         "max_loaded_loras": 9,
         "max_loras_per_batch": 9,
-        "mem_fraction_static": 0.74,
-        "weight_loader_disable_mmap": False,
+        "mem_fraction_static": 0.75,
         "model_loader_extra_config": '{"num_threads":2}',
     }
 
