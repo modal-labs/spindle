@@ -17,6 +17,7 @@ from spindle.inference.sglang_plugin import (
     FRONTEND_ENV,
     OPTIONS_ENV,
     POOL_APP_ENV,
+    REQUIRED_FLAG,
 )
 
 from .deployment_apps import deployment_env, gpu_request
@@ -67,6 +68,7 @@ def run_config(
             # Stitch reads these flags; the plugin applies the rest.
             server_args={
                 "--enable-lora": "",
+                REQUIRED_FLAG: "",
                 "--max-loras-per-batch": str(options["max_loras_per_batch"]),
                 # Keep SGLang's own defaults where the launcher's differ.
                 "--model-loader-extra-config": "{}",

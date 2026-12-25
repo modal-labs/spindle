@@ -52,6 +52,7 @@ class LoraMiddleware:
         host: ASGIApp,
         adapters: Path,
         tokenizer: bool = True,
+        admin_key: str | None = None,
     ) -> None:
         async def engine(scope: Scope, receive: Receive, send: Send) -> None:
             # SGLang's handlers read their state from the outer application.
@@ -62,6 +63,7 @@ class LoraMiddleware:
             adapters,
             transport=StreamingASGITransport(engine),
             tokenizer=tokenizer,
+            admin_key=admin_key,
         )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -88,6 +90,7 @@ def create_app(
     *,
     transport: httpx.AsyncBaseTransport,
     tokenizer: bool = True,
+    admin_key: str | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
@@ -96,6 +99,8 @@ def create_app(
             timeout=3000,
             trust_env=False,
             transport=transport,
+            # Some SGLang releases check the key on calls from inside the server too.
+            headers={"Authorization": f"Bearer {admin_key}"} if admin_key else {},
         )
         app.state.registered_adapters = {}
         app.state.adapter_loads = {}

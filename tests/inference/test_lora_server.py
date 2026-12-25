@@ -781,6 +781,7 @@ def test_middleware_adds_the_lora_routes_to_a_running_server(
 
     @host.post("/load_lora_adapter")
     async def load(request: Request) -> dict:
+        assert request.headers["authorization"] == "Bearer key"
         events.append((await request.json())["lora_name"])
         return {"success": True}
 
@@ -795,7 +796,11 @@ def test_middleware_adds_the_lora_routes_to_a_running_server(
         return "ok"
 
     host.add_middleware(
-        LoraMiddleware, host=host, adapters=adapters, tokenizer=tokenizer
+        LoraMiddleware,
+        host=host,
+        adapters=adapters,
+        tokenizer=tokenizer,
+        admin_key="key",
     )
     with TestClient(host) as client:
         assert client.get("/health").json() == "ok"

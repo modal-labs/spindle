@@ -1,10 +1,16 @@
 import json
 import os
+import socket
 import subprocess
 import sys
+from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path
 
+import httpx
 import pytest
 from stitch import RunConfig
+from stitch.sglang import SGLang
 
 from spindle.deployments import DeploymentConfig, config_path, load
 from spindle.inference import sglang_plugin
@@ -69,3 +75,126 @@ print(app.name, sorted(app.registered_functions), app.registered_classes.keys())
     assert result.stdout.startswith("stitch-spindle-lora-qwen35-9b-lora-16k ")
     assert "EnginePool" in result.stdout
     assert "Control" in result.stdout
+
+
+# The parts of SGLang that start a server, with its handling of plugin errors.
+FAKE_SGLANG = {
+    "launch_server.py": """
+import sys
+import uvicorn
+from sglang.srt.entrypoints.http_server import app
+from sglang.srt.plugins import load_plugins
+from sglang.srt.server_args import prepare_server_args
+
+load_plugins()
+args = prepare_server_args(sys.argv[1:])
+uvicorn.run(app, port=int(args.port))
+""",
+    "srt/plugins.py": """
+import logging
+import os
+from importlib.metadata import entry_points
+
+def load_plugins():
+    allowed = os.environ.get("SGLANG_PLUGINS")
+    for entry in entry_points(group="sglang.srt.plugins"):
+        if allowed and entry.name not in allowed.split(","):
+            continue
+        try:
+            entry.load()()
+        except Exception:
+            logging.exception("Failed to load plugin %s", entry.name)
+""",
+    "srt/server_args.py": """
+from argparse import ArgumentParser
+from dataclasses import dataclass
+
+FLAGS = (
+    "admin-api-key decode-log-interval dist-timeout enable-cache-report enable-lora "
+    "enable-metrics host max-loras-per-batch model-loader-extra-config model-path port "
+    "tokenizer-backend weight-version"
+)
+
+@dataclass
+class ServerArgs:
+    port: str
+    admin_api_key: str
+
+    @staticmethod
+    def add_cli_args(parser):
+        for flag in FLAGS.split():
+            parser.add_argument(f"--{flag}", nargs="?")
+
+    @classmethod
+    def from_cli_args(cls, args):
+        return cls(args.port, args.admin_api_key)
+
+def prepare_server_args(argv):
+    parser = ArgumentParser()
+    ServerArgs.add_cli_args(parser)
+    return ServerArgs.from_cli_args(parser.parse_args(argv))
+""",
+    "srt/entrypoints/http_server.py": """
+from fastapi import FastAPI
+
+app = FastAPI()
+
+@app.get("/health")
+def health():
+    return "ok"
+""",
+}
+
+
+@pytest.fixture
+def replica(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Callable[[dict[str, str]], SGLang]:
+    """Start replicas the way Stitch does, from an image with the plugin installed."""
+    for name, source in FAKE_SGLANG.items():
+        path = tmp_path / "sglang" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source)
+    sglang_plugin.install(tmp_path, tmp_path)
+    monkeypatch.setenv("PATH", str(Path(sys.executable).parent), prepend=os.pathsep)
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path), prepend=os.pathsep)
+    monkeypatch.setenv("MODAL_SERVER_URL", "http://127.0.0.1:9")
+    run = stitch_run(DeploymentConfig.create(load(config_path("qwen35-9b-lora-16k"))))
+
+    def create(env: dict[str, str]) -> SGLang:
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        options = {sglang_plugin.OPTIONS_ENV: "{}"}
+        engine = replace(run.engine, env={**run.engine.env, **options, **env})
+        sglang = SGLang("/model", -1, port, engine, startup_timeout=30, engine_id="a")
+        sglang.endpoint.health_poll_interval = 0.1
+        return sglang
+
+    return create
+
+
+def test_a_replica_with_the_lora_server_becomes_ready(
+    replica: Callable[[dict[str, str]], SGLang],
+) -> None:
+    sglang = replica({})
+    sglang.start()
+    try:
+        response = httpx.get(f"{sglang.endpoint.base_url}/routing-state")
+        assert response.json()["active"] == 0
+    finally:
+        sglang.stop()
+
+
+@pytest.mark.parametrize("failure", ["skipped", "import error"])
+def test_a_replica_without_the_lora_server_never_becomes_ready(
+    replica: Callable[[dict[str, str]], SGLang], tmp_path: Path, failure: str
+) -> None:
+    env = {}
+    if failure == "skipped":
+        env["SGLANG_PLUGINS"] = "other"
+    else:
+        [entry_points] = tmp_path.glob("*.dist-info/entry_points.txt")
+        entry_points.write_text("[sglang.srt.plugins]\nspindle = missing:activate\n")
+    with pytest.raises(subprocess.CalledProcessError):
+        replica(env).start()

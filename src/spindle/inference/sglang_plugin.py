@@ -13,19 +13,20 @@ import multiprocessing
 import os
 import sysconfig
 import threading
-from argparse import Namespace
+from argparse import ArgumentParser, Namespace
 from inspect import signature
 from pathlib import Path
 from typing import Any
 
 import httpx
+from fastapi import FastAPI
 
 from spindle.providers.modal.usage import upload_sink
 from spindle.startup_timing import SAMPLER_COMPONENT, timeline
 from spindle.usage import ContainerUsage, UsageMeter, poll_busy
 
 from .lora_server import LoraMiddleware
-from .serving import server_arguments, sglang_busy
+from .serving import LORA_PLUGIN, server_arguments, sglang_busy
 
 PLUGIN_GROUP = "sglang.srt.plugins"
 ADAPTERS_ENV = "SPINDLE_ADAPTERS_ROOT"
@@ -33,6 +34,9 @@ FRONTEND_ENV = "SPINDLE_FRONTEND"
 POOL_APP_ENV = "SPINDLE_POOL_APP"
 BASE_MODEL_ENV = "SPINDLE_BASE_MODEL"
 OPTIONS_ENV = "SPINDLE_SGLANG_OPTIONS"
+# Only the plugin defines this flag, so SGLang exits at startup when the plugin did
+# not load. It would otherwise serve base weights.
+REQUIRED_FLAG = "--spindle-lora-server"
 SERVER_URL = "http://127.0.0.1:8000"
 
 logger = logging.getLogger(__name__)
@@ -47,13 +51,11 @@ def activate() -> None:
         from sglang.srt.entrypoints.http_server import app
         from sglang.srt.server_args import ServerArgs
 
-        options = json.loads(os.environ[OPTIONS_ENV])
-        _set_server_args(ServerArgs, options)
-        app.add_middleware(
-            LoraMiddleware,
-            host=app,
+        _add_lora_server(
+            app,
+            ServerArgs,
+            options=json.loads(os.environ[OPTIONS_ENV]),
             adapters=Path(os.environ[ADAPTERS_ENV]),
-            tokenizer=not options.get("skip_tokenizer_init"),
         )
     except Exception as error:
         # SGLang only logs plugin errors, and would then serve base weights.
@@ -64,20 +66,35 @@ def activate() -> None:
     ).start()
 
 
-def _set_server_args(server_args: type, options: dict[str, Any]) -> None:
-    """Apply the recipe's options after SGLang parses its command line.
+def _add_lora_server(
+    app: FastAPI, server_args: type, *, options: dict[str, Any], adapters: Path
+) -> None:
+    """Apply the recipe's options and add the LoRA server once SGLang parses its flags.
 
     Some options have no flag for every value, and flags differ between SGLang images.
     """
     arguments = server_arguments(options, signature(server_args).parameters)
     if unknown := arguments.keys() - signature(server_args).parameters.keys():
         raise ValueError(f"this SGLang has no options {sorted(unknown)}")
+    add_cli_args = server_args.add_cli_args
     from_cli_args = server_args.from_cli_args
+
+    def with_required_flag(parser: ArgumentParser) -> None:
+        add_cli_args(parser)
+        parser.add_argument(REQUIRED_FLAG, action="store_true")
 
     def with_options(args: Namespace) -> object:
         vars(args).update(arguments)
+        app.add_middleware(
+            LoraMiddleware,
+            host=app,
+            adapters=adapters,
+            tokenizer=not options.get("skip_tokenizer_init"),
+            admin_key=args.admin_api_key,
+        )
         return from_cli_args(args)
 
+    server_args.add_cli_args = staticmethod(with_required_flag)
     server_args.from_cli_args = with_options
 
 
@@ -120,7 +137,7 @@ def install(site_packages: Path, source_root: Path) -> None:
         "Metadata-Version: 2.1\nName: spindle-sglang-plugin\nVersion: 1\n"
     )
     (metadata / "entry_points.txt").write_text(
-        f"[{PLUGIN_GROUP}]\nspindle = spindle.inference.sglang_plugin:activate\n"
+        f"[{PLUGIN_GROUP}]\n{LORA_PLUGIN} = spindle.inference.sglang_plugin:activate\n"
     )
 
 

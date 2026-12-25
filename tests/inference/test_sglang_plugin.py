@@ -2,8 +2,9 @@
 
 import json
 import sys
-from argparse import Namespace
+from argparse import ArgumentParser, Namespace
 from importlib.metadata import distributions
+from inspect import signature
 from pathlib import Path
 from types import ModuleType
 
@@ -23,6 +24,7 @@ class ServerArgs:
         tp_size: int = 1,
         dp_size: int = 1,
         enable_dp_attention: bool = False,
+        admin_api_key: str | None = None,
     ) -> None:
         self.model_path = model_path
         self.context_length = context_length
@@ -31,9 +33,15 @@ class ServerArgs:
         self.dp_size = dp_size
         self.enable_dp_attention = enable_dp_attention
 
+    @staticmethod
+    def add_cli_args(parser: ArgumentParser) -> None:
+        parser.add_argument("--model-path")
+        parser.add_argument("--admin-api-key")
+
     @classmethod
     def from_cli_args(cls, args: Namespace) -> "ServerArgs":
-        return cls(**vars(args))
+        names = signature(cls).parameters.keys() & vars(args).keys()
+        return cls(**{name: getattr(args, name) for name in names})
 
 
 @pytest.fixture
@@ -71,7 +79,12 @@ def test_plugin_applies_the_recipe_and_adds_the_lora_server(
     monkeypatch.setenv(sglang_plugin.OPTIONS_ENV, json.dumps(options))
     sglang_plugin.activate()
     parsed = server_args.from_cli_args(
-        Namespace(model_path="/assets/model", context_length=8, enable_multimodal=None)
+        Namespace(
+            model_path="/assets/model",
+            context_length=8,
+            enable_multimodal=None,
+            admin_api_key="key",
+        )
     )
     assert vars(parsed) == {
         "model_path": "/assets/model",
