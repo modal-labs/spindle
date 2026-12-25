@@ -21,12 +21,12 @@ from spindle.stability import (
     SGLANG_CAPTURE_META_KEYS,
     CapturePlan,
     CaptureStore,
-    extract_captured_sequence,
 )
 from spindle.startup_timing import timeline
 
 from .affinity import apply_affinity, read_rank_count
 from .bulletin import SnapshotBulletin, SnapshotNotFound
+from .capture import extract_capture
 from .request_replay import RequestReplay
 from .streaming import ClosingStreamingResponse
 
@@ -335,14 +335,18 @@ def create_app(
                         status_code=500,
                     )
                 try:
-                    await _persist_capture(
-                        capture_store,
+                    capture = await asyncio.to_thread(
+                        extract_capture,
                         body,
-                        payload.get("input_ids") or (),
-                        capture_spec,
+                        [int(t) for t in payload.get("input_ids") or ()],
+                        sequence_id=str(capture_spec["sequence_id"]),
+                        session_id=str(capture_spec["session_id"]),
+                        temperature=float(capture_spec.get("temperature", 1.0)),
+                        plan=CapturePlan.model_validate(capture_spec["plan"]),
                         num_layers=capture_num_layers,
                         experts_per_token=capture_experts_per_token,
                     )
+                    await capture_store.write_sequence(capture)
                 except ValueError as exc:
                     return JSONResponse({"error": str(exc)}, status_code=400)
         return JSONResponse(
@@ -574,56 +578,6 @@ def _is_aborted_generation(body: dict) -> bool:
     if isinstance(finish, dict):
         finish = finish.get("type")
     return finish == "abort"
-
-
-def _response_tokens(body: dict) -> list[int]:
-    meta = body.get("meta_info") or {}
-    token_logprobs = meta.get("output_token_logprobs")
-    if token_logprobs:
-        return [
-            int(item["token_id"]) if isinstance(item, dict) else int(item[1])
-            for item in token_logprobs
-        ]
-    return [int(token) for token in (body.get("output_ids") or ())]
-
-
-async def _persist_capture(
-    store: CaptureStore,
-    body: dict,
-    input_ids: list[int] | tuple[int, ...],
-    spec: dict,
-    *,
-    num_layers: int | None = None,
-    experts_per_token: int | None = None,
-) -> None:
-    meta = body.setdefault("meta_info", {})
-    plan = CapturePlan.model_validate(spec["plan"])
-    if plan.use_output_top_logprobs:
-        top = meta.pop("output_top_logprobs", None)
-        selected = meta.get("output_token_logprobs")
-        if top is None or selected is None or any(not row for row in top):
-            raise ValueError("sampler did not return output top logprobs")
-        meta["output_token_sampling_mask"] = [
-            [item[1] for item in row[:32]] for row in top
-        ]
-        meta["output_token_sampling_logprobs"] = [
-            [item[0] for item in row[:32]] for row in top
-        ]
-        meta["output_token_sampling_selected_logprobs"] = [item[0] for item in selected]
-    captured = await asyncio.to_thread(
-        extract_captured_sequence,
-        meta,
-        [int(t) for t in input_ids],
-        _response_tokens(body),
-        session_id=str(spec["session_id"]),
-        sequence_id=str(spec["sequence_id"]),
-        temperature=float(spec.get("temperature", 1.0)),
-        plan=plan,
-        num_layers=num_layers,
-        experts_per_token=experts_per_token,
-        strip_meta=True,
-    )
-    await store.write_sequence(captured)
 
 
 def main() -> None:

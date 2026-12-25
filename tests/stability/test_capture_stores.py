@@ -5,9 +5,12 @@ import math
 from collections.abc import AsyncGenerator
 from types import SimpleNamespace
 
+import httpx
 import numpy as np
 import pytest
 
+from spindle.errors import RequestRejected
+from spindle.inference.sampling import sample_task
 from spindle.providers.modal.capture_store import ModalDictCaptureStore
 from spindle.stability import CapturedSequence, CaptureStore, InMemoryCaptureStore
 
@@ -255,3 +258,64 @@ def test_retry_attempt_id_prevents_chunk_mixing() -> None:
         assert len(route_keys) >= 2
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        (OSError, RuntimeError),
+        (ValueError, RequestRejected),
+        (asyncio.CancelledError, asyncio.CancelledError),
+    ],
+)
+def test_failed_rollout_write_preserves_previous_capture(
+    failure: type[BaseException], expected: type[BaseException]
+) -> None:
+    handle = _FakeModalDict("session")
+    store = ModalDictCaptureStore(app_id="ap-test", dict_factory=lambda _: handle)
+    task = {
+        "request_id": "r",
+        "session_id": "s",
+        "capture_plan": {"sampling_mask": True},
+        "payload": {"prompt": {"chunks": [{"type": "encoded_text", "tokens": [1]}]}},
+    }
+
+    def reply(token: int) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "meta_info": {
+                    "output_token_logprobs": [[-0.1, token]],
+                    "output_token_sampling_mask": [[token]],
+                    "output_token_sampling_logprobs": [-0.1],
+                }
+            },
+        )
+
+    async def run() -> None:
+        responses = iter([reply(5), reply(6)])
+        transport = httpx.MockTransport(lambda _: next(responses))
+        await sample_task(
+            task, "https://rollout", capture_store=store, transport=transport
+        )
+        put = handle.put.aio
+
+        async def fail_header(key: str, value: object) -> None:
+            if key.startswith("hdr:"):
+                raise failure("capture interrupted")
+            await put(key, value)
+
+        handle.put.aio = fail_header
+        with pytest.raises(expected):
+            await sample_task(
+                task, "https://rollout", capture_store=store, transport=transport
+            )
+        capture = await store.read_sequence("s", "r:0")
+        assert capture is not None and capture.sampling_mask_ids is not None
+        assert (
+            capture.response_tokens.tolist()
+            == capture.sampling_mask_ids.tolist()
+            == [5]
+        )
+
+    asyncio.run(run())

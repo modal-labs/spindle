@@ -1,5 +1,7 @@
 import asyncio
+import base64
 import json
+from pathlib import Path
 
 import httpx
 import pytest
@@ -13,6 +15,7 @@ from spindle.inference.lora_sidecar import (
     MAX_INLINE_STAMP_BYTES,
     create_app,
 )
+from spindle.inference.sampling import sample_task
 from spindle.stability import SGLANG_CAPTURE_META_KEYS, InMemoryCaptureStore
 
 
@@ -908,7 +911,7 @@ def test_sidecar_weight_version_at_inline_limit(
 
 
 @pytest.mark.parametrize("with_lora", [False, True])
-def test_sidecar_captures_oversized_response(tmp_path, with_lora) -> None:
+def test_legacy_worker_sidecar_capture(tmp_path: Path, with_lora: bool) -> None:
     bulletin = _publish(tmp_path, 5)
     store = InMemoryCaptureStore()
 
@@ -949,7 +952,9 @@ def test_sidecar_captures_oversized_response(tmp_path, with_lora) -> None:
         payload["weight_version"] = {"exact_version": 5, "min_version": None}
 
     with TestClient(app) as client:
-        response = client.post("/generate", json=payload)
+        response = client.post(
+            "/generate", json=payload, headers={ACCEPT_VERSION_HEADERS_HEADER: "1"}
+        )
 
     assert response.status_code == 200
     body = response.json()
@@ -1019,3 +1024,69 @@ def test_sidecar_skips_capture_on_aborted_generation(tmp_path, finish_reason) ->
     for key in SGLANG_CAPTURE_META_KEYS:
         assert key not in meta
     assert asyncio.run(store.read_sequence("sess-1", "req-abort:0")) is None
+
+
+def test_rollout_captures_large_routes_through_sidecar_once(tmp_path: Path) -> None:
+    legacy_store = InMemoryCaptureStore()
+    store = InMemoryCaptureStore()
+    rows = 4096
+    routes = base64.b64encode(b"\x01\xff" * (rows * 64 * 4)).decode()
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/load_lora_adapter":
+            return httpx.Response(200, json={"success": True})
+        body = json.loads(request.content)
+        assert body["return_routed_experts"] is True
+        assert body["routed_experts_start_len"] == 1
+        return httpx.Response(
+            200,
+            json={
+                "meta_info": {
+                    "output_token_logprobs": [[-0.1, 42]],
+                    "routed_experts": routes,
+                    "routed_experts_dtype": "uint8",
+                    "routed_experts_num_layers": 64,
+                    "routed_experts_per_token": 8,
+                }
+            },
+        )
+
+    app = create_app(
+        _publish(tmp_path, 5),
+        "http://sglang",
+        transport=httpx.MockTransport(upstream),
+        capture_store=legacy_store,
+    )
+
+    async def run() -> None:
+        chunk = {"type": "encoded_text", "tokens": [1] * (rows + 1)}
+        async with app.router.lifespan_context(app):
+            result = await sample_task(
+                {
+                    "session_id": "s",
+                    "request_id": "r",
+                    "model_id": "model-a",
+                    "publish_version": 5,
+                    "capture_plan": {
+                        "routed_experts": True,
+                        "routed_experts_start_len": 1,
+                    },
+                    "payload": {"prompt": {"chunks": [chunk]}},
+                },
+                "http://sidecar",
+                transport=httpx.ASGITransport(app=app),
+                capture_store=store,
+                retry_timeout=0,
+            )
+        assert result["sequences"] == [
+            {"tokens": [42], "logprobs": [-0.1], "stop_reason": "stop"}
+        ]
+        assert "routed_experts" not in json.dumps(result)
+        assert await legacy_store.read_sequence("s", "r:0") is None
+        captured = await store.read_sequence("s", "r:0")
+        assert captured is not None and captured.routed_experts is not None
+        assert captured.routed_experts.shape == (rows, 64, 8)
+        assert captured.routed_experts[-1, -1].tolist() == [1, 255] * 4
+        assert captured.routed_experts_start_len == 1
+
+    asyncio.run(run())

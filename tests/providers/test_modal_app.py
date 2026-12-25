@@ -4,6 +4,7 @@ import importlib
 import json
 import subprocess
 import time
+from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -18,7 +19,10 @@ from spindle.control_plane.records import ModelRecord
 from spindle.configuration import BaseConfig
 from spindle.deployments import DeploymentConfig, config_path, load
 from spindle.errors import RecordNotFound, RequestRejected
-from spindle.providers.local import InMemoryKeyValueStore
+from spindle.providers import SamplingTaskStatus
+from spindle.providers.local import InMemoryKeyValueStore, InMemorySessionKeyValueStores
+from spindle.providers.modal.sampling import ModalSamplingTaskPlatform, call_key
+from spindle.stability import InMemoryCaptureStore
 from tests.support import RoutedTestStore
 from spindle.providers.modal import fft_pool
 from spindle.providers.modal.capacity import gpu_label, gpu_wait
@@ -57,6 +61,7 @@ def reset_lora_pool_cache(monkeypatch):
     monkeypatch.setattr(modal_app, "_lora_pool_gateways", {})
     monkeypatch.setattr(modal_app, "_lora_pool_checks", {})
     monkeypatch.setattr(modal_app, "_weights_ready", set())
+    monkeypatch.setattr(modal_app, "_route_dimensions", {})
     monkeypatch.setattr(modal_app, "_weights_starts", {})
     register_recipes(
         modal_app,
@@ -1877,3 +1882,132 @@ def test_deploy_apps_stops_what_it_deployed_for_a_config_removed_meanwhile(monke
     asyncio.run(modal_app.deploy_apps.local(recipe.name))
     assert stopped == [recipe.trainer_app_name]
     modal_app._start_weights_download.assert_not_awaited()
+
+
+@pytest.fixture
+def route_task(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict]:
+    app = importlib.import_module("spindle.providers.modal.app")
+    definition = asyncio.run(app.module_for(LORA_DEFINITION))
+    pool = app.SamplerPool(definition, "https://gateway", False, AsyncMock())
+
+    async def read_file(path: str) -> AsyncIterator[bytes]:
+        assert path == definition.asset_path.removeprefix("/assets/") + "/config.json"
+        yield b'{"text_config": {"num_hidden_layers": 2, "num_experts_per_tok": 1}}'
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert "_spindle_capture" not in json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "meta_info": {
+                    "output_token_logprobs": [[-0.1, 5]],
+                    "routed_experts": "AQI=",
+                    "routed_experts_dtype": "uint8",
+                }
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    monkeypatch.setattr(app, "_pool_http_client", lambda: client)
+    monkeypatch.setattr(app, "_sampler_pool", AsyncMock(return_value=pool))
+    monkeypatch.setattr(
+        app, "model_assets", SimpleNamespace(read_file=SimpleNamespace(aio=read_file))
+    )
+    monkeypatch.setattr(app, "proxy_auth_headers", dict)
+    yield {
+        **base_task(LORA_DEFINITION),
+        "request_id": "r",
+        "session_id": "s",
+        "capture_plan": {"routed_experts": True},
+        "payload": {"prompt": {"chunks": [{"type": "encoded_text", "tokens": [1]}]}},
+    }
+    asyncio.run(client.aclose())
+
+
+def test_only_registered_rollout_saves_routes_using_model_config(
+    monkeypatch: pytest.MonkeyPatch, route_task: dict
+) -> None:
+    app = importlib.import_module("spindle.providers.modal.app")
+    tasks = InMemorySessionKeyValueStores()
+    store = InMemoryCaptureStore()
+    monkeypatch.setattr(app, "ModalSessionKeyValueStores", lambda: tasks)
+    monkeypatch.setattr(app, "_capture_store", lambda: store)
+
+    async def run() -> None:
+        monkeypatch.setattr(modal, "current_function_call_id", lambda: "fc-duplicate")
+        duplicate = asyncio.create_task(app.execute_sample.local(route_task))
+        await asyncio.sleep(0)
+        await tasks.for_session("s").put_if_absent(call_key("r"), "fc-owner")
+        assert (await duplicate)["type"] == "sample_rejected"
+        assert await store.read_sequence("s", "r:0") is None
+        monkeypatch.setattr(modal, "current_function_call_id", lambda: "fc-owner")
+        assert (await app.execute_sample.local(route_task))["type"] == "sample"
+        capture = await store.read_sequence("s", "r:0")
+        assert capture is not None and capture.routed_experts is not None
+        assert capture.routed_experts.tolist() == [[[1], [2]]]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("stage", "error"),
+    [
+        ("write_sequence", TimeoutError()),
+        ("write_sequence", OSError()),
+        ("_check_capture_owner", TimeoutError()),
+        ("_capture_dimensions", OSError()),
+    ],
+)
+def test_capture_failure_is_terminal_after_modal_retries(
+    monkeypatch: pytest.MonkeyPatch, route_task: dict, stage: str, error: Exception
+) -> None:
+    app = importlib.import_module("spindle.providers.modal.app")
+    store = InMemoryCaptureStore()
+    monkeypatch.setattr(app, "_capture_store", lambda: store)
+    target = store if stage == "write_sequence" else app
+    monkeypatch.setattr(target, stage, AsyncMock(side_effect=error))
+
+    async def run() -> None:
+        with pytest.raises(RuntimeError) as failure:
+            await app.execute_sample.local(route_task)
+        assert failure.value.__cause__ is error
+        platform = ModalSamplingTaskPlatform(
+            InMemorySessionKeyValueStores(), AsyncMock()
+        )
+        call = AsyncMock()
+        call.get.aio.side_effect = failure.value
+        with patch.object(modal.FunctionCall, "from_id", return_value=call):
+            state = await platform.retrieve("fc-1")
+        assert state is not None
+        assert state.status == SamplingTaskStatus.FAILED
+        assert state.category == "server"
+        assert state.error == "could not save stability capture"
+
+    asyncio.run(run())
+
+
+def test_concurrent_rollouts_share_capture_store_per_loop(
+    monkeypatch: pytest.MonkeyPatch, route_task: dict
+) -> None:
+    app = importlib.import_module("spindle.providers.modal.app")
+    monkeypatch.setattr(app, "current_app_id", lambda: "ap-test")
+    stores = []
+
+    async def sample(*args: object, capture_store: object, **kwargs: object) -> dict:
+        assert isinstance(capture_store, app.ModalDictCaptureStore)
+        stores.append(capture_store)
+        await asyncio.sleep(0)
+        return {"type": "sample"}
+
+    monkeypatch.setattr(app, "sample_task", sample)
+
+    async def run() -> None:
+        await asyncio.gather(
+            app.execute_sample.local(route_task),
+            app.execute_sample.local({**route_task, "request_id": "r2"}),
+        )
+
+    asyncio.run(run())
+    asyncio.run(run())
+    assert stores[0] is stores[1] and stores[2] is stores[3]
+    assert stores[0] is not stores[2]
