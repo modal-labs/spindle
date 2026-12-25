@@ -133,7 +133,7 @@ uv run spindle deploy qwen36-35b-a3b-lora-32k
 uv run spindle deploy --all          # excludes opt-in Loom recipes
 ```
 
-To use [Loom 0.3.0](docs/loom.md) for LoRA training, select Loom in the picker or deploy a named recipe from this checkout.
+To use [Loom 0.3.4](docs/loom.md) for LoRA training, select Loom in the picker or deploy a named recipe from this checkout.
 
 ```bash
 uv run spindle deploy gpt-oss-20b-lora-32k-loom qwen35-9b-instruct-lora-32k-loom

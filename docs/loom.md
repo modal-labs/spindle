@@ -1,6 +1,6 @@
 # LoRA training with Loom
 
-[Loom 0.3.0](https://github.com/modal-labs/loom/tree/v0.3.0) runs the trainer in its own Python 3.13 image. SGLang serves the adapters. Clients use the stock Tinker SDK and need no Loom installation.
+[Loom 0.3.4](https://github.com/modal-labs/loom/tree/v0.3.4) runs the trainer in its own Python 3.13 image. SGLang serves the adapters. Clients use the stock Tinker SDK and need no Loom installation.
 
 ## Choose a recipe
 
@@ -23,7 +23,7 @@ The 32K recipes support 32,768 tokens per document and LoRA ranks from 1 through
 | `qwen35-9b-instruct-lora-32k-loom` | Qwen/Qwen3.5-9B | 2 × B300 | 32K | B200 |
 | `qwen35-35b-a3b-lora-32k-loom` | Qwen/Qwen3.5-35B-A3B | 2 × B300 | 64K | 2 × B200 |
 
-On B300, GPT-OSS uses MXFP4 for both weights and activations (W4A4) in the routed expert forward pass. Loom uses MXFP8 to compute input gradients for those experts.
+On B300, GPT-OSS and DeepSeek V4.1 Flash use MXFP4 weights and MXFP8 activations (W4A8) in the routed expert forward pass. Loom uses MXFP8 to compute input gradients for those experts.
 
 The long-context recipes support four concurrent adapters per trainer and four parallel sampler exports. They allow sampling mask and probability capture for score centering. For unfiltered probability capture use `temperature=1`. The sampler returns the 32 most likely tokens and the sampled token without changing the distribution. For other temperatures use greedy sampling or set `top_k` between 1 and 4096.
 
