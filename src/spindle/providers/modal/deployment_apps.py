@@ -44,7 +44,7 @@ from spindle.stability import (
 from spindle.usage import ContainerUsage, poll_busy
 
 from .app_tags import app_tags
-from .capture_store import ModalDictCaptureStore
+from .capture_store import ModalDictCaptureStore, model_route_dimensions
 from . import (
     deepseek_v41_image,
     glm53_image,
@@ -545,25 +545,10 @@ def _start_first_sampler(
 
 
 def _model_route_dimensions(asset_path: str) -> tuple[int | None, int | None]:
-    """Read (num_hidden_layers, num_experts_per_tok) from the model's config.json."""
-    config_file = Path(asset_path) / "config.json"
     try:
-        raw = json.loads(config_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        return model_route_dimensions((Path(asset_path) / "config.json").read_bytes())
+    except OSError:
         return None, None
-    if not isinstance(raw, dict):
-        return None, None
-    cfg = raw.get("text_config") if isinstance(raw.get("text_config"), dict) else raw
-    layers = cfg.get("num_hidden_layers")
-    topk = (
-        cfg.get("num_experts_per_tok")
-        or cfg.get("moe_num_experts_per_tok")
-        or cfg.get("num_selected_experts")
-    )
-    return (
-        int(layers) if isinstance(layers, int) and layers > 0 else None,
-        int(topk) if isinstance(topk, int) and topk > 0 else None,
-    )
 
 
 def build_rollout_app(

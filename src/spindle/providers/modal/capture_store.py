@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import json
 import os
 import random
 import time
@@ -57,6 +58,27 @@ def _short_digest(value: str) -> str:
 
 def session_capture_dict_name(session_id: str, app_id: str) -> str:
     return f"{app_id}-captures-{_short_digest(session_id)}"
+
+
+def model_route_dimensions(config: bytes) -> tuple[int | None, int | None]:
+    """Read (num_hidden_layers, num_experts_per_tok) from the model's config.json."""
+    try:
+        raw = json.loads(config)
+    except ValueError:
+        return None, None
+    if not isinstance(raw, dict):
+        return None, None
+    cfg = raw.get("text_config") if isinstance(raw.get("text_config"), dict) else raw
+    layers = cfg.get("num_hidden_layers")
+    topk = (
+        cfg.get("num_experts_per_tok")
+        or cfg.get("moe_num_experts_per_tok")
+        or cfg.get("num_selected_experts")
+    )
+    return (
+        int(layers) if isinstance(layers, int) and layers > 0 else None,
+        int(topk) if isinstance(topk, int) and topk > 0 else None,
+    )
 
 
 class ModalDictCaptureStore:

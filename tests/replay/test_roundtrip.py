@@ -69,9 +69,6 @@ def test_sampler_sidecar_to_miles_training_roundtrip(tmp_path, encoding):
         SnapshotBulletin(tmp_path / "bulletin"),
         "http://sglang",
         transport=httpx.MockTransport(sglang),
-        capture_store=store,
-        capture_num_layers=2,
-        capture_experts_per_token=1,
     )
 
     async def sample_and_assemble():
@@ -104,6 +101,9 @@ def test_sampler_sidecar_to_miles_training_roundtrip(tmp_path, encoding):
                 },
                 "http://sidecar",
                 client=client,
+                capture_store=store,
+                capture_num_layers=2,
+                capture_experts_per_token=1,
             )
         assert len(sent) == 2
         assert all(
@@ -315,7 +315,6 @@ def test_sampling_probabilities_roundtrip(tmp_path: Path, unfiltered: bool) -> N
         SnapshotBulletin(tmp_path / "bulletin"),
         "http://sglang",
         transport=httpx.MockTransport(sglang),
-        capture_store=store,
     )
 
     async def run() -> types.ForwardBackwardInput:
@@ -351,6 +350,7 @@ def test_sampling_probabilities_roundtrip(tmp_path: Path, unfiltered: bool) -> N
                 },
                 "http://sidecar",
                 client=client,
+                capture_store=store,
             )
         return await fetch_and_assemble_payload(
             types.ForwardBackwardInput(

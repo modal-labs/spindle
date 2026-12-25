@@ -22,7 +22,9 @@ from spindle.control_plane.deployments import DeploymentRoutes, RegistryUnavaila
 from spindle.control_plane.keys import model_key, placement_key, trainer_demand_key
 from spindle.control_plane.queues import RECENT_WINDOW_S, prune_queue_events
 from spindle.control_plane.records import ModelRecord
+from spindle.deployments import DeploymentConfig
 from spindle.errors import RequestRejected
+from spindle.inference.capture import capture_errors
 from spindle.inference.sampling import keepalive_transport, openai_task, sample_task
 from spindle.providers.contracts import (
     Parameterization,
@@ -34,7 +36,7 @@ from spindle.usage import label_keys_from_env, meter_sample, usage_window
 from spindle.version import COMMIT_ENV, deployment_tag, source_commit
 
 from .app_tags import app_tags
-from .capture_store import ModalDictCaptureStore
+from .capture_store import ModalDictCaptureStore, model_route_dimensions
 from .checkpoint_storage import (
     CHECKPOINT_ROOT,
     ModalCheckpointStorage,
@@ -80,7 +82,7 @@ from .lora_pool import (
 from .lora_pool import (
     stop_pool as stop_lora_pool,
 )
-from .sampling import ModalSamplingTaskPlatform, rejected_sample
+from .sampling import ModalSamplingTaskPlatform, call_key, rejected_sample
 from .sampler_storage import BULLETIN_ROOT, ModalSamplerStorage
 from .usage import USAGE_ROOT, sample_meter, usage_sink, usage_volume
 from .router_image import with_router
@@ -112,6 +114,7 @@ _pool_touches: dict[str, float] = {}
 _lora_pool_gateways: dict[str, tuple[float, str]] = {}
 _lora_pool_checks: dict[str, asyncio.Lock] = {}
 _weights_ready: set[str] = set()
+_route_dimensions: dict[str, tuple[int | None, int | None]] = {}
 _weights_starts: dict[str, asyncio.Lock] = {}
 _routers = {}
 CHECKPOINT_VOLUME_NAME = PLATFORM["storage"]["checkpoints"]
@@ -491,10 +494,44 @@ async def _ready_lora_pool(spec: LoraPoolSpec) -> str:
         return gateway
 
 
+async def _check_capture_owner(task: dict) -> None:
+    # Concurrent submissions can both spawn before the frontend records the winning call.
+    call_id = modal.current_function_call_id()
+    if call_id is None:
+        return
+    store = ModalSessionKeyValueStores().for_session(task["session_id"])
+    key = call_key(task["request_id"])
+    async with asyncio.timeout(60):
+        while (owner := await store.get(key)) is None:
+            await asyncio.sleep(0.1)
+    if owner != call_id:
+        raise RequestRejected("another rollout owns this sample")
+
+
+async def _capture_dimensions(
+    definition: DeploymentConfig,
+) -> tuple[int | None, int | None]:
+    weights = _weights_of(definition)
+    if weights in _route_dimensions:
+        return _route_dimensions[weights]
+    path = definition.asset_path.removeprefix(f"{MODEL_ASSET_ROOT}/")
+    try:
+        chunks = [
+            chunk async for chunk in model_assets.read_file.aio(f"{path}/config.json")
+        ]
+    except FileNotFoundError:
+        return None, None
+    dimensions = model_route_dimensions(b"".join(chunks))
+    if all(dimensions):
+        _route_dimensions[weights] = dimensions
+    return dimensions
+
+
 @app.function(
     image=sample_image,
     min_containers=0,
     buffer_containers=2,
+    memory=4096,
     timeout=60 * 60,
     retries=2,
     nonpreemptible=True,
@@ -506,7 +543,18 @@ async def execute_sample(task: dict) -> dict:
     stats: dict = {}
     try:
         with sample_trace(task, stats):
+            plan = task.get("capture_plan")
+            if plan:
+                with capture_errors():
+                    await _check_capture_owner(task)
             pool = await _sampler_pool(task, stats)
+            store = None
+            layers = experts = None
+            if plan:
+                with capture_errors():
+                    store = _capture_store()
+                    if plan.get("routed_experts"):
+                        layers, experts = await _capture_dimensions(pool.definition)
             result = await sample_task(
                 task,
                 pool.gateway,
@@ -518,6 +566,9 @@ async def execute_sample(task: dict) -> dict:
                 legacy_ranks=1
                 if pool.definition.sampler_handles_affinity
                 else pool.definition.sampler_ranks,
+                capture_store=store,
+                capture_num_layers=layers,
+                capture_experts_per_token=experts,
                 router=pool.router,
                 on_wait=pool.on_wait,
                 stats=stats,
@@ -845,7 +896,21 @@ async def clear_deployment_failure(definition_id: str) -> None:
     await kick_trainer_reconciler(definition_id)
 
 
+_pool_store: tuple[asyncio.AbstractEventLoop, ModalDictCaptureStore] | None = None
+
+
 def _capture_store() -> ModalDictCaptureStore | None:
+    global _pool_store
+    loop = asyncio.get_running_loop()
+    if _pool_store is None or _pool_store[0] is not loop:
+        store = _new_capture_store()
+        if store is None:
+            return None
+        _pool_store = loop, store
+    return _pool_store[1]
+
+
+def _new_capture_store() -> ModalDictCaptureStore | None:
     try:
         app_id = current_app_id()
     except RuntimeError:
@@ -859,7 +924,7 @@ def _capture_store() -> ModalDictCaptureStore | None:
 def _plane():
     kv = shared_kv()
     task_stores = ModalSessionKeyValueStores()
-    capture_cleanup = _capture_store()
+    capture_cleanup = _new_capture_store()
     engines = ModalEnginePlatform(kv, _spawn_engine_with_revision, _trainer_revision)
 
     async def spawn_sampling(task: SamplingTask) -> str:

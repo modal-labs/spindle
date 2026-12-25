@@ -14,6 +14,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 
 ### Changed
 
+- Rollout workers now save stability data after checking the sampled weight version. Rejected attempts no longer overwrite a sequence's replay data.
 - SGLang now chooses a data-parallel rank for independent samples. Grouped samples and conversation turns with a shared prefix keep their rank affinity within each sampler replica. The first deploy refreshes multi-rank samplers for the recipes you list. Other recipes keep serving with their existing samplers.
 - With SGLang attention data parallelism (`attn_dp_size`, or `dp_size` with `enable_dp_attention`), `sglang_cfg.max_running_requests` now defaults to 32 per attention rank, because SGLang divides it among the ranks. Before, it was 32 for the whole replica. An explicit limit must allow at least one request per rank. The default autoscaling target counts only whole slots per rank. Spindle now rejects multi-rank data parallelism for LoRA at deploy time because SGLang cannot load adapter versions on demand in that mode. Scale out with `inference_max_replicas` instead.
 - The OpenAI-compatible chat API takes images only as base64 data URLs, and only on configs that accept image inputs. Image links, file paths, video parts and audio parts now fail with a 400. Before, Qwen3.5 samplers fetched the link or opened the path.

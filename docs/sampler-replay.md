@@ -1,7 +1,7 @@
 # Sampler stability info & replay
 
 Spindle captures sampler-side stability info (MoE expert routes, sampling masks,
-and normalized support log probabilities) on the rollout replica sidecar and
+and normalized support log probabilities) on the rollout worker and
 stores it server-side keyed by `sequence_id`. Training requests reference those
 sequences by provenance (`Datum.with_provenance`) without passing replay tensors
 through the client RPC hot path.

@@ -172,9 +172,6 @@ def test_full_sdk_to_sidecar_to_capture_store_to_engine_roundtrip(
         SnapshotBulletin(tmp_path / "bulletin"),
         "http://sglang",
         transport=httpx.MockTransport(fake_sglang),
-        capture_store=store,
-        capture_num_layers=2,
-        capture_experts_per_token=4,
     )
 
     class _SidecarSampler:
@@ -196,6 +193,9 @@ def test_full_sdk_to_sidecar_to_capture_store_to_engine_roundtrip(
                     },
                     "http://sidecar",
                     client=client,
+                    capture_store=store,
+                    capture_num_layers=2,
+                    capture_experts_per_token=4,
                 )
             for seq in result["sequences"]:
                 assert "replay" not in seq
@@ -691,9 +691,6 @@ def test_multiturn_incremental_routed_experts_start_len_end_to_end(
         SnapshotBulletin(tmp_path / "bulletin"),
         "http://sglang",
         transport=httpx.MockTransport(fake_sglang),
-        capture_store=store,
-        capture_num_layers=2,
-        capture_experts_per_token=4,
     )
 
     class _SidecarSampler:
@@ -715,6 +712,9 @@ def test_multiturn_incremental_routed_experts_start_len_end_to_end(
                     },
                     "http://sidecar",
                     client=client,
+                    capture_store=store,
+                    capture_num_layers=2,
+                    capture_experts_per_token=4,
                 )
 
     engines = LocalEnginePlatform(

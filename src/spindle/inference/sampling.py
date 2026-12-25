@@ -18,14 +18,18 @@ if TYPE_CHECKING:
 
 from spindle.errors import RequestRejected, without_image_data
 from spindle.inference.affinity import apply_affinity
+from spindle.inference.capture import capture_errors, extract_capture
 from spindle.telemetry.sample_stats import SampleAttempt, event_sink, timing_metadata
 from spindle.telemetry.http_trace import HTTPTrace
 from spindle.stability import (
+    CapturedSequence,
     CapturePlan,
+    CaptureStore,
     StabilityInfo,
     parse_stability_request,
 )
 from spindle.stability.config import sampling_filter_state
+from spindle.stability.store import gather_or_cancel
 
 RETRY_INITIAL_DELAY_SECONDS = 1.0
 RETRY_MAX_DELAY_SECONDS = 5.0
@@ -68,6 +72,9 @@ async def sample_task(
     stop_token_ids_only: bool = False,
     image_token_id: int | None = None,
     legacy_ranks: int = 1,
+    capture_store: CaptureStore | None = None,
+    capture_num_layers: int | None = None,
+    capture_experts_per_token: int | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     client: httpx.AsyncClient | None = None,
     api_key: str | None = None,
@@ -95,12 +102,14 @@ async def sample_task(
     except ValueError as error:
         raise RequestRejected(str(error)) from error
     capture_plan = _capture_plan(task)
-    sampling_logprobs_mode = (
-        capture_plan.sampling_probabilities_mode
-        if capture_plan is not None and capture_plan.sampling_probabilities
-        else None
-    )
-    if sampling_logprobs_mode == "top_k":
+    capture_session_id = task.get("session_id") or session_id
+    if capture_plan is not None and (capture_store is None or not capture_session_id):
+        raise RuntimeError("stability capture requires a session and capture store")
+    if (
+        capture_plan is not None
+        and capture_plan.sampling_probabilities
+        and capture_plan.sampling_probabilities_mode == "top_k"
+    ):
         raw_params = request.get("sampling_params") or {}
         is_filtered, _, _, _ = sampling_filter_state(raw_params)
         if is_filtered:
@@ -108,23 +117,12 @@ async def sample_task(
                 "sampling_probabilities_mode='top_k' requires unfiltered sampling "
                 "(temperature >= 1e-6, top_k == -1, top_p == 1.0, min_p == 0)"
             )
-    sglang_capture_flags = {
-        "return_routed_experts": bool(capture_plan and capture_plan.routed_experts),
-        "return_sampling_mask": bool(
-            capture_plan
-            and (capture_plan.sampling_mask or capture_plan.sampling_probabilities)
-        ),
-        "return_sampling_probabilities": bool(
-            capture_plan and capture_plan.sampling_probabilities
-        ),
-    }
     if (
         capture_plan is not None
         and capture_plan.sampling_mask_top_k is not None
         and (params.get("top_k") is None or int(params["top_k"]) <= 0)
     ):
         params["top_k"] = capture_plan.sampling_mask_top_k
-    capture_session_id = task.get("session_id") or session_id
     model_id = task.get("model_id")
     version = task.get("publish_version")
     latest = bool(task.get("latest"))
@@ -178,51 +176,55 @@ async def sample_task(
     # version the trainer just published for that sampling client.
     if model_id is None or version is None:
         router = None
-    async with client_context as active_client:
-        outputs = await asyncio.gather(
-            *(
-                _sample_one(
-                    active_client,
-                    prompt,
-                    images,
-                    params,
-                    model_id=model_id,
-                    version=version,
-                    latest=latest,
-                    index=index,
-                    request_id=request_id,
-                    cache_affinity_id=cache_affinity_id,
-                    affinity=affinity,
-                    legacy_ranks=legacy_ranks,
-                    replay_flags=sglang_capture_flags,
-                    sampling_logprobs_mode=sampling_logprobs_mode,
-                    routed_experts_start_len=routed_experts_start_len,
-                    capture_spec=(
-                        {
-                            "session_id": capture_session_id,
-                            "sequence_id": f"{request_id}:{index}",
-                            "plan": capture_plan.to_wire_dict(),
-                            "temperature": float(params.get("temperature", 1.0)),
-                        }
-                        if capture_plan is not None and capture_session_id
-                        else None
-                    ),
-                    prompt_logprobs=prompt_logprobs and index == 0,
-                    topk_prompt_logprobs=(topk_prompt_logprobs if index == 0 else 0),
-                    logprob_start_len=logprob_start_len,
-                    retry_timeout=retry_timeout,
-                    gateway=gateway,
-                    on_wait=on_wait,
-                    stats=sequence_stats[index],
-                    on_event=emit,
-                    trace_attrs=trace_attrs,
-                    base_headers=headers,
-                    request_timeout=timeout,
-                    router=router,
-                )
-                for index in range(num_samples)
-            )
+    captures: list[CapturedSequence] = []
+
+    async def sample(index: int) -> dict[str, Any]:
+        output = await _sample_one(
+            active_client,
+            prompt,
+            images,
+            params,
+            model_id=model_id,
+            version=version,
+            latest=latest,
+            index=index,
+            request_id=request_id,
+            cache_affinity_id=cache_affinity_id,
+            affinity=affinity,
+            legacy_ranks=legacy_ranks,
+            capture_plan=capture_plan,
+            prompt_logprobs=prompt_logprobs and index == 0,
+            topk_prompt_logprobs=(topk_prompt_logprobs if index == 0 else 0),
+            logprob_start_len=logprob_start_len,
+            retry_timeout=retry_timeout,
+            gateway=gateway,
+            on_wait=on_wait,
+            stats=sequence_stats[index],
+            on_event=emit,
+            trace_attrs=trace_attrs,
+            base_headers=headers,
+            request_timeout=timeout,
+            router=router,
         )
+        if capture_plan is not None:
+            assert capture_session_id
+            with capture_errors():
+                capture = await asyncio.to_thread(
+                    extract_capture,
+                    output,
+                    prompt,
+                    sequence_id=f"{request_id}:{index}",
+                    session_id=capture_session_id,
+                    temperature=float(params.get("temperature", 1.0)),
+                    plan=capture_plan,
+                    num_layers=capture_num_layers,
+                    experts_per_token=capture_experts_per_token,
+                )
+            captures.append(capture)
+        return output
+
+    async with client_context as active_client:
+        outputs = await gather_or_cancel(*(sample(i) for i in range(num_samples)))
 
     if images:
         expanded = (outputs[0].get("meta_info") or {}).get("prompt_tokens")
@@ -257,11 +259,18 @@ async def sample_task(
         )
     if topk_prompt_logprobs:
         response["topk_prompt_logprobs"] = unscored + _topk_logprobs(
-            (outputs[0].get("meta_info") or {}).get("input_top_logprobs")
+            (outputs[0].get("meta_info") or {}).get("input_top_logprobs"),
+            topk_prompt_logprobs,
         )
     response["prompt_cache_hit_tokens"] = int(
         (outputs[0].get("meta_info") or {}).get("cached_tokens") or 0
     )
+    if captures:
+        assert capture_store is not None
+        with capture_errors():
+            await gather_or_cancel(
+                *(capture_store.write_sequence(capture) for capture in captures)
+            )
     return response
 
 
@@ -279,10 +288,7 @@ async def _sample_one(
     cache_affinity_id: str | None,
     affinity: str | None,
     legacy_ranks: int,
-    replay_flags: dict[str, bool],
-    sampling_logprobs_mode: str | None = None,
-    routed_experts_start_len: int = 0,
-    capture_spec: dict[str, Any] | None = None,
+    capture_plan: CapturePlan | None,
     prompt_logprobs: bool,
     topk_prompt_logprobs: int,
     logprob_start_len: int,
@@ -307,25 +313,24 @@ async def _sample_one(
         apply_affinity(body, legacy_ranks)
     if images:
         body["image_data"] = images
-    body.update(
-        {
-            key: value
-            for key, value in replay_flags.items()
-            if value and key != "return_sampling_probabilities"
-        }
-    )
-    if replay_flags["return_sampling_probabilities"]:
-        body["sampling_logprobs_mode"] = sampling_logprobs_mode or "support"
-    if replay_flags["return_routed_experts"]:
-        body["routed_experts_start_len"] = routed_experts_start_len
-    if capture_spec is not None:
-        body["_spindle_capture"] = capture_spec
     if cache_affinity_id is not None:
         body["session_id"] = cache_affinity_id
     if prompt_logprobs or topk_prompt_logprobs:
         body["logprob_start_len"] = logprob_start_len
     if topk_prompt_logprobs:
         body["top_logprobs_num"] = topk_prompt_logprobs
+    if capture_plan is not None:
+        if capture_plan.routed_experts:
+            body["return_routed_experts"] = True
+            body["routed_experts_start_len"] = capture_plan.routed_experts_start_len
+        if capture_plan.use_output_top_logprobs:
+            body["top_logprobs_num"] = max(32, topk_prompt_logprobs)
+        elif capture_plan.sampling_mask or capture_plan.sampling_probabilities:
+            body["return_sampling_mask"] = True
+            if capture_plan.sampling_probabilities:
+                body["sampling_logprobs_mode"] = (
+                    capture_plan.sampling_probabilities_mode
+                )
     if params.get("seed") is not None:
         body["sampling_params"].pop("seed")
         body["sampling_params"]["sampling_seed"] = int(params["seed"]) + index
@@ -457,7 +462,11 @@ async def _sample_one(
                     raise RuntimeError(
                         f"rollout generate returned {response.status_code}: {response.text[:500]}"
                     )
-                result = response.json()
+                result = (
+                    await asyncio.to_thread(response.json)
+                    if capture_plan is not None
+                    else response.json()
+                )
                 if not isinstance(result, dict):
                     raise ValueError("SGLang returned a non-object response")
                 _apply_weight_version_headers(result, response.headers)
@@ -1021,12 +1030,12 @@ def _logprobs(items: Any) -> list[float | None]:
     return values
 
 
-def _topk_logprobs(items: Any) -> list[list[tuple[int, float]] | None]:
+def _topk_logprobs(items: Any, limit: int) -> list[list[tuple[int, float]] | None]:
     if not items:
         return []
     return [
         None
         if item is None
-        else [(_token(candidate), _logprob(candidate)) for candidate in item]
+        else [(_token(candidate), _logprob(candidate)) for candidate in item[:limit]]
         for item in items
     ]

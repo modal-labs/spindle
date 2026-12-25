@@ -1,13 +1,17 @@
 import asyncio
+import base64
 import json
-import pytest
 import socket
+import weakref
 from unittest.mock import AsyncMock, patch
 
 import httpx
+import pytest
+
 from spindle.errors import RequestRejected
 from spindle.inference import sampling
 from spindle.inference.sampling import sample_task
+from spindle.stability import InMemoryCaptureStore
 
 
 def response(
@@ -1116,3 +1120,140 @@ def test_openai_engine_errors_return_without_retrying() -> None:
 
     assert calls == ["/v1/chat/completions"]
     assert chunks[0]["status"] == 500
+
+
+@pytest.mark.parametrize("prompt_k", [2, 40])
+def test_loom_capture_preserves_prompt_top_logprobs(prompt_k: int) -> None:
+    store = InMemoryCaptureStore()
+    request = task()
+    request["session_id"] = "s"
+    request["payload"]["topk_prompt_logprobs"] = prompt_k
+    request["capture_plan"] = {
+        "sampling_mask": True,
+        "sampling_probabilities": True,
+        "sampling_probabilities_mode": "top_k",
+        "use_output_top_logprobs": True,
+    }
+
+    def handle(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        assert "_spindle_capture" not in body
+        assert "return_sampling_mask" not in body
+        assert "sampling_logprobs_mode" not in body
+        assert body["top_logprobs_num"] == max(32, prompt_k)
+        row = [[-5.0, i] for i in range(body["top_logprobs_num"])]
+        meta = response(7).json()["meta_info"]
+        meta.update(
+            input_top_logprobs=[row],
+            output_top_logprobs=[row],
+            output_token_logprobs=[[-5.0, 5]],
+        )
+        return httpx.Response(200, json={"meta_info": meta})
+
+    result = asyncio.run(
+        sample_task(
+            request,
+            "http://rollout",
+            capture_store=store,
+            transport=httpx.MockTransport(handle),
+        )
+    )
+    assert result["topk_prompt_logprobs"] == [[(i, -5.0) for i in range(prompt_k)]]
+    capture = asyncio.run(store.read_sequence("s", "request-a:0"))
+    assert capture is not None and capture.sampling_mask_ids is not None
+    assert capture.sampling_mask_ids.tolist() == list(range(32))
+    assert capture.sampling_mask_partial and capture.temperature == 1.0
+
+
+@pytest.mark.parametrize(
+    ("failure", "error", "message"),
+    [
+        ("abort", RuntimeError, "aborted generation"),
+        ("invalid", RequestRejected, "token-aligned"),
+        ("wrong_version", RuntimeError, "expected exactly"),
+    ],
+)
+def test_failed_group_does_not_publish_captures(
+    failure: str, error: type[Exception], message: str
+) -> None:
+    store = InMemoryCaptureStore()
+    request = task()
+    request.update(session_id="s", capture_plan={"sampling_mask": True})
+    request["payload"]["num_samples"] = 2
+
+    def handle(req: httpx.Request) -> httpx.Response:
+        second = json.loads(req.content)["sampling_params"]["sampling_seed"] == 11
+        version = 6 if second and failure == "wrong_version" else 7
+        meta = response(version).json()["meta_info"]
+        meta.update(
+            output_token_sampling_mask=[[5]], output_token_sampling_logprobs=[-0.1]
+        )
+        if second and failure == "abort":
+            meta["finish_reason"] = {"type": "abort"}
+        if second and failure == "invalid":
+            del meta["output_token_sampling_mask"]
+        return httpx.Response(200, json={"meta_info": meta})
+
+    with pytest.raises(error, match=message):
+        asyncio.run(
+            sample_task(
+                request,
+                "http://rollout",
+                capture_store=store,
+                transport=httpx.MockTransport(handle),
+                retry_timeout=0,
+            )
+        )
+    for index in range(2):
+        assert asyncio.run(store.read_sequence("s", f"request-a:{index}")) is None
+
+
+def test_rollout_releases_large_routes_before_group_finishes() -> None:
+    rows = 1024
+    request = task()
+    request.update(session_id="s", capture_plan={"routed_experts": True})
+    request["payload"].update(num_samples=2)
+    request["payload"]["prompt"]["chunks"][0]["tokens"] = [1] * rows
+    store = InMemoryCaptureStore()
+
+    class Routes(str):
+        pass
+
+    async def run() -> None:
+        loop = asyncio.get_running_loop()
+        released = asyncio.Event()
+
+        class RouteResponse(httpx.Response):
+            def json(self, **kwargs: object) -> dict:
+                body = super().json(**kwargs)
+                meta = body["meta_info"]
+                routes = Routes(meta["routed_experts"])
+                weakref.finalize(routes, loop.call_soon_threadsafe, released.set)
+                meta["routed_experts"] = routes
+                return body
+
+        async def handle(req: httpx.Request) -> httpx.Response:
+            if json.loads(req.content)["sampling_params"]["sampling_seed"] == 11:
+                await asyncio.wait_for(released.wait(), timeout=5)
+                assert await store.read_sequence("s", "request-a:0") is None
+            body = response(7).json()
+            raw = b"\x01\x00\x00\x00" * (rows * 64 * 8)
+            body["meta_info"]["routed_experts"] = base64.b64encode(raw).decode()
+            return RouteResponse(200, json=body)
+
+        await sample_task(
+            request,
+            "http://rollout",
+            transport=httpx.MockTransport(handle),
+            capture_store=store,
+            capture_num_layers=64,
+            capture_experts_per_token=8,
+        )
+        for i in range(2):
+            capture = await store.read_sequence("s", f"request-a:{i}")
+            assert capture is not None and capture.routed_experts is not None
+            assert capture.routed_experts.shape == (rows, 64, 8)
+            assert capture.routed_experts.nbytes == rows * 64 * 8 * 2
+            assert (capture.routed_experts == 1).all()
+
+    asyncio.run(run())
