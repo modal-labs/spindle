@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -164,7 +165,7 @@ def _pack(
     device: torch.device,
     loss: str,
     config: dict[str, float],
-    rounding: dict[int, int] | None,
+    sr_seed: int | None,
 ) -> tuple[loom.Microbatch, _Loss]:
     slots, rows = zip(*prepared.slot_rows[selection], strict=True)
     lengths = prepared.target_lengths[selection]
@@ -182,11 +183,7 @@ def _pack(
         adapter_slots=torch.tensor(slots),
         target_ids=field("target_tokens"),
         loss_mask=weights.ne(0),
-        sr_seed=microstep_seed(
-            sum(rounding[slot] for slot in set(slots)), selection.start
-        )
-        if rounding is not None
-        else None,
+        sr_seed=sr_seed,
     )
     rl = loss != "cross_entropy"
     return micro, _Loss(
@@ -214,10 +211,18 @@ def _execute_local(
     cp = trainer.config.parallelism.cp
     device = next(trainer.model.parameters()).device
     outputs: list[dict[str, Any]] = []
+    documents: Counter[int] = Counter()
     for selection in _packs(prepared, cp, microbatch_tokens):
-        micro, loss = _pack(
-            prepared, selection, device, batch.loss_fn, config, rounding
-        )
+        seed = None
+        if rounding is not None:
+            slots = [slot for slot, _ in prepared.slot_rows[selection]]
+            active = set(slots)
+            seed = microstep_seed(
+                sum(rounding[slot] for slot in active),
+                sum(documents[slot] for slot in active),
+            )
+            documents.update(slots)
+        micro, loss = _pack(prepared, selection, device, batch.loss_fn, config, seed)
         result = run(micro, chunk_loss_fn=loss)
         metrics = {k: v[0].cpu() for k, v in result.metrics.items()}
         losses = metrics.pop("losses")

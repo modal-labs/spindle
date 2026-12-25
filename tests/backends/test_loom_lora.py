@@ -327,12 +327,15 @@ def test_glm_rounding_survives_restore_in_another_slot(
     backend.unload_model("a")
     backend.accept_model("a", SPEC)
     seen: list[int | None] = []
+    target_slot = 0
     backward = backend.trainer.forward_backward
 
     def record(
         batch: loom.Microbatch, *, chunk_loss_fn: ChunkLossFn
     ) -> loom.MicrobatchResult:
-        seen.append(batch.sr_seed)
+        assert batch.adapter_slots is not None
+        if target_slot in batch.adapter_slots:
+            seen.append(batch.sr_seed)
         return backward(batch, chunk_loss_fn=chunk_loss_fn)
 
     monkeypatch.setattr(backend.trainer, "forward_backward", record)
@@ -342,8 +345,13 @@ def test_glm_rounding_survives_restore_in_another_slot(
     )
 
     def update(model_id: str) -> list[int | None]:
+        nonlocal target_slot
         seen.clear()
-        batch = ForwardBatch((ForwardItem(model_id, (datum, datum)),), "cross_entropy")
+        target_slot = backend.adapters[model_id].slot
+        items = (ForwardItem(model_id, (datum, datum)),)
+        if model_id == "b":
+            items = (ForwardItem("a", (datum,)), *items)
+        batch = ForwardBatch(items, "cross_entropy")
         backend.forward_backward(batch)
         backend.forward_backward(replace(batch, forward_only=True))
         backend.forward_backward(batch)
