@@ -226,9 +226,17 @@ class LoomSnapshots:
         self.preset = preset
         self.group = command_group
         self.writer = self.group is None or dist.get_rank(self.group) == 0
+        # Each trainer host has its own mount, which one rank per host reloads.
+        self.reloads_follower_mount = (
+            not self.writer and os.environ.get("LOCAL_RANK") == "0"
+        )
+        self.volume = (
+            _volume("SPINDLE_CHECKPOINT_VOLUME")
+            if self.writer or self.reloads_follower_mount
+            else None
+        )
         if not self.writer:
             return
-        self.volume = _volume("SPINDLE_CHECKPOINT_VOLUME")
         bulletin_volume = _volume("SPINDLE_BULLETIN_VOLUME")
         self.loom_revision = os.environ.get("SPINDLE_SOURCE_LOOM") or None
         self.base_weights_digest = base_weights_digest(hf_checkpoint)
@@ -257,6 +265,25 @@ class LoomSnapshots:
         if result[0] is None:
             raise RuntimeError("rank zero failed to prepare the Loom snapshot")
         return result[0]
+
+    def _all_ranks_ready(self, ready: bool) -> bool:
+        if self.group is None:
+            return ready
+        agreed = torch.tensor(int(ready))
+        dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=self.group)
+        return bool(agreed.item())
+
+    def _reload_follower_mounts(self) -> None:
+        """Make the checkpoint rank zero prepared visible on every trainer host."""
+        reloaded = False
+        try:
+            if self.reloads_follower_mount and self.volume is not None:
+                self.volume.reload()
+            reloaded = True
+        finally:
+            all_reloaded = self._all_ranks_ready(reloaded)
+        if not all_reloaded:
+            raise RuntimeError("Another trainer host failed to reload checkpoints")
 
     def _store[T](self, captures: dict[str, T], capture_id: str, capture: T) -> None:
         with self._capture_lock:
@@ -377,8 +404,9 @@ class LoomSnapshots:
                 )
             return not (path / HF_WEIGHTS_FILENAME).is_file(), step
 
-        # All ranks share one mount. A second reload can hide files during another rank's read.
+        # Ranks on a host share one mount. A second reload can hide files during another rank's read.
         miles, expected_step = self._on_writer(prepare_load)
+        self._reload_follower_mounts()
 
         config, shapes = self._slot_layout(
             slot, optimizer_state=miles and restore_optimizer
@@ -399,13 +427,9 @@ class LoomSnapshots:
             snapshot = LoRASnapshot(config, weights, state)
         finally:
             # No rank can enter Loom's collective restore if another failed to read its files.
-            if self.group is not None:
-                ready = torch.tensor(int(snapshot is not None))
-                dist.all_reduce(ready, op=dist.ReduceOp.MIN, group=self.group)
-                if snapshot is not None and not ready.item():
-                    raise ValueError(
-                        "Another rank failed to read the adapter checkpoint"
-                    )
+            all_read = self._all_ranks_ready(snapshot is not None)
+            if snapshot is not None and not all_read:
+                raise ValueError("Another rank failed to read the adapter checkpoint")
 
         try:
             self.trainer.restore_adapter(snapshot, slot=slot)
