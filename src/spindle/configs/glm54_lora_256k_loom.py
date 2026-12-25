@@ -30,24 +30,21 @@ class Config(BaseConfig):
     trainer_memory_mib = 1_048_576
     trainer_disk_mib = 900_000
 
-    inference_image = "sglang-a805258-glm54"
+    inference_image = "sglang-77c12ea-glm54"
     inference_gpu = "B300"
     inference_gpus_per_node = 8
     inference_cpu = 40
-    inference_memory_mib = 1_572_864
+    inference_memory_mib = 786_432
     inference_disk_mib = 900_000
     inference_max_replicas = 1
     inference_startup_timeout_s = 7200
     inference_target_concurrency = 64
-    inference_env = {
-        "SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC": "1",
-        "SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK": "small",
-        "SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD": "0",
-    }
     sglang_cfg = {
         "ep_size": 8,
         "moe_runner_backend": "lora_cutedsl",
         "lora_strict_loading": True,
+        "weight_loader_disable_mmap": False,
+        "enable_deterministic_inference": True,
         "quantization": "mxfp8",
         # Split-K tuning changes prefix scores when the batch crosses 32 rows.
         "flashinfer_autotune_skip_ops": ["mxfp8_gemm"],

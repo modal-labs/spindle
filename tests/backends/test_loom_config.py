@@ -170,7 +170,8 @@ def test_glm54_loom_deployment_targets_shared_outer_strict_loading() -> None:
     assert trainer["ep"] == 8 and trainer["cp"] == 8 and trainer["fsdp"] == 8
     assert sampler["experts_shared_outer_loras"] is True
     assert sampler["lora_strict_loading"] is True
-    assert sampler["weight_loader_disable_mmap"] is True
+    assert sampler["weight_loader_disable_mmap"] is False
+    assert sampler["enable_deterministic_inference"] is True
     assert "mxfp8_gemm" in sampler["flashinfer_autotune_skip_ops"]
     assert sampler["moe_runner_backend"] == "lora_cutedsl"
     assert sampler["lora_backend"] == "triton_v2"
