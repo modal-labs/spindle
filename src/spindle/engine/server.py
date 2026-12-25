@@ -5,7 +5,7 @@ import hashlib
 import logging
 import time
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -42,6 +42,7 @@ from .ingress import decode_forward_backward, decode_json_operation
 from .operations import (
     LoadCheckpointPayload,
     OperationPayload,
+    SaveWeightsForSamplerPayload,
     SkipPayload,
     serialize_operation_payload,
 )
@@ -169,6 +170,7 @@ class Engine:
         auto_apply_mask: bool = True,
         max_capture_concurrency: int = 16,
         capture_fetch_timeout_s: float = 600.0,
+        on_sampler_saved: Callable[[str, int], None] | None = None,
     ) -> None:
         if checkpoint_persistence_concurrency < 1:
             raise ValueError("checkpoint_persistence_concurrency must be positive")
@@ -187,6 +189,7 @@ class Engine:
         self.executor = executor
         self.observer = observer
         self.usage = usage
+        self.on_sampler_saved = on_sampler_saved
         self.capture_store = capture_store
         self.supported_captures = frozenset(supported_captures)
         self.auto_apply_mask = auto_apply_mask
@@ -882,6 +885,7 @@ class Engine:
                         job.capture,
                     )
                     state = FutureState(FutureStatus.COMPLETE, result=result)
+                    self._report_saved_sampler(job.operation)
                 except Exception as exc:  # noqa: BLE001
                     state = FutureState(
                         FutureStatus.FAILED,
@@ -907,6 +911,19 @@ class Engine:
                 if self.observer is not None and self._persistence_active[lane] == 0:
                     self.observer.set_activity(lane, "idle")
                 queue.task_done()
+
+    def _report_saved_sampler(self, operation: Operation) -> None:
+        payload = operation.payload
+        if self.on_sampler_saved is None or not isinstance(
+            payload, SaveWeightsForSamplerPayload
+        ):
+            return
+        try:
+            self.on_sampler_saved(operation.model_id, payload.publish_version)
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "Reporting saved sampler weights failed"
+            )
 
     async def _join_persistence(self) -> None:
         await asyncio.gather(

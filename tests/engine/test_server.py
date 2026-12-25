@@ -145,6 +145,42 @@ def test_parallel_sampler_failure_releases_capacity(failure_phase) -> None:
     asyncio.run(run())
 
 
+def test_saved_sampler_versions_are_reported_without_risking_the_save() -> None:
+    async def run() -> None:
+        reported = []
+
+        class Executor(EchoExecutor):
+            async def capture_snapshot(self, model_id, kind, payload):
+                return payload.publish_version
+
+            async def persist_snapshot(self, model_id, kind, payload, capture):
+                if capture == 2:
+                    raise RuntimeError("persist failed")
+                return {"publish_version": capture}
+
+        def report(model_id: str, version: int) -> None:
+            reported.append((model_id, version))
+            raise RuntimeError("sampler pool unavailable")
+
+        server = Engine(Executor(), on_sampler_saved=report)
+        await server.accept_model("model-a", {})
+        states = []
+        for version in (1, 2, 3):
+            saved = await server.save_weights_for_sampler(
+                {"model_id": "model-a", "seq_id": version, "publish_version": version}
+            )
+            states.append((await server.retrieve_future(saved, timeout=1)).status)
+        assert states == [
+            FutureStatus.COMPLETE,
+            FutureStatus.FAILED,
+            FutureStatus.COMPLETE,
+        ]
+        assert reported == [("model-a", 1), ("model-a", 3)]
+        await server.close()
+
+    asyncio.run(run())
+
+
 async def forward_backward(
     server: Engine,
     seq_id: int,

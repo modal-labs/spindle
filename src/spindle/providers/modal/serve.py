@@ -160,6 +160,7 @@ def run_engine_with_backend(
     capture_store: CaptureStore | None = None,
     supported_captures: frozenset[str] = ALL_CAPTURES,
     auto_apply_mask: bool = True,
+    on_sampler_saved: Callable[[str, int], None] | None = None,
 ) -> None:
     if checkpoint_persistence_concurrency > 1 and nproc != 1:
         raise ValueError(
@@ -253,6 +254,7 @@ def run_engine_with_backend(
                                 capture_store=capture_store,
                                 supported_captures=supported_captures,
                                 auto_apply_mask=auto_apply_mask,
+                                on_sampler_saved=on_sampler_saved,
                             )
                     except httpx.TransportError:
                         pass
