@@ -6,6 +6,7 @@ import subprocess
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import contextmanager
+from copy import copy
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -2375,3 +2376,170 @@ def test_concurrent_rollouts_share_capture_store_per_loop(
     asyncio.run(run())
     assert stores[0] is stores[1] and stores[2] is stores[3]
     assert stores[0] is not stores[2]
+
+
+TARGET_SHARDS = [f"model-0000{i}-of-00002.safetensors" for i in (1, 2)]
+TARGET_INDEX = {
+    "model.safetensors.index.json": json.dumps(
+        {"weight_map": {"a": TARGET_SHARDS[0], "b": TARGET_SHARDS[1]}}
+    )
+}
+
+
+def read_only_assets(
+    monkeypatch: pytest.MonkeyPatch, root: Path, registry: InMemoryKeyValueStore
+) -> tuple[SimpleNamespace, list[str]]:
+    """Serve LORA_DEFINITION from a read-only volume at `root`; record volume calls."""
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    events: list[str] = []
+
+    async def reload_vol() -> None:
+        events.append("reload")
+
+    async def commit_vol() -> None:
+        events.append("commit")
+
+    original = asyncio.run(modal_app.module_for(LORA_DEFINITION))
+    definition = SimpleNamespace(
+        definition_id=original.definition_id,
+        weights_repo=original.weights_repo,
+        asset_path=str(root / "target"),
+        draft_asset_path=None,
+        recipe=copy(original.recipe),
+    )
+
+    async def module_for(_definition_id: str, check: bool = False) -> SimpleNamespace:
+        return definition
+
+    async def definitions() -> list[SimpleNamespace]:
+        return [definition]
+
+    monkeypatch.setattr(modal_app, "ASSETS_READ_ONLY", True)
+    monkeypatch.setattr(modal_app, "MODEL_ASSET_ROOT", str(root))
+    monkeypatch.setattr(modal_app, "shared_kv", lambda: RoutedTestStore(registry))
+    monkeypatch.setattr(modal_app, "module_for", module_for)
+    monkeypatch.setattr(modal_app.DEPLOYMENTS, "definitions", definitions)
+    monkeypatch.setattr(modal_app, "kick_trainer_reconciler", AsyncMock())
+    monkeypatch.setattr(
+        modal_app, "snapshot_download", lambda **_: events.append("download")
+    )
+    monkeypatch.setattr(
+        modal_app,
+        "model_assets",
+        SimpleNamespace(
+            reload=SimpleNamespace(aio=reload_vol),
+            commit=SimpleNamespace(aio=commit_vol),
+        ),
+    )
+    return definition, events
+
+
+def write_files(directory: Path, files: dict[str, str]) -> None:
+    directory.mkdir(parents=True)
+    for name, text in files.items():
+        (directory / name).write_text(text)
+
+
+@pytest.mark.parametrize("role", ["target", "draft"])
+@pytest.mark.parametrize(
+    ("files", "error"),
+    [
+        ({"model.safetensors": ""}, None),
+        ({"pytorch_model.bin": ""}, None),
+        ({**dict.fromkeys(TARGET_SHARDS, ""), **TARGET_INDEX}, None),
+        (dict.fromkeys(TARGET_SHARDS, ""), None),
+        (None, "no weight files"),
+        ({}, "no weight files"),
+        ({"training_args.bin": ""}, "no weight files"),
+        (TARGET_INDEX, "missing model-00001-of-00002.safetensors, model-00002"),
+        ({TARGET_SHARDS[0]: "", **TARGET_INDEX}, "missing model-00002-of-00002"),
+        ({TARGET_SHARDS[0]: ""}, "1 of 00002"),
+        (
+            {"model.safetensors": "", "model.safetensors.index.json": "{"},
+            "invalid weight index",
+        ),
+    ],
+    ids=[
+        "single-file",
+        "single-bin",
+        "indexed-shards",
+        "shards-without-index",
+        "no-directory",
+        "config-only",
+        "trainer-state-only",
+        "index-only",
+        "missing-indexed-shard",
+        "missing-shard-without-index",
+        "truncated-index",
+    ],
+)
+def test_prepare_model_assets_read_only_requires_every_weight_file(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    role: str,
+    files: dict[str, str] | None,
+    error: str | None,
+) -> None:
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    registry = InMemoryKeyValueStore()
+    definition, events = read_only_assets(monkeypatch, tmp_path, registry)
+    if role == "draft":
+        write_files(tmp_path / "target", {"model.safetensors": ""})
+        definition.recipe.inference_draft_model = "org/draft"
+        definition.draft_asset_path = str(tmp_path / "draft")
+    if files is not None:
+        write_files(tmp_path / role, {"config.json": "{}", **files})
+
+    prepare = modal_app.prepare_model_assets.local(LORA_DEFINITION)
+    if error is None:
+        asyncio.run(prepare)
+    else:
+        with pytest.raises((FileNotFoundError, ValueError), match=error):
+            asyncio.run(prepare)
+    assert events == ["reload"]
+    key = asyncio.run(modal_app._weights_ready_key(LORA_DEFINITION))
+    assert (asyncio.run(registry.get(key)) is not None) == (error is None)
+
+
+@pytest.mark.parametrize("environment", ["", "weights-env"])
+def test_legacy_ready_key_does_not_vouch_for_an_empty_read_only_volume(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, environment: str
+) -> None:
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    prepare_model_assets = modal_app.prepare_model_assets
+    registry = InMemoryKeyValueStore()
+    spawned = weight_downloads(monkeypatch, registry, {})
+    definition, _ = read_only_assets(monkeypatch, tmp_path, registry)
+    monkeypatch.setitem(
+        modal_app.PLATFORM["storage"], "assets_environment", environment
+    )
+    legacy_key = f"model_assets_ready:{LORA_DEFINITION}:{definition.weights_repo}@"
+
+    async def run() -> None:
+        await registry.put(legacy_key, 1.0)
+        assert not await modal_app._weights_are_ready(LORA_DEFINITION)
+        assert await modal_app._start_weights_download(LORA_DEFINITION) is not None
+        with pytest.raises(FileNotFoundError, match="no weight files"):
+            await prepare_model_assets.local(LORA_DEFINITION)
+        assert not await modal_app._weights_are_ready(LORA_DEFINITION)
+
+    asyncio.run(run())
+    assert spawned == [LORA_DEFINITION]
+
+
+def test_ready_keys_do_not_carry_over_to_another_writable_volume(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    registry = InMemoryKeyValueStore()
+    spawned = weight_downloads(monkeypatch, registry, {})
+    repo = asyncio.run(modal_app.module_for(LORA_DEFINITION)).weights_repo
+
+    async def run() -> None:
+        await registry.put(f"model_assets_ready:{LORA_DEFINITION}:{repo}@", 1.0)
+        await registry.put(await modal_app._weights_ready_key(LORA_DEFINITION), 1.0)
+        monkeypatch.setitem(modal_app.PLATFORM["storage"], "assets", "other-volume")
+        assert await modal_app._start_weights_download(LORA_DEFINITION) is not None
+
+    asyncio.run(run())
+    assert spawned == [LORA_DEFINITION]

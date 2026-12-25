@@ -1,6 +1,7 @@
 import os
 
 import modal
+import modal.config
 
 APP_NAME_ENV = "SPINDLE_APP_NAME"
 

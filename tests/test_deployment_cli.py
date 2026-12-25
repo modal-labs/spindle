@@ -26,6 +26,8 @@ from spindle.providers.local import InMemoryKeyValueStore
 from spindle.providers.modal import deployment_configs
 from spindle.providers.modal.deployment_configs import (
     FRONTEND_SETTINGS_ENV,
+    WORKER_CONFIG_ENV,
+    WORKER_ROLE_ENV,
     deployed_configs,
 )
 from spindle.providers.modal.fft_pool import FFTPoolSpec
@@ -291,6 +293,37 @@ def test_frontend_deploys_while_the_sampler_image_builds(monkeypatch, deployed):
     cli.deploy([deployment()])
     assert deployed.calls == ["trainer", "inference", "frontend"]
     assert deployed.images == ["spindle"]
+
+
+def test_gb200_trainer_deploys_with_runc_in_its_own_process(
+    monkeypatch: pytest.MonkeyPatch, deployed: SimpleNamespace
+) -> None:
+    recipe = load(config_path("gpt-oss-20b-lora-32k-loom"))
+    recipe.trainer_gpu = "GB200"
+    recipe.trainer_gpus_per_node = 4
+    recipe.trainer_nodes = 2
+    recipe.trainer_image = ""
+    recipe.loom_cfg = {"cp": 8, "ep": 8}
+    config = DeploymentConfig.create(recipe)
+    deploy_frontend = subprocess.run
+    trainer_envs: list[dict[str, str]] = []
+
+    def run(command: list[str], *, env: dict[str, str], check: bool) -> None:
+        if command[-1] == "spindle.providers.modal.deployment_worker_app":
+            trainer_envs.append(env)
+        else:
+            assert "MODAL_FUNCTION_RUNTIME" not in env
+            deploy_frontend(command, env=env, check=check)
+
+    monkeypatch.delenv("MODAL_FUNCTION_RUNTIME", raising=False)
+    monkeypatch.setattr(subprocess, "run", run)
+    cli.deploy([config])
+    assert deployed.calls == ["inference", "frontend"]
+    (env,) = trainer_envs
+    assert env["MODAL_FUNCTION_RUNTIME"] == "runc"
+    assert env[WORKER_ROLE_ENV] == "trainer"
+    built = DeploymentConfig.from_registry(json.loads(env[WORKER_CONFIG_ENV]))
+    assert built.trainer_settings == config.trainer_settings
 
 
 def test_deploy_starts_weight_downloads_on_the_new_frontend(deployed, capsys):

@@ -1,6 +1,11 @@
 import pytest
 
+from spindle.backends.loom_config import LoomBackendConfig
+from spindle.configs.deepseek_v41_flash_1214_lora_128k_loom import (
+    Config as DeepSeekLoom,
+)
 from spindle.configs.qwen35_4b_lora_32k_loom import Config as Qwen35Loom
+from spindle.configuration import BaseConfig
 from spindle.deployments import DeploymentConfig, config_path, load
 
 
@@ -90,7 +95,6 @@ def test_loom_allows_parallel_sampler_persistence_and_sampling_stability() -> No
     [
         ({"model": "example:custom_model"}, "Unsupported Loom checkpoint"),
         ({"weights_revision": "main"}, "weights_revision"),
-        ({"trainer_nodes": 2}, "single-node"),
         ({"parameterization": "full"}, "lora parameterization"),
         (
             {"checkpoint_persistence_concurrency": 2},
@@ -113,6 +117,65 @@ def test_loom_rejects_invalid_layout_before_launch(
 ) -> None:
     with pytest.raises(ValueError, match=error):
         DeploymentConfig.create(Qwen35Loom(overrides=overrides))
+
+
+def gb200_deepseek(**overrides: object) -> BaseConfig:
+    settings = {
+        "trainer_gpu": "GB200",
+        "trainer_gpus_per_node": 4,
+        "trainer_nodes": 4,
+        "trainer_image": "loom-v0.3.4-arm64",
+        "loom_cfg": {"cp": 16, "ep": 16},
+        **overrides,
+    }
+    return DeepSeekLoom(**settings)
+
+
+@pytest.mark.parametrize(
+    "loom_cfg,layout",
+    [
+        ({}, (16, 1, 1, 1)),
+        ({"cp": 16}, (1, 16, 1, 1)),
+        ({"cp": 16, "ep": 4, "fsdp": 16}, (1, 16, 4, 16)),
+        ({"cp": 16, "ep": 16}, (1, 16, 16, 1)),
+    ],
+)
+def test_multi_node_layout_covers_every_rank_torchrun_starts(
+    loom_cfg: dict[str, int], layout: tuple[int, int, int, int]
+) -> None:
+    recipe = gb200_deepseek(loom_cfg=loom_cfg)
+    deployment = DeploymentConfig.create(recipe)
+    trainer = LoomBackendConfig.model_validate(deployment.trainer_settings["loom"])
+    assert trainer == LoomBackendConfig.from_recipe(recipe, deployment.asset_path)
+    assert (trainer.dp, trainer.cp, trainer.ep, trainer.fsdp) == layout
+    # The executor asks Loom for dp * cp ranks and compares that with WORLD_SIZE.
+    assert trainer.dp * trainer.cp == recipe.trainer_nodes * 4
+
+
+@pytest.mark.parametrize(
+    "overrides,error",
+    [
+        ({"trainer_nodes": 0}, "trainer_nodes must be positive"),
+        ({"trainer_gpu": "B300"}, "require trainer_gpu GB200"),
+        ({"trainer_gpu": ["GB200", "B300"]}, "cannot mix GB200"),
+        ({"trainer_gpus_per_node": 2}, "trainer_gpus_per_node=4"),
+        ({"trainer_nodes": 19}, "at most 18 nodes"),
+        ({"loom_cfg": {"cp": 4, "ep": 4}}, r"total trainer GPU count \(16\)"),
+        ({"loom_cfg": {"cp": 16, "ep": 3}}, "must divide the total"),
+        (
+            {
+                "trainer_nodes": 3,
+                "loom_cfg": {"cp": 12, "ep": 6, "microbatch_tokens": 131088},
+            },
+            "4 GPUs on each host",
+        ),
+    ],
+)
+def test_multi_node_rejects_layouts_that_fail_at_startup(
+    overrides: dict[str, object], error: str
+) -> None:
+    with pytest.raises(ValueError, match=error):
+        DeploymentConfig.create(gb200_deepseek(**overrides))
 
 
 def test_qwen35_08b_loom_deployment() -> None:

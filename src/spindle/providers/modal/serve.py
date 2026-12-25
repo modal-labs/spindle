@@ -1,19 +1,25 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import ipaddress
 import logging
 import os
 import secrets
 import signal
+import socket
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
 import modal
+import modal.experimental
 import uvicorn
 
 from spindle.engine import Engine
@@ -29,10 +35,283 @@ from .kv import ModalKeyValueStore
 from .trainer_reconciler import request_reconcile
 
 ENGINE_PORT = 8000
+TORCHRUN_MASTER_PORT = 29784
 BACKEND_SHUTDOWN_TIMEOUT = 120.0
 BACKEND_STARTUP_TIMEOUT = 60 * 60
 BACKEND_OPERATION_TIMEOUT = 3 * 60 * 60
 NCCL_HEARTBEAT_TIMEOUT = 30 * 60
+
+IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
+
+
+@dataclass(frozen=True)
+class TorchrunCluster:
+    """This host's place in a trainer that torchrun spans across hosts."""
+
+    nodes: int
+    node_rank: int
+    master_addr: str
+    host_addresses: tuple[str, ...]
+    fabric_peers: tuple[int, ...] | None = None
+
+    @property
+    def is_head(self) -> bool:
+        return self.node_rank == 0
+
+
+def _normalize_ip(address: str) -> str:
+    stripped = address.strip()
+    if stripped.startswith("[") and stripped.endswith("]"):
+        return stripped[1:-1]
+    return stripped
+
+
+def discover_torchrun_cluster(nodes: int, *, nvlink_fabric: bool) -> TorchrunCluster:
+    if nodes < 1:
+        raise ValueError("nodes must be positive")
+    info = modal.experimental.get_cluster_info()
+    ips = [_normalize_ip(ip) for ip in info.container_ips if ip and ip.strip()]
+    if len(ips) != nodes:
+        raise RuntimeError(
+            f"Modal cluster size mismatch: expected {nodes} hosts, got {len(ips)}"
+        )
+    node_rank = int(info.rank)
+    if not 0 <= node_rank < nodes:
+        raise RuntimeError(f"Invalid Modal cluster rank {node_rank} for {nodes} hosts")
+    fabric_peers = None
+    if nvlink_fabric:
+        fabric_peers = tuple(
+            int(peer) for peer in modal.experimental.get_fabric_peers()
+        )
+        if fabric_peers != tuple(range(nodes)):
+            raise RuntimeError(
+                f"trainer host {node_rank} shares an NVLink fabric with hosts "
+                f"{list(fabric_peers)}, not with all {nodes} trainer hosts"
+            )
+    ipv4_ips = getattr(info, "container_ipv4_ips", ()) or ()
+    host_addresses = [ips[node_rank]]
+    if node_rank < len(ipv4_ips) and ipv4_ips[node_rank]:
+        normalized_v4 = _normalize_ip(ipv4_ips[node_rank])
+        if normalized_v4 and normalized_v4 not in host_addresses:
+            host_addresses.append(normalized_v4)
+    return TorchrunCluster(
+        nodes=nodes,
+        node_rank=node_rank,
+        master_addr=ips[0],
+        host_addresses=tuple(host_addresses),
+        fabric_peers=fabric_peers,
+    )
+
+
+class _SockAddr(ctypes.Structure):
+    _fields_ = [("sa_family", ctypes.c_ushort), ("sa_data", ctypes.c_char * 14)]
+
+
+class _SockAddrIn(ctypes.Structure):
+    _fields_ = [
+        ("sin_family", ctypes.c_ushort),
+        ("sin_port", ctypes.c_ushort),
+        ("sin_addr", ctypes.c_ubyte * 4),
+        ("sin_zero", ctypes.c_char * 8),
+    ]
+
+
+class _SockAddrIn6(ctypes.Structure):
+    _fields_ = [
+        ("sin6_family", ctypes.c_ushort),
+        ("sin6_port", ctypes.c_ushort),
+        ("sin6_flowinfo", ctypes.c_uint32),
+        ("sin6_addr", ctypes.c_ubyte * 16),
+        ("sin6_scope_id", ctypes.c_uint32),
+    ]
+
+
+class _IfAddrs(ctypes.Structure):
+    pass
+
+
+_IfAddrs._fields_ = [
+    ("ifa_next", ctypes.POINTER(_IfAddrs)),
+    ("ifa_name", ctypes.c_char_p),
+    ("ifa_flags", ctypes.c_uint),
+    ("ifa_addr", ctypes.POINTER(_SockAddr)),
+    ("ifa_netmask", ctypes.POINTER(_SockAddr)),
+    ("ifa_ifu", ctypes.c_void_p),
+    ("ifa_data", ctypes.c_void_p),
+]
+
+
+def _first_interface_addresses() -> dict[str, IPAddress]:
+    """The address Gloo binds on each interface: the first one getifaddrs() lists."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.getifaddrs.argtypes = [ctypes.POINTER(ctypes.POINTER(_IfAddrs))]
+    libc.getifaddrs.restype = ctypes.c_int
+    libc.freeifaddrs.argtypes = [ctypes.POINTER(_IfAddrs)]
+    libc.freeifaddrs.restype = None
+
+    head = ctypes.POINTER(_IfAddrs)()
+    if libc.getifaddrs(ctypes.byref(head)) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    first: dict[str, IPAddress] = {}
+    try:
+        current = head
+        while current:
+            entry = current.contents
+            current = entry.ifa_next
+            if not entry.ifa_addr:
+                continue
+            name = os.fsdecode(entry.ifa_name)
+            if name in first:
+                continue
+            family = entry.ifa_addr.contents.sa_family
+            if family == socket.AF_INET:
+                sin = ctypes.cast(entry.ifa_addr, ctypes.POINTER(_SockAddrIn))
+                first[name] = ipaddress.IPv4Address(bytes(sin.contents.sin_addr))
+            elif family == socket.AF_INET6:
+                sin6 = ctypes.cast(entry.ifa_addr, ctypes.POINTER(_SockAddrIn6))
+                first[name] = ipaddress.IPv6Address(bytes(sin6.contents.sin6_addr))
+    finally:
+        libc.freeifaddrs(head)
+    return first
+
+
+def gloo_interface(host_addresses: tuple[str, ...]) -> str:
+    """Pick the interface on which Gloo binds one of this host's cluster addresses."""
+    reachable = {
+        ipaddress.ip_address(_normalize_ip(address).partition("%")[0])
+        for address in host_addresses
+    }
+    for name, address in _first_interface_addresses().items():
+        if address.is_link_local or address.is_loopback:
+            continue
+        if address in reachable:
+            return name
+    raise RuntimeError(
+        f"no network interface lists a cluster address ({', '.join(host_addresses)}) "
+        "first; set GLOO_SOCKET_IFNAME in trainer_env to the interface trainer "
+        "hosts reach each other on"
+    )
+
+
+def _spawn_backend(
+    executor_reference: str,
+    backend_socket: str,
+    *,
+    backend_env: dict[str, str] | None,
+    nproc: int,
+    cluster: TorchrunCluster | None,
+) -> subprocess.Popen[bytes]:
+    env = {**os.environ, **(backend_env or {})}
+    env["PYTHONPATH"] = os.pathsep.join(
+        [entry for entry in (env.get("PYTHONPATH"), *sys.path) if entry]
+    )
+    env.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
+    env.setdefault("TORCH_NCCL_DUMP_ON_TIMEOUT", "1")
+    env.setdefault("TORCH_NCCL_ENABLE_MONITORING", "1")
+    env.setdefault("TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC", str(NCCL_HEARTBEAT_TIMEOUT))
+    env.setdefault("TORCH_NCCL_TRACE_BUFFER_SIZE", "2000")
+    rendezvous: list[str] = []
+    if cluster is not None:
+        no_proxy: list[str] = []
+        for raw in (env.get("no_proxy", ""), env.get("NO_PROXY", "")):
+            for entry in raw.split(","):
+                cleaned = entry.strip()
+                if cleaned and cleaned not in no_proxy:
+                    no_proxy.append(cleaned)
+        for entry in ("127.0.0.1", "::1", cluster.master_addr, *cluster.host_addresses):
+            if entry not in no_proxy:
+                no_proxy.append(entry)
+        env["no_proxy"] = ",".join(no_proxy)
+        env["NO_PROXY"] = env["no_proxy"]
+        if not env.get("GLOO_SOCKET_IFNAME"):
+            env["GLOO_SOCKET_IFNAME"] = gloo_interface(cluster.host_addresses)
+        if cluster.fabric_peers is not None:
+            env["LOOM_FABRIC_PEERS"] = ",".join(map(str, cluster.fabric_peers))
+        else:
+            env.pop("LOOM_FABRIC_PEERS", None)
+        rendezvous = [
+            f"--nnodes={cluster.nodes}",
+            f"--node-rank={cluster.node_rank}",
+            f"--master-addr={cluster.master_addr}",
+            f"--master-port={TORCHRUN_MASTER_PORT}",
+        ]
+    launcher = (
+        [sys.executable, "-m"]
+        if nproc == 1 and cluster is None
+        else [
+            sys.executable,
+            "-m",
+            "torch.distributed.run",
+            *rendezvous,
+            f"--nproc-per-node={nproc}",
+            "-m",
+        ]
+    )
+    return subprocess.Popen(
+        [*launcher, "spindle.engine.backend_http", executor_reference, backend_socket],
+        env=env,
+        start_new_session=True,
+    )
+
+
+def _signal_backend(backend: subprocess.Popen[bytes], sig: signal.Signals) -> None:
+    try:
+        os.killpg(backend.pid, sig)
+    except ProcessLookupError:
+        pass
+
+
+def _stop_backend(backend: subprocess.Popen[bytes]) -> None:
+    running = backend.poll() is None
+    _signal_backend(backend, signal.SIGTERM if running else signal.SIGKILL)
+    if running:
+        try:
+            backend.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            _signal_backend(backend, signal.SIGKILL)
+            backend.wait(timeout=10)
+
+
+def run_backend_follower_host(
+    executor_reference: str,
+    *,
+    cluster: TorchrunCluster,
+    backend_env: dict[str, str] | None = None,
+    nproc: int = 1,
+) -> None:
+    """Run a follower host's ranks until the head host closes them."""
+    if cluster.is_head:
+        raise ValueError("host 0 serves the engine; it is not a follower")
+    backend = _spawn_backend(
+        executor_reference,
+        os.devnull,
+        backend_env=backend_env,
+        nproc=nproc,
+        cluster=cluster,
+    )
+    terminated = False
+    previous_sigterm = None
+
+    def _on_sigterm(_signum: int, _frame: object) -> None:
+        nonlocal terminated
+        terminated = True
+        _signal_backend(backend, signal.SIGTERM)
+
+    if threading.current_thread() is threading.main_thread():
+        previous_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+    try:
+        returncode = backend.wait()
+    finally:
+        try:
+            _stop_backend(backend)
+        finally:
+            if previous_sigterm is not None:
+                signal.signal(signal.SIGTERM, previous_sigterm)
+    if terminated:
+        raise SystemExit(128 + signal.SIGTERM)
+    if returncode:
+        raise RuntimeError(f"backend exited with code {returncode}")
 
 
 async def _kick_trainer_reconciler(definition_id: str) -> None:
@@ -161,53 +440,42 @@ def run_engine_with_backend(
     supported_captures: frozenset[str] = ALL_CAPTURES,
     auto_apply_mask: bool = True,
     on_sampler_saved: Callable[[str, int], None] | None = None,
+    cluster: TorchrunCluster | None = None,
 ) -> None:
-    if checkpoint_persistence_concurrency > 1 and nproc != 1:
+    if cluster is not None and not cluster.is_head:
+        raise ValueError("only host 0 of a multi-host backend serves the engine")
+    world_size = nproc * (cluster.nodes if cluster is not None else 1)
+    if checkpoint_persistence_concurrency > 1 and world_size != 1:
         raise ValueError(
             "parallel checkpoint persistence requires a single-process executor"
         )
     if (
         sampler_persistence_concurrency > 1
-        and nproc != 1
+        and world_size != 1
         and not allow_parallel_sampler_persistence
     ):
         raise ValueError(
             "parallel sampler persistence requires a single-process executor"
         )
     backend_socket = f"/tmp/spindle-backend-{uuid.uuid4().hex}.sock"
-    env = {**os.environ, **(backend_env or {})}
-    env["PYTHONPATH"] = os.pathsep.join(
-        [entry for entry in (env.get("PYTHONPATH"), *sys.path) if entry]
-    )
-    env.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
-    env.setdefault("TORCH_NCCL_DUMP_ON_TIMEOUT", "1")
-    env.setdefault("TORCH_NCCL_ENABLE_MONITORING", "1")
-    env.setdefault("TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC", str(NCCL_HEARTBEAT_TIMEOUT))
-    env.setdefault("TORCH_NCCL_TRACE_BUFFER_SIZE", "2000")
-    launcher = (
-        [sys.executable, "-m"]
-        if nproc == 1
-        else [
-            sys.executable,
-            "-m",
-            "torch.distributed.run",
-            f"--nproc-per-node={nproc}",
-            "-m",
-        ]
-    )
-    backend = subprocess.Popen(
-        [*launcher, "spindle.engine.backend_http", executor_reference, backend_socket],
-        env=env,
-        start_new_session=True,
-    )
+    try:
+        backend = _spawn_backend(
+            executor_reference,
+            backend_socket,
+            backend_env=backend_env,
+            nproc=nproc,
+            cluster=cluster,
+        )
+    except Exception as exc:
+        if on_startup_error is not None:
+
+            async def _report_startup_error(error: Exception) -> None:
+                await on_startup_error(error)
+
+            asyncio.run(_report_startup_error(exc))
+        raise
     timeline(TRAINER_COMPONENT, instance_id=instance_id).mark("backend_spawned")
     backend_startup: dict | None = None
-
-    def signal_backend(sig: signal.Signals) -> None:
-        try:
-            os.killpg(backend.pid, sig)
-        except ProcessLookupError:
-            pass
 
     executor = HttpBackendClient(
         "http://backend",
@@ -219,7 +487,7 @@ def run_engine_with_backend(
         # A lost command response leaves gradient/optimizer state uncertain.
         # Terminate all ranks so the process monitor exits the engine instead
         # of leaving its model (and GPUs) live after the client has failed.
-        on_transport_error=lambda: signal_backend(signal.SIGKILL),
+        on_transport_error=lambda: _signal_backend(backend, signal.SIGKILL),
     )
 
     ready = False
@@ -260,7 +528,7 @@ def run_engine_with_backend(
                         pass
                     await asyncio.sleep(2)
         except TimeoutError as exc:
-            signal_backend(signal.SIGTERM)
+            _signal_backend(backend, signal.SIGTERM)
             raise TimeoutError(
                 f"backend startup exceeded {startup_timeout:g}s"
             ) from exc
@@ -305,13 +573,6 @@ def run_engine_with_backend(
         asyncio.run(serve_until_backend_exits())
     finally:
         try:
-            running = backend.poll() is None
-            signal_backend(signal.SIGTERM if running else signal.SIGKILL)
-            if running:
-                try:
-                    backend.wait(timeout=30)
-                except subprocess.TimeoutExpired:
-                    signal_backend(signal.SIGKILL)
-                    backend.wait(timeout=10)
+            _stop_backend(backend)
         finally:
             Path(backend_socket).unlink(missing_ok=True)
