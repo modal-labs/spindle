@@ -6,6 +6,7 @@ import sys
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -17,7 +18,7 @@ from spindle.inference import sglang_plugin
 from spindle.providers.modal.deployment_configs import PLATFORM_ENV, POOL_CONFIG_ENV
 from spindle.providers.modal.lora_pool import LoraPoolSpec
 from spindle.providers.modal.sampler_storage import BULLETIN_ROOT
-from spindle.providers.modal.stitch_pool import run_config
+from spindle.providers.modal.stitch_pool import WARMUP_REQUESTS, run_config
 
 RECIPES = sorted(
     path.stem for path in config_path("qwen35-9b-lora-16k").parent.glob("[!_]*.py")
@@ -42,12 +43,38 @@ def test_every_bundled_lora_recipe_describes_a_stitch_run(name: str) -> None:
     assert run.checkpoint == config.asset_path
     assert run.adapters == BULLETIN_ROOT
     options = json.loads(run.engine.env[sglang_plugin.OPTIONS_ENV])
-    assert options == config.inference_settings
+    queued = options.get("max_queued_requests")
+    assert queued is None or queued >= WARMUP_REQUESTS
+    assert options == {
+        **config.inference_settings,
+        **({} if queued is None else {"max_queued_requests": queued}),
+    }
     assert run.pool.target_concurrency == (
         config.recipe.inference_target_concurrency or options["max_running_requests"]
     )
     observed = run.engine.env.get("SGLANG_SPINDLE_ROUTING_OBSERVATIONS")
     assert (observed == "1") == (config.recipe.inference_lora_routing == "cache_wait")
+
+
+def test_warmup_requests_matches_the_batch_stitch_sends() -> None:
+    batches = []
+    SGLang.warm_up(SimpleNamespace(_post=lambda path, body: batches.append(body)))
+    assert [len(body["text"]) for body in batches] == [WARMUP_REQUESTS]
+
+
+@pytest.mark.parametrize(
+    ("configured", "served"), [(8, 16), (16, 16), (64, 64), (None, None)]
+)
+def test_sampler_queue_holds_stitchs_warmup_batch(
+    caplog: pytest.LogCaptureFixture, configured: int | None, served: int | None
+) -> None:
+    recipe = load(config_path("gpt-oss-20b-lora-32k"))
+    recipe.sglang_cfg["max_queued_requests"] = configured
+    run = stitch_run(DeploymentConfig.create(recipe))
+    options = json.loads(run.engine.env[sglang_plugin.OPTIONS_ENV])
+    assert options["max_queued_requests"] == served
+    raised = "max_queued_requests=8; using 16" in caplog.text
+    assert raised is (configured == 8)
 
 
 def test_pool_app_builds_stitchs_app_from_the_deployed_config() -> None:

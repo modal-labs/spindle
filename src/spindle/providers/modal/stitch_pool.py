@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 from typing import Any
 
@@ -28,6 +29,10 @@ from .sampler_storage import BULLETIN_ROOT
 
 COMPILE_CACHE_VOLUME_NAME = "spindle-compile-cache"
 DEFAULT_ROUTING_REGION = "us-east"
+# Stitch warms up each replica with one batch this large and exits if SGLang rejects any of it.
+WARMUP_REQUESTS = 16
+
+logger = logging.getLogger(__name__)
 
 
 def build_engine_image(sampler_image: modal.Image, app: modal.App) -> str:
@@ -100,6 +105,21 @@ def run_config(
     )
 
 
+def _sglang_options(deployment: DeploymentConfig) -> dict[str, Any]:
+    options = deployment.inference_settings
+    queued = options.get("max_queued_requests")
+    if queued is None or queued >= WARMUP_REQUESTS:
+        return options
+    logger.warning(
+        "%s sets sglang_cfg.max_queued_requests=%d; using %d so the sampler can "
+        "queue its warm-up requests",
+        deployment.name,
+        queued,
+        WARMUP_REQUESTS,
+    )
+    return {**options, "max_queued_requests": WARMUP_REQUESTS}
+
+
 def _engine_env(
     deployment: DeploymentConfig, pool: LoraPoolSpec, platform: dict[str, Any]
 ) -> dict[str, str]:
@@ -121,5 +141,5 @@ def _engine_env(
         FRONTEND_ENV: platform["frontend"],
         POOL_APP_ENV: pool.app_name,
         BASE_MODEL_ENV: recipe.model,
-        OPTIONS_ENV: json.dumps(deployment.inference_settings),
+        OPTIONS_ENV: json.dumps(_sglang_options(deployment)),
     }
