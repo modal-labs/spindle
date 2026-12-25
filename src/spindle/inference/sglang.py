@@ -7,6 +7,7 @@ import sys
 from inspect import signature
 
 from sglang.launch_server import run_server
+from sglang.srt import server_args as sglang_server_args
 from sglang.srt.plugins import load_plugins
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import kill_process_tree
@@ -14,10 +15,12 @@ from sglang.srt.utils import kill_process_tree
 from spindle.startup_timing import timeline
 
 
-def main():
+def main() -> None:
     timeline("sampler-sglang").mark("sglang_imports_done")
     load_plugins()
     options = json.loads(sys.argv[2])
+    if translate := getattr(sglang_server_args, "translate_renamed_kwargs", None):
+        translate(options)
     if key := os.environ.get("SPINDLE_SGLANG_ADMIN_KEY"):
         options["admin_api_key"] = key
     # SGLang replaces this backend for some models unless it parsed the flag itself.

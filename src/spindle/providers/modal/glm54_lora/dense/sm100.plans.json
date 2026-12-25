@@ -1,0 +1,16 @@
+{
+  "rows": [
+    {
+      "kinds": ["linear"],
+      "name": "linear",
+      "spec": {
+        "a_family": "grouped",
+        "a_tiles": {"BLOCK_SIZE_K": 128, "BLOCK_SIZE_N": 16, "GROUP_SIZE_M": 8, "num_stages": 3, "num_warps": 2},
+        "b_family": "grouped",
+        "b_tiles": {"BLOCK_SIZE_K": 64, "BLOCK_SIZE_N": 64, "GROUP_SIZE_M": 8, "num_stages": 2, "num_warps": 2},
+        "block_size": 16,
+        "overlap": "a"
+      }
+    }
+  ]
+}

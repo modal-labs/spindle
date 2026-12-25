@@ -48,6 +48,7 @@ from .capture_store import ModalDictCaptureStore
 from . import (
     deepseek_v41_image,
     glm53_image,
+    glm54_image,
     loom_image,
     miles_v011_image,
     miles_v012_image,
@@ -92,6 +93,7 @@ from .usage import USAGE_ROOT, sample_meter, start_usage_meter, usage_volume
 # Named images are frozen: add a new name instead of editing one. See docs/deployment-configs.md#images.
 # Each entry notes the fork PR that last changed its commit.
 TRAINER_IMAGES = {
+    "loom-v0.3.4": glm54_image.trainer_image,
     "loom-v0.3.0": loom_image.image,
     # https://github.com/modal-projects/miles/pull/69 Add Amazon Ergo LoRA support
     "miles-v0.2.0-fef0326-ergo": ergo_image.trainer_image,
@@ -134,6 +136,7 @@ TRAINER_IMAGES = {
     "megatron-2d1fa8d-fla06": megatron_fla_image,
 }
 SAMPLER_IMAGES = {
+    "sglang-61ba751-glm54": glm54_image.sampler_image,
     # https://github.com/modal-projects/sglang/pull/133 Serve LoRA adapters on text-only Qwen3.5 checkpoints
     "sglang-v0.5.23-6ce41f3": rollout_image.image_10_6ce41f3,
     # https://github.com/modal-projects/sglang/pull/129 Release adapter file mappings when loading without an expert range

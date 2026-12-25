@@ -506,10 +506,14 @@ def test_deploy_rejects_python_mismatch_before_remote_changes(
 def test_source_mount_excludes_authoring_configs():
     assert ignore_config_source(Path("configs/example.py"))
     assert ignore_config_source(Path("configs/__init__.py"))
+    assert ignore_config_source(Path("configs/example.plans.json"))
     assert ignore_config_source(Path("data.json"))
     assert not ignore_config_source(Path("deployments.py"))
     assert not ignore_config_source(Path("backends/miles_config.py"))
     assert not ignore_config_source(Path("providers/modal/inkling2-lora-head.patch"))
+    assert not ignore_config_source(
+        Path("providers/modal/glm54_lora/dense/sm100.plans.json")
+    )
 
 
 def test_cli_flags_override_recipe_platform(monkeypatch):

@@ -66,6 +66,7 @@ async def sample_task(
     context_length: int | None = None,
     context_reserve_tokens: int = 1,
     stop_token_ids_only: bool = False,
+    deterministic_inference: bool = False,
     image_token_id: int | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     client: httpx.AsyncClient | None = None,
@@ -146,6 +147,11 @@ async def sample_task(
     if data_parallel_size < 1:
         raise ValueError("data_parallel_size must be positive")
     request_id = str(task["request_id"])
+    if deterministic_inference and "seed" not in params:
+        # Deterministic SGLang defaults to seed 42. Leave room for the sample index.
+        params["seed"] = int.from_bytes(
+            hashlib.sha256(request_id.encode()).digest()[:7], "big"
+        )
     cache_affinity_id = _cache_affinity_id(task)
     routing_session_id = (
         cache_affinity_id

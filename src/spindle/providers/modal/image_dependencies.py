@@ -1,6 +1,8 @@
 def ignore_config_source(path):
     """Workers receive computed configs as JSON; authoring files stay local."""
-    return path.suffix not in {".py", ".patch"} or path.parts[0] == "configs"
+    return path.parts[0] == "configs" or not path.name.endswith(
+        (".py", ".patch", ".plans.json")
+    )
 
 
 CORE_PACKAGES = (

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -12,6 +13,7 @@ import torch
 import torch.distributed as dist
 from loom.engine import PackedDocuments
 from loom.kernels.attention.cp.layout import aligned_document_lengths
+from loom.kernels.rounding import microstep_seed
 from tinker import Datum, ForwardBackwardOutput
 from torch import Tensor
 
@@ -163,6 +165,7 @@ def _pack(
     device: torch.device,
     loss: str,
     config: dict[str, float],
+    sr_seed: int | None,
 ) -> tuple[loom.Microbatch, _Loss]:
     slots, rows = zip(*prepared.slot_rows[selection], strict=True)
     lengths = prepared.target_lengths[selection]
@@ -180,6 +183,7 @@ def _pack(
         adapter_slots=torch.tensor(slots),
         target_ids=field("target_tokens"),
         loss_mask=weights.ne(0),
+        sr_seed=sr_seed,
     )
     rl = loss != "cross_entropy"
     return micro, _Loss(
@@ -199,6 +203,7 @@ def _execute_local(
     batch: ForwardBatch,
     prepared: PreparedBatch,
     config: dict[str, float],
+    rounding: dict[int, int] | None,
 ) -> list[dict[str, Any]]:
     microbatch_tokens = trainer.config.microbatch_tokens
     assert microbatch_tokens
@@ -206,8 +211,18 @@ def _execute_local(
     cp = trainer.config.parallelism.cp
     device = next(trainer.model.parameters()).device
     outputs: list[dict[str, Any]] = []
+    documents: Counter[int] = Counter()
     for selection in _packs(prepared, cp, microbatch_tokens):
-        micro, loss = _pack(prepared, selection, device, batch.loss_fn, config)
+        seed = None
+        if rounding is not None:
+            slots = [slot for slot, _ in prepared.slot_rows[selection]]
+            active = set(slots)
+            seed = microstep_seed(
+                sum(rounding[slot] for slot in active),
+                sum(documents[slot] for slot in active),
+            )
+            documents.update(slots)
+        micro, loss = _pack(prepared, selection, device, batch.loss_fn, config, seed)
         result = run(micro, chunk_loss_fn=loss)
         metrics = {k: v[0].cpu() for k, v in result.metrics.items()}
         losses = metrics.pop("losses")
@@ -250,10 +265,11 @@ def execute(
     prepared: PreparedBatch,
     config: dict[str, float],
     replica_group: dist.ProcessGroup | None = None,
+    rounding: dict[int, int] | None = None,
 ) -> tuple[ForwardBackwardOutput, ...]:
     if replica_group is None:
         return build_outputs(
-            batch, prepared, _execute_local(trainer, batch, prepared, config)
+            batch, prepared, _execute_local(trainer, batch, prepared, config, rounding)
         )
 
     shards = _replica_indices(prepared.target_lengths, replica_group.size())
@@ -268,7 +284,7 @@ def execute(
     rows: list[dict[str, Any]] = []
     try:
         if indices:
-            rows = _execute_local(trainer, batch, local, config)
+            rows = _execute_local(trainer, batch, local, config, rounding)
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
     results: list[Any] = [None] * len(shards)

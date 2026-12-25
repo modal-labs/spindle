@@ -1,6 +1,6 @@
 # LoRA training with Loom
 
-[Loom 0.3.0](https://github.com/modal-labs/loom/tree/v0.3.0) runs the trainer in its own Python 3.13 image. SGLang serves the adapters. Clients use the stock Tinker SDK and need no Loom installation.
+[Loom](https://github.com/modal-labs/loom) runs the trainer in its own Python 3.13 image. SGLang serves the adapters. Clients use the stock Tinker SDK and need no Loom installation.
 
 ## Choose a recipe
 
@@ -25,10 +25,11 @@ The 32K recipes support 32,768 tokens per document and LoRA ranks from 1 through
 
 On B300, GPT-OSS uses MXFP4 for both weights and activations (W4A4) in the routed expert forward pass. Loom uses MXFP8 to compute input gradients for those experts.
 
-The long-context recipes support four concurrent adapters per trainer and four parallel sampler exports. They allow sampling mask and probability capture for score centering. For unfiltered probability capture use `temperature=1`. The sampler returns the 32 most likely tokens and the sampled token without changing the distribution. For other temperatures use greedy sampling or set `top_k` between 1 and 4096.
+GLM-5.4 supports eight concurrent adapters per trainer and publishes one sampler export at a time. The other long-context recipes support four concurrent adapters per trainer and four parallel sampler exports. They allow sampling mask and probability capture for score centering. For unfiltered probability capture use `temperature=1`. The sampler returns the 32 most likely tokens and the sampled token without changing the distribution. For other temperatures use greedy sampling or set `top_k` between 1 and 4096.
 
 | Recipe | Trainer | Microbatch | Per sampler | Max rank | Tinker LoRA settings |
 | --- | --- | ---: | --- | --- | --- |
+| `glm54-lora-256k-loom` | 8 × B300 | 256K | 8 × B300 | 64 | Defaults |
 | `qwen4-35b-a3b-lora-64k-loom` | 2 × B300 | 64K | B300 | 64 | Defaults |
 | `qwen4-35b-a3b-lora-256k-loom` | 2 × B300 | 256K | B300 | 64 | Defaults |
 | `deepseek-v41-flash-1214-lora-128k-loom` | 4 × B300 | 128K | 4 × B300 | 32 | `train_unembed=False` |
@@ -36,6 +37,10 @@ The long-context recipes support four concurrent adapters per trainer and four p
 | `inkling2-small-lora-128k-loom` | 8 × B300 | 128K | 4 × B300 | 32 | `train_mlp=False` |
 
 Pass the settings in the last column to `service.create_lora_training_client`. DeepSeek trains attention and shared experts. Inkling trains attention and the output head. Both leave routed experts frozen.
+
+The [GLM-5.4 recipe](../src/spindle/configs/glm54_lora_256k_loom.py) trains text adapters on the public MXFP8 weights. It trains attention, dense layers and both shared and routed experts by default. The output head stays frozen even when the SDK sends `train_unembed=True`. To train only attention or only the feed-forward layers, set `train_mlp=False` or `train_attn=False`.
+
+GLM-5.4 keeps the optimizer state in host memory. Restoring a rank-64 checkpoint can pause all clients on the trainer for several minutes. The sampler uses deterministic inference, but the trainer and sampler choose experts and sparse attention positions independently. Their log probabilities can differ even before the first update.
 
 If Loom is the only LoRA deployment for a model, you can keep using its Hugging Face ID as `base_model`. Adding a Loom recipe to an existing frontend leaves earlier recipes in place. In that case use the exact recipe name to select Loom. A Hugging Face ID selects the longest context for that training mode.
 
@@ -110,6 +115,7 @@ loom_cfg = LoomConfig(cp=2, ep=2, fsdp=2, microbatch_tokens=65536)
 - `microbatch_tokens` is the token budget per group, including padding. It must fit the longest document. With context parallelism it must be a multiple of twice the group size. Increase it above `max_context_length` to pack more documents together.
 - `activation_checkpointing` saves preactivations in MXFP8 by default (`preact_mxfp8`). Use `preact_bf16` to store them in BF16. To save GPU memory, `layer` recomputes whole layers and `layer_offload` also moves layer inputs to host memory.
 - `head_chunk_size` limits how many positions the output head scores at once. It defaults to 4096.
+- `offload_optimizer_state` sets the fraction of Adam moments stored in host memory, from 0 (the default) to 1. Increasing it frees GPU memory and adds transfers to each update.
 - `trainer_max_clients_per_instance` sets the number of adapter slots. `loom_cfg.max_lora_rank` sets the rank limit for both trainer and sampler and defaults to 32. Each Tinker client must enable at least one supported training target.
 - Keep checkpoint persistence concurrency at one. A separate process serializes and writes training checkpoints. Increase `sampler_persistence_concurrency` to publish multiple adapters in parallel. After all ranks capture a snapshot, rank zero sends the CPU copy to background workers and batches storage commits. Training can resume after capture. Wait for the save future before consuming the result or stopping the trainer.
 

@@ -708,6 +708,12 @@ async def test_every_recipe_routes_by_name_and_plain_models_pick_the_longest():
             {"train_mlp": False},
         ),
         (
+            "glm54-lora-256k-loom",
+            ({"rank": 8, "train_attn": False, "train_mlp": False},),
+            "keeps the output head frozen",
+            {},
+        ),
+        (
             "deepseek-v41-flash-1214-lora-128k-loom",
             ({"rank": 8, "train_unembed": True},),
             "train_unembed=False",
@@ -751,6 +757,13 @@ async def test_create_model_rejects_untrainable_lora_before_a_trainer_starts(
             },
         )
         assert response.status_code == 200, response.text
+
+        if preset == "glm54-lora-256k-loom":
+            row = await kv.get(model_key(response.json()["model_id"]))
+            lora = row["spec"]["lora_config"]
+            assert lora["train_attn"] and lora["train_mlp"]
+            assert not lora["train_unembed"]
+            assert lora["seed"] == 7
 
 
 @pytest.mark.anyio

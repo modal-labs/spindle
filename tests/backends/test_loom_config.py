@@ -1,5 +1,8 @@
 import pytest
+from tinker import LoraConfig
 
+from spindle.backends.loom_config import GLM54, resolve_lora_request
+from spindle.configs.glm54_lora_256k_loom import Config as Glm54Loom
 from spindle.configs.qwen35_4b_lora_32k_loom import Config as Qwen35Loom
 from spindle.deployments import DeploymentConfig, config_path, load
 
@@ -145,3 +148,66 @@ def test_custom_qwen35_text_pins_both_workers() -> None:
     assert deployment.asset_path.endswith(f"/{recipe.model}/{recipe.weights_revision}")
     assert trainer["dp"] == 2 and trainer["cp"] == 1
     assert "lm_head" in deployment.inference_settings["lora_target_modules"]
+
+
+def test_glm54_loom_deployment_targets_shared_outer_strict_loading() -> None:
+    recipe = Glm54Loom()
+    deployment = DeploymentConfig.create(recipe)
+    trainer = deployment.trainer_settings["loom"]
+    sampler = deployment.inference_settings
+    assert trainer["preset"] == GLM54
+    assert trainer["max_context_length"] == sampler["context_length"] == 262144
+    assert trainer["microbatch_tokens"] == 262144
+    assert trainer["max_lora_rank"] == sampler["max_lora_rank"] == 64
+    assert trainer["num_adapters"] == 8
+    assert deployment.recipe.sampler_persistence_concurrency == 1
+    assert trainer["head_chunk_size"] == 4096
+    assert trainer["offload_optimizer_state"] == 1.0
+    for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+        threads = int(deployment.recipe.trainer_env[key])
+        assert 0 < threads * recipe.trainer_gpus_per_node <= recipe.trainer_cpu
+    assert trainer["weights_revision"] == "e123c583d8cea643b7fec941d9b4b925a4ca4c2b"
+    assert trainer["ep"] == 8 and trainer["cp"] == 8 and trainer["fsdp"] == 8
+    assert sampler["experts_shared_outer_loras"] is True
+    assert sampler["lora_strict_loading"] is True
+    assert sampler["weight_loader_disable_mmap"] is False
+    assert sampler["enable_deterministic_inference"] is True
+    assert "mxfp8_gemm" in sampler["flashinfer_autotune_skip_ops"]
+    assert sampler["moe_runner_backend"] == "lora_cutedsl"
+    assert sampler["lora_backend"] == "triton_v2"
+    assert sampler["max_loras_per_batch"] >= trainer["num_adapters"] + 1
+    assert sampler["lora_target_modules"] == [
+        "q_a_proj",
+        "q_b_proj",
+        "kv_a_proj_with_mqa",
+        "o_proj",
+        "gate_proj",
+        "up_proj",
+        "down_proj",
+    ]
+
+
+def test_glm54_keeps_the_output_head_frozen_with_client_defaults() -> None:
+    requested = LoraConfig(rank=16, seed=42)
+    effective = resolve_lora_request(requested, 32, GLM54)
+    assert effective == LoraConfig(rank=16, seed=42, train_unembed=False)
+    assert requested.train_unembed
+    with pytest.raises(ValueError, match="keeps the output head frozen"):
+        resolve_lora_request(
+            LoraConfig(rank=16, train_attn=False, train_mlp=False), 32, GLM54
+        )
+
+
+def test_glm54_configures_each_worker_independently() -> None:
+    recipe = Glm54Loom(overrides={"loom_cfg.ep": 4})
+    deployment = DeploymentConfig.create(recipe)
+    assert deployment.trainer_settings["loom"]["ep"] == 4
+    assert deployment.inference_settings["ep_size"] == 8
+
+
+@pytest.mark.parametrize("offload", [-0.1, 1.1, float("nan")])
+def test_loom_rejects_invalid_optimizer_offload(offload: float) -> None:
+    with pytest.raises(ValueError, match="offload_optimizer_state"):
+        DeploymentConfig.create(
+            Glm54Loom(overrides={"loom_cfg.offload_optimizer_state": offload})
+        )
