@@ -110,8 +110,11 @@ def apps_to_publish(configs, current_configs, environment, trainers, inference):
             trainers.add(deployment.name)
         if (
             app_is_missing(deployment.inference_app_name, environment)
-            # Without a registry row, a multi-rank sampler may predate affinity.
-            or (current is None and deployment.sampler_handles_affinity)
+            # Without a registry row, the app may predate sampler affinity or Stitch pools.
+            or (
+                current is None
+                and (deployment.sampler_handles_affinity or deployment.stitch_lora_pool)
+            )
             or (
                 current is not None
                 and deployment.inference_identity() != current.inference_identity()

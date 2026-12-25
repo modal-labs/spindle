@@ -366,6 +366,22 @@ def test_unregistered_multi_rank_sampler_refreshes_with_its_base_pool(deployed, 
     assert deployed.calls == ["frontend"]
 
 
+@pytest.mark.parametrize("stitch", [False, True])
+def test_unregistered_lora_sampler_gets_an_app_that_builds_stitch_pools(
+    deployed: SimpleNamespace, stitch: bool
+) -> None:
+    row = deployment()
+    pool = LoraPoolSpec(row.name, stitch=stitch)
+    # An older inference app, and maybe its pool, outlived the frontend's registry.
+    deployed.apps |= {row.trainer_app_name, row.inference_app_name, pool.app_name}
+    cli.deploy([row])
+    assert deployed.calls == ["inference", *(["pool"] if stitch else []), "frontend"]
+    assert deployed.rollout_builds == ([pool.app_name] if stitch else [])
+    deployed.calls.clear()
+    cli.deploy([row])
+    assert deployed.calls == ["frontend"]
+
+
 def test_configs_saved_before_versioning_report_0_1_0():
     saved = deployment().model_dump(mode="json")
     del saved["spindle_version"]
@@ -479,9 +495,8 @@ def test_retry_discovers_completed_apps_without_pending_configs(
     deployed.calls.clear()
     deployed.fail = None
     cli.deploy([row])
-    assert deployed.calls == (
-        ["inference", "frontend"] if failure == "inference" else ["frontend"]
-    )
+    # No registry row says which release built an inference app that is already there.
+    assert deployed.calls == ["inference", "frontend"]
 
 
 def test_refresh_redeploys_only_that_trainer(deployed):
