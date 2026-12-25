@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable
 
 import anyio
@@ -9,6 +10,7 @@ from starlette.responses import StreamingResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 CLEANUP_TIMEOUT_SECONDS = 10.0
+STREAM_BUFFER_MESSAGES = 16
 
 
 class ClosingStreamingResponse(StreamingResponse):
@@ -46,7 +48,9 @@ class StreamingASGITransport(httpx.AsyncBaseTransport):
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         body = [await request.aread()]
         closed = asyncio.Event()
-        messages: asyncio.Queue[Message | Exception] = asyncio.Queue()
+        sender, messages = anyio.create_memory_object_stream[Message](
+            STREAM_BUFFER_MESSAGES
+        )
 
         async def receive() -> Message:
             if body:
@@ -55,22 +59,23 @@ class StreamingASGITransport(httpx.AsyncBaseTransport):
             return {"type": "http.disconnect"}
 
         async def send(message: Message) -> None:
-            if not closed.is_set():
-                messages.put_nowait(message)
+            # A caller that left closed the stream; receive() tells the app.
+            with contextlib.suppress(anyio.BrokenResourceError):
+                await sender.send(message)
 
         async def run() -> None:
-            try:
-                await self.app(scope, receive, send)
-            except Exception as error:  # noqa: BLE001 - raised to the caller below
-                messages.put_nowait(error)
-            else:
-                messages.put_nowait(RuntimeError("the app ended without a response"))
+            await self.app(scope, receive, send)
 
         async def next_message() -> Message:
-            message = await messages.get()
-            if isinstance(message, Exception):
-                raise httpx.ReadError(str(message), request=request) from message
-            return message
+            try:
+                return await messages.receive()
+            except anyio.EndOfStream:
+                cancelled = task.cancelled()
+                cause = None if cancelled else task.exception()
+                reason = "was cancelled" if cancelled else "ended without a response"
+                raise httpx.ReadError(
+                    str(cause or f"the app {reason}"), request=request
+                ) from cause
 
         async def chunks() -> AsyncGenerator[bytes]:
             more = True
@@ -78,6 +83,17 @@ class StreamingASGITransport(httpx.AsyncBaseTransport):
                 message = await next_message()
                 more = message.get("more_body", False)
                 yield message.get("body", b"")
+
+        def close() -> None:
+            closed.set()
+            messages.close()
+
+        def finished(task: asyncio.Task[None]) -> None:
+            self.running.discard(task)
+            # Not in the task itself: one cancelled before it starts never runs.
+            sender.close()
+            if not task.cancelled():
+                task.exception()
 
         scope: Scope = {
             "type": "http",
@@ -98,28 +114,30 @@ class StreamingASGITransport(httpx.AsyncBaseTransport):
         # not cancel it, so SGLang can abort the generation itself.
         task = asyncio.create_task(run())
         self.running.add(task)
-        task.add_done_callback(self.running.discard)
+        task.add_done_callback(finished)
         try:
             start = await next_message()
         except BaseException:
-            closed.set()
+            close()
             raise
         return httpx.Response(
             start["status"],
             headers=start.get("headers", []),
-            stream=_ClosingStream(chunks(), closed),
+            stream=_ClosingStream(chunks(), close),
         )
 
 
 class _ClosingStream(httpx.AsyncByteStream):
-    def __init__(self, chunks: AsyncGenerator[bytes], closed: asyncio.Event) -> None:
+    def __init__(
+        self, chunks: AsyncGenerator[bytes], close: Callable[[], None]
+    ) -> None:
         self.chunks = chunks
-        self.closed = closed
+        self.close = close
 
     async def __aiter__(self) -> AsyncGenerator[bytes]:
         async for chunk in self.chunks:
             yield chunk
 
     async def aclose(self) -> None:
-        self.closed.set()
+        self.close()
         await self.chunks.aclose()
