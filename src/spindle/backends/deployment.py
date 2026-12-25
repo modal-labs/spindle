@@ -256,15 +256,6 @@ def resolve_backend_settings(spec, asset_path):
     if spec.parameterization == "lora":
         if spec.backend == "loom":
             lora = LoomBackendConfig(**trainer["loom"])
-            if (
-                lora.sharded_sampler_export
-                and not inference["weight_loader_disable_mmap"]
-            ):
-                # SGLang keeps shards mapped with mmap on, which blocks volume reloads.
-                raise ValueError(
-                    "loom_cfg.sharded_sampler_export requires "
-                    "sglang_cfg.weight_loader_disable_mmap=True"
-                )
             inference.setdefault("dtype", "bfloat16")
             inference.setdefault("max_queued_requests", 32)
             inference.setdefault("max_loaded_loras", 8)

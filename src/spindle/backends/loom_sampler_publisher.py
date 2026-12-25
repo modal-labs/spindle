@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import multiprocessing as mp
-import sys
 import threading
 import time
 from collections.abc import Buffer, Callable, Generator, Mapping
@@ -13,23 +12,21 @@ from concurrent.futures.process import BrokenProcessPool
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from multiprocessing.shared_memory import SharedMemory
-from typing import Any, NamedTuple
+from typing import NamedTuple
 
 import torch
-from huggingface_hub import split_state_dict_into_shards_factory
 from stitch.types import VersionRef
 
-from spindle.inference.bulletin import PEFT_INDEX, SnapshotBulletin
-from spindle.inference.safetensors_header import encode_header
+from spindle.inference.bulletin import SnapshotBulletin
 
 from .loom_config import INKLING, inkling_sampler_target
 from .loom_hf_checkpoint import (
     HF_CONFIG_FILENAME,
+    HF_WEIGHTS_FILENAME,
     peft_config,
     peft_tensors,
 )
 
-SHARD_BYTES = 256 * 1024**2
 _DTYPES = {torch.bfloat16: "BF16"}
 
 
@@ -42,13 +39,11 @@ class CapturedLoomSamplerSnapshot:
     bulletin_root: str
     weights: dict[str, torch.Tensor]
     preset: str | None = None
-    shard: bool = False
     capture_s: float = 0.0
 
 
 class Publication(NamedTuple):
     changed: bool
-    files: int
     size: int
     write_s: float
 
@@ -64,14 +59,16 @@ def _safetensors_parts(tensors: Mapping[str, torch.Tensor]) -> list[Buffer]:
             "shape": list(tensor.shape),
             "data_offsets": [start, end],
         }
+    header = json.dumps(
+        {"__metadata__": {"format": "pt"}, **entries},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode()
+    header += b" " * (-len(header) % 8)
     return [
-        encode_header(entries),
+        len(header).to_bytes(8, "little") + header,
         *(t.flatten().view(torch.uint8).numpy().data for t in tensors.values()),
     ]
-
-
-def _json_parts(document: Mapping[str, Any]) -> list[Buffer]:
-    return [json.dumps(document, sort_keys=True, separators=(",", ":")).encode()]
 
 
 def publish_sampler_snapshot(snapshot: CapturedLoomSamplerSnapshot) -> Publication:
@@ -87,28 +84,18 @@ def publish_sampler_snapshot(snapshot: CapturedLoomSamplerSnapshot) -> Publicati
         config["target_modules"] = [
             inkling_sampler_target(name) for name in config["target_modules"]
         ]
-    split = split_state_dict_into_shards_factory(
-        weights,
-        get_storage_size=lambda tensor: tensor.nbytes,
-        filename_pattern="adapter_model{suffix}.safetensors",
-        max_shard_size=SHARD_BYTES if snapshot.shard else sys.maxsize,
-    )
     files = {
-        filename: _safetensors_parts({name: weights[name] for name in names})
-        for filename, names in split.filename_to_tensors.items()
+        HF_WEIGHTS_FILENAME: _safetensors_parts(weights),
+        HF_CONFIG_FILENAME: [
+            json.dumps(config, sort_keys=True, separators=(",", ":")).encode()
+        ],
     }
-    files[HF_CONFIG_FILENAME] = _json_parts(config)
-    if split.is_sharded:
-        files[PEFT_INDEX] = _json_parts(
-            {"metadata": split.metadata, "weight_map": split.tensor_to_filename}
-        )
     started = time.perf_counter()
     changed = SnapshotBulletin(snapshot.bulletin_root).publish_files(
         VersionRef(snapshot.model_id, snapshot.publish_version), files
     )
     return Publication(
         changed=changed,
-        files=len(files),
         size=sum(memoryview(part).nbytes for parts in files.values() for part in parts),
         write_s=time.perf_counter() - started,
     )
@@ -219,7 +206,9 @@ class SubprocessSamplerPublisher:
                     # Wait for the other workers to exit, since they may still be writing.
                     pool.shutdown(wait=True)
                     self._pool = self._new_pool()
-            SnapshotBulletin(snapshot.bulletin_root).discard_staging(snapshot.model_id)
+            SnapshotBulletin(snapshot.bulletin_root).discard_staging(
+                VersionRef(snapshot.model_id, snapshot.publish_version)
+            )
             raise
 
     def publish(self, snapshot: CapturedLoomSamplerSnapshot) -> bool:
@@ -237,7 +226,7 @@ class SubprocessSamplerPublisher:
         committed = time.perf_counter()
         print(
             f"spindle_sampler_publish model={snapshot.model_id} "
-            f"version={snapshot.publish_version} files={published.files} "
+            f"version={snapshot.publish_version} "
             f"bytes={published.size} capture_s={snapshot.capture_s:.3f} "
             f"handoff_s={written - started - published.write_s:.3f} "
             f"write_s={published.write_s:.3f} commit_s={committed - written:.3f}",

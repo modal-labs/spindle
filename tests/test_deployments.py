@@ -391,37 +391,6 @@ def test_trainer_image_is_part_of_trainer_identity():
     assert trainer.inference_identity() == resolved().inference_identity()
 
 
-def test_sampler_export_format_is_part_of_trainer_identity() -> None:
-    def deploy(*, sharded: bool, disable_mmap: bool) -> DeploymentConfig:
-        return resolved(
-            recipe(
-                "qwen35-4b-lora-32k-loom",
-                loom_cfg__sharded_sampler_export=sharded,
-                sglang_cfg__weight_loader_disable_mmap=disable_mmap,
-            )
-        )
-
-    default = resolved(recipe("qwen35-4b-lora-32k-loom"))
-    single = deploy(sharded=False, disable_mmap=True)
-    single_mmap = deploy(sharded=False, disable_mmap=False)
-    sharded = deploy(sharded=True, disable_mmap=True)
-    # A sampler can only use mmap once no trainer that writes shards survives.
-    for before, after in (
-        (single, sharded),
-        (sharded, single),
-        (single_mmap, sharded),
-        (sharded, single_mmap),
-    ):
-        assert before.trainer_revision() != after.trainer_revision()
-    assert (
-        default.trainer_revision()
-        == single.trainer_revision()
-        == single_mmap.trainer_revision()
-    )
-    restored = DeploymentConfig.from_registry(sharded.model_dump(mode="json"))
-    assert restored.trainer_revision() == sharded.trainer_revision()
-
-
 @pytest.mark.anyio
 async def test_routing_prefers_longest_context():
     small = resolved(recipe("deepseek-v41-flash-lora-8k"))

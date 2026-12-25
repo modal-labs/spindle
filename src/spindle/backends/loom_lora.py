@@ -61,7 +61,6 @@ class LoomBackend(Backend):
         hf_checkpoint: str | None = None,
         uses_shared_outer_expert_loras: bool | None = None,
         sampler_persistence_concurrency: int = 1,
-        sharded_sampler_export: bool = False,
     ) -> None:
         self.replica_group = None
         if config.parallelism.dp > 1:
@@ -101,7 +100,6 @@ class LoomBackend(Backend):
                 hf_checkpoint=hf_checkpoint,
                 uses_shared_outer_expert_loras=uses_shared_outer_expert_loras,
                 sampler_persistence_concurrency=sampler_persistence_concurrency,
-                sharded_sampler_export=sharded_sampler_export,
             )
             stack.callback(self.snapshots.close)
             self.resources = stack.pop_all()
@@ -360,7 +358,6 @@ def build_executor() -> DistributedExecutor:
             hf_checkpoint=spec.hf_checkpoint,
             uses_shared_outer_expert_loras=spec.uses_shared_outer_expert_loras,
             sampler_persistence_concurrency=sampler_concurrency,
-            sharded_sampler_export=spec.sharded_sampler_export,
         )
         resources.enter_context(backend.resources)
         backend.resources = resources.pop_all()

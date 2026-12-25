@@ -106,13 +106,6 @@ def test_loom_allows_parallel_sampler_persistence_and_sampling_stability() -> No
         ({"loom_cfg.fsdp": 3}, "must divide"),
         ({"loom_cfg.microbatch_tokens": 16384}, "microbatch_tokens"),
         ({"loom_cfg.microbatch_tokens": 32769}, "multiple of 4"),
-        (
-            {
-                "loom_cfg.sharded_sampler_export": True,
-                "sglang_cfg.weight_loader_disable_mmap": False,
-            },
-            "requires sglang_cfg.weight_loader_disable_mmap=True",
-        ),
     ],
 )
 def test_loom_rejects_invalid_layout_before_launch(

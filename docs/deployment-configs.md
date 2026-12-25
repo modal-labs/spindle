@@ -354,7 +354,7 @@ On a running server, add this as its own config with `spindle add` and pass its 
 | --- | --- |
 | `trainer_*`, `inference_*` | Modal GPU/CPU/memory allocation, scaling, timeouts and Spindle admission limits |
 | `megatron_cfg` | Existing Megatron `EngineModelConfig`; provider, optimizer and distributed options use its native dictionaries |
-| `loom_cfg` | [LoomConfig](loom.md#configure-a-trainer) for parallelism, microbatch size, activation checkpointing, rank limit, head chunk size and sharded sampler exports. `cp`, `ep` and `fsdp` default to 1. |
+| `loom_cfg` | [LoomConfig](loom.md#configure-a-trainer) for parallelism, microbatch size, activation checkpointing, rank limit and head chunk size. `cp`, `ep` and `fsdp` default to 1. |
 | `miles_cfg` | Existing `MilesBackendConfig`; `cli_options` supplies additional Miles arguments |
 | `sglang_cfg` | SGLang `ServerArgs` |
 

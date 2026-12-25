@@ -1,5 +1,4 @@
 import asyncio
-import hashlib
 import json
 import os
 from collections import defaultdict
@@ -12,7 +11,6 @@ from stitch.types import PointerRewind, VersionRef
 from spindle.inference import bulletin
 from spindle.inference.bulletin import (
     ImmutableSnapshotError,
-    PEFT_INDEX,
     SnapshotBulletin,
     SnapshotNotFound,
 )
@@ -124,7 +122,7 @@ def test_superseded_retry_commits_before_reporting_success(tmp_path: Path) -> No
     assert board.read_latest("run-a") == VersionRef("run-a", 2)
 
 
-@pytest.mark.parametrize("payload", [None, b"corrupted"], ids=["missing", "corrupted"])
+@pytest.mark.parametrize("payload", [None, b"x1"], ids=["missing", "corrupted"])
 def test_superseded_retry_checks_installed_files(
     tmp_path: Path, payload: bytes | None
 ) -> None:
@@ -144,72 +142,53 @@ def test_superseded_retry_checks_installed_files(
     assert len(commits) == 2
 
 
-SHARDS = (
-    "adapter_model-00001-of-00002.safetensors",
-    "adapter_model-00002-of-00002.safetensors",
-)
-
-
-def sharded_snapshot(
-    root: Path, shards: tuple[str, ...], indexed: tuple[str, ...]
-) -> Path:
-    """Write a snapshot whose manifest matches its files, whatever the layout."""
-    path = SnapshotBulletin(root).snapshot_dir(VersionRef("run-a", 1))
-    path.mkdir(parents=True)
-    index = {"weight_map": {str(n): name for n, name in enumerate(indexed)}}
-    files = {name: name.encode() for name in shards} | {
-        "adapter_config.json": b"{}",
-        PEFT_INDEX: json.dumps(index).encode(),
-    }
-    for name, data in files.items():
-        (path / name).write_bytes(data)
-    entries = {
-        name: {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
-        for name, data in files.items()
-    }
-    manifest = {"ref": VersionRef("run-a", 1).identity, "files": entries}
-    (path / "snapshot.json").write_text(json.dumps(manifest))
-    return path
-
-
 @pytest.mark.parametrize(
-    ("shards", "indexed"),
+    "damage",
     [
-        (SHARDS[:1], SHARDS),
-        (SHARDS[:1], SHARDS[:1]),
-        (SHARDS, SHARDS[:1]),
-        ((*SHARDS, "adapter_model.safetensors"), SHARDS),
-        (("adapter_model.safetensors",), ("adapter_model.safetensors",)),
-        (("../escaped.safetensors",), ("../escaped.safetensors",)),
-        ((), ()),
+        "extra_file",
+        "extra_entry",
+        "wrong_ref",
+        "missing_config",
+        "symlink",
+        "invalid_hash",
+        "truncated",
     ],
-    ids=["unlisted", "missing", "unindexed", "mixed", "single", "unsafe", "empty"],
 )
-def test_resolve_rejects_incomplete_or_mixed_shards(
-    tmp_path: Path, shards: tuple[str, ...], indexed: tuple[str, ...]
+def test_snapshot_requires_exact_peft_files_and_manifest(
+    tmp_path: Path, damage: str
 ) -> None:
-    sharded_snapshot(tmp_path, shards, indexed)
-    with pytest.raises(SnapshotNotFound):
-        SnapshotBulletin(tmp_path).resolve(VersionRef("run-a", 1))
-
-
-def test_resolve_requires_shards_on_disk_to_match_the_manifest(tmp_path: Path) -> None:
-    path = sharded_snapshot(tmp_path, SHARDS, SHARDS)
-    board, ref = SnapshotBulletin(tmp_path), VersionRef("run-a", 1)
-    assert board.resolve(ref) == path
-
-    stray = path / "adapter_model.safetensors"
-    stray.write_bytes(b"stray")
+    board = SnapshotBulletin(tmp_path / "model")
+    ref = VersionRef("run-a", 1)
+    source = export(tmp_path, "source", b"one")
+    board.publish(ref, source)
+    path = board.snapshot_dir(ref)
+    metadata = path / "snapshot.json"
+    manifest = json.loads(metadata.read_text())
+    weights = path / "adapter_model.safetensors"
+    if damage == "extra_file":
+        (path / "other.safetensors").touch()
+    elif damage == "extra_entry":
+        manifest["files"]["../other"] = manifest["files"][weights.name]
+    elif damage == "wrong_ref":
+        manifest["ref"] = VersionRef("run-b", 1).identity
+    elif damage == "missing_config":
+        del manifest["files"]["adapter_config.json"]
+    elif damage == "symlink":
+        weights.unlink()
+        weights.symlink_to(source / weights.name)
+    elif damage == "invalid_hash":
+        del manifest["files"][weights.name]["sha256"]
+    else:
+        weights.write_bytes(b"on")
+    metadata.write_text(json.dumps(manifest))
     with pytest.raises(SnapshotNotFound):
         board.resolve(ref)
-    stray.unlink()
-    (path / SHARDS[1]).unlink()
     with pytest.raises(SnapshotNotFound):
-        board.resolve(ref)
+        board.file_sizes(ref)
 
 
 @pytest.mark.parametrize("sync_bytes", [4, 10, 16])
-def test_publish_files_bounds_unsynced_bytes_across_writers(
+def test_publish_files_bounds_unsynced_bytes_across_parts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sync_bytes: int
 ) -> None:
     synced = defaultdict[int, list[int]](lambda: [0])
@@ -218,7 +197,7 @@ def test_publish_files_bounds_unsynced_bytes_across_writers(
         status = os.fstat(fd)
         synced[status.st_ino].append(status.st_size)
 
-    monkeypatch.setattr(bulletin, "WRITEBACK_BYTES", 2 * sync_bytes)
+    monkeypatch.setattr(bulletin, "WRITEBACK_BYTES", sync_bytes)
     monkeypatch.setattr(os, "fsync", fsync)
     board = SnapshotBulletin(tmp_path)
     ref = VersionRef("run-a", 1)
@@ -246,7 +225,7 @@ def test_failed_writeback_leaves_no_snapshot(
         if os.fstat(fd).st_size == 4:
             raise OSError("writeback failed")
 
-    monkeypatch.setattr(bulletin, "WRITEBACK_BYTES", 8)
+    monkeypatch.setattr(bulletin, "WRITEBACK_BYTES", 4)
     monkeypatch.setattr(os, "fsync", fail_writeback)
     board = SnapshotBulletin(tmp_path)
     files = {"adapter_model.safetensors": [b"payload"], "adapter_config.json": [b"{}"]}

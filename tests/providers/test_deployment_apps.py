@@ -18,7 +18,6 @@ import pytest
 
 import spindle
 import spindle.backends.deployment as backend
-from spindle.backends.loom_config import LoomBackendConfig
 from spindle.deployments import DeploymentConfig, config_path, load
 from spindle.engines import qwen3_5_4b_full_64k
 from spindle.providers.local import InMemoryKeyValueStore
@@ -108,21 +107,17 @@ def test_scoped_gpu_workers_import_from_their_images() -> None:
 
 
 @pytest.mark.parametrize(
-    "preset,backend,clients,nproc,gpu,sharded",
+    "preset,backend,clients,nproc,gpu",
     [
-        ("qwen35-9b-lora-16k", "miles_lora", 6, 1, "H100:4", None),
-        ("gpt-oss-20b-lora-32k-loom", "loom_lora", 2, 2, "B300:2", False),
-        ("gpt-oss-20b-lora-32k-loom", "loom_lora", 2, 2, "B300:2", True),
-        ("qwen35-4b-fft-64k", "megatron_fft", 1, 4, ["B300:4", "B200:4"], None),
+        ("qwen35-9b-lora-16k", "miles_lora", 6, 1, "H100:4"),
+        ("gpt-oss-20b-lora-32k-loom", "loom_lora", 2, 2, "B300:2"),
+        ("qwen35-4b-fft-64k", "megatron_fft", 1, 4, ["B300:4", "B200:4"]),
     ],
 )
 def test_trainer_declaration_and_executor_configuration(
-    builders, monkeypatch, preset, backend, clients, nproc, gpu, sharded
+    builders, monkeypatch, preset, backend, clients, nproc, gpu
 ):
-    recipe = load(config_path(preset))
-    if sharded:
-        recipe.loom_cfg["sharded_sampler_export"] = True
-    row = DeploymentConfig.create(recipe)
+    row = deployment(preset)
     monkeypatch.setattr(modal, "clustered", lambda **_: lambda fn: fn)
     platform = row.recipe.platform
     platform["storage"]["checkpoints"] = "test-custom-checkpoints"
@@ -181,9 +176,6 @@ def test_trainer_declaration_and_executor_configuration(
     assert kwargs["backend_env"]["SPINDLE_BASE_MODEL"] == row.model
     config = json.loads(kwargs["backend_env"]["SPINDLE_BACKEND_CONFIG"])
     assert config[row.recipe.backend]["hf_checkpoint"] == row.asset_path
-    if sharded is not None:
-        spec = LoomBackendConfig.model_validate(config["loom"])
-        assert spec.sharded_sampler_export is sharded
     assert config["checkpoint_dir"] == "/checkpoints"
     assert reloaded == [True]
 
