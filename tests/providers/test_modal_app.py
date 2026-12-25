@@ -2,19 +2,19 @@ import asyncio
 import contextlib
 import importlib
 import json
-import shutil
 import subprocess
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import modal
 import pytest
 from stitch import AdapterRejectedError, ModeConflictError
+from stitch.engine import AdapterStage
 
 from spindle.control_plane.deployments import mark_registry_changed
 from spindle.control_plane.keys import model_key, placement_key, trainer_demand_key
@@ -68,7 +68,6 @@ def reset_lora_pool_cache(monkeypatch):
     monkeypatch.setattr(modal_app, "_lora_pool_gateways", {})
     monkeypatch.setattr(modal_app, "_lora_pool_checks", {})
     monkeypatch.setattr(modal_app, "_adapter_publishes", {})
-    monkeypatch.setattr(modal_app, "_published_versions", {})
     monkeypatch.setattr(modal_app, "_weights_ready", set())
     monkeypatch.setattr(modal_app, "_route_dimensions", {})
     monkeypatch.setattr(modal_app, "_weights_starts", {})
@@ -1220,8 +1219,11 @@ def test_a_latest_client_gets_the_new_version_when_the_trainer_could_not_announc
         SnapshotBulletin(committed).publish(ref, source)
         return ref.identity
 
+    adapters = AdapterStage(staged, committed, reload=lambda: None)
+
     async def stage(run: dict, identity: str) -> None:
-        shutil.copytree(committed / identity, staged / identity)
+        errors = adapters.sync([{"path": identity}], None, Mock())
+        assert not errors
 
     async def read_file(path: str) -> AsyncIterator[bytes]:
         yield (committed / path).read_bytes()
@@ -1243,7 +1245,8 @@ def test_a_latest_client_gets_the_new_version_when_the_trainer_could_not_announc
         AsyncMock(),
         on_missing_adapter=lambda identity: modal_app._stage_adapter(spec, identity),
     )
-    volume = SimpleNamespace(read_file=SimpleNamespace(aio=read_file))
+    volume = Mock(spec=modal.Volume)
+    volume.read_file.aio = read_file
     monkeypatch.setattr(modal_app, "shared_kv", lambda: RoutedTestStore(registry))
     monkeypatch.setattr(modal_app, "sampler_storage", ModalSamplerStorage(volume))
     monkeypatch.setattr(modal_app, "publish_snapshot_async", stage)
@@ -1254,10 +1257,26 @@ def test_a_latest_client_gets_the_new_version_when_the_trainer_could_not_announc
         "model_id": "model-a",
         "publish_version": 1,
         "latest": True,
-        "request_id": "r",
         "session_id": "s",
         "base_model": "base",
     }
+
+    async def sample(request_id: str, exact: int | None = None) -> None:
+        request = {**task, "request_id": request_id}
+        if exact is not None:
+            request.update(latest=False, publish_version=exact)
+        if api == "sample":
+            prompt = {"chunks": [{"type": "encoded_text", "tokens": [1]}]}
+            await modal_app.execute_sample.local(
+                {**request, "payload": {"prompt": prompt}}
+            )
+        else:
+            body = {"model": "m", "prompt": [1], "max_tokens": 1}
+            payload = {"route": "completions", "body": body}
+            async for _ in modal_app.execute_openai.local(
+                {**request, "payload": payload}
+            ):
+                pass
 
     async def run() -> None:
         async with (
@@ -1266,22 +1285,17 @@ def test_a_latest_client_gets_the_new_version_when_the_trainer_could_not_announc
         ):
             monkeypatch.setattr(modal_app, "_pool_http_client", lambda: client)
             await stage({}, commit(1))
+            await sample("before")
             commit(2)  # The trainer saved it, but its call to the pool failed.
-            if api == "sample":
-                prompt = {"chunks": [{"type": "encoded_text", "tokens": [1]}]}
-                await modal_app.execute_sample.local(
-                    {**task, "payload": {"prompt": prompt}}
-                )
-            else:
-                body = {"model": "m", "prompt": [1], "max_tokens": 1}
-                payload = {"route": "completions", "body": body}
-                async for _ in modal_app.execute_openai.local(
-                    {**task, "payload": payload}
-                ):
-                    pass
+            await sample("after")
+            (committed / "model-a/latest").write_text("model-b/weight_v000001")
+            with pytest.raises(ValueError, match="unexpected snapshot for model-a"):
+                await sample("invalid")
+            await sample("named", exact=2)
+            await sample("previous", exact=1)
 
     asyncio.run(run())
-    assert served == ["model-a/weight_v000002"]
+    assert served == [VersionRef("model-a", v).identity for v in (1, 2, 2, 1)]
 
 
 def test_checkpoint_metadata_reader_reloads_existing_volume(

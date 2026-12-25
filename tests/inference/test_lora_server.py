@@ -112,9 +112,23 @@ def test_server_uses_latest_adapter_satisfying_minimum(tmp_path: Path) -> None:
     assert response.json()["meta_info"]["weight_version_start"] == 4
 
 
-def test_server_returns_retryable_conflict_when_adapter_is_missing(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    "problem", ["missing", "empty_manifest", "wrong_ref", "truncated"]
+)
+def test_server_returns_retryable_conflict_for_an_incomplete_adapter(
+    tmp_path: Path, problem: str
 ) -> None:
+    if problem != "missing":
+        directory = _publish(tmp_path, 2) / VersionRef("model-a", 2).identity
+        manifest = directory / "snapshot.json"
+        if problem == "empty_manifest":
+            manifest.write_text('{"files": {}}')
+        elif problem == "wrong_ref":
+            data = json.loads(manifest.read_text())
+            data["ref"] = "model-b/weight_v000002"
+            manifest.write_text(json.dumps(data))
+        else:
+            (directory / "adapter_model.safetensors").write_bytes(b"")
     called = False
 
     def upstream(_request: httpx.Request) -> httpx.Response:

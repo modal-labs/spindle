@@ -20,7 +20,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from spindle.startup_timing import timeline
 from spindle.weight_sync.types import WEIGHT_PREFIX, VersionConstraint, VersionRef
 
-from .bulletin import SnapshotBulletin
+from .bulletin import SnapshotBulletin, SnapshotNotFound
 from .request_replay import RequestReplay
 from .streaming import ClosingStreamingResponse, StreamingASGITransport
 from .version_headers import (
@@ -251,7 +251,7 @@ def create_app(
             ref, registration_error = await _prepare_adapter(
                 app, adapters, str(run_id), constraint
             )
-        except (AdapterNotStaged, ValueError) as exc:
+        except (AdapterNotStaged, SnapshotNotFound, ValueError) as exc:
             return JSONResponse(
                 {"error": f"adapter version is not ready: {exc}"},
                 status_code=409,
@@ -441,33 +441,21 @@ async def _load_adapter(
 
 def _find_adapter(
     adapters: Path, run_id: str, constraint: VersionConstraint
-) -> tuple[VersionRef, Path]:
+) -> VersionRef:
     if constraint.exact_version is not None:
-        ref = VersionRef(run_id, constraint.exact_version)
-    else:
-        staged = [
-            VersionRef.parse(f"{run_id}/{path.name}")
-            for path in (adapters / run_id).glob(f"{WEIGHT_PREFIX}*")
-        ]
-        if not staged:
-            raise AdapterNotStaged(run_id)
-        ref = max(staged, key=lambda item: item.version)
-        if not constraint.satisfied_by(ref.version):
-            raise AdapterNotStaged(
-                f"{run_id} latest={ref.version} required={constraint.min_version}"
-            )
-    path = SnapshotBulletin(adapters).snapshot_dir(ref)
-    if not _is_complete(path):
-        raise AdapterNotStaged(ref.identity)
-    return ref, path
-
-
-def _is_complete(path: Path) -> bool:
-    try:
-        manifest = json.loads((path / "snapshot.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    return all((path / name).is_file() for name in manifest["files"])
+        return VersionRef(run_id, constraint.exact_version)
+    staged = [
+        VersionRef.parse(f"{run_id}/{path.name}")
+        for path in (adapters / run_id).glob(f"{WEIGHT_PREFIX}*")
+    ]
+    if not staged:
+        raise AdapterNotStaged(run_id)
+    ref = max(staged, key=lambda item: item.version)
+    if not constraint.satisfied_by(ref.version):
+        raise AdapterNotStaged(
+            f"{run_id} latest={ref.version} required={constraint.min_version}"
+        )
+    return ref
 
 
 type _AdapterLoad = asyncio.Task[tuple[VersionRef, httpx.Response | None]]
@@ -480,13 +468,9 @@ async def _prepare_adapter(
     constraint: VersionConstraint,
 ) -> tuple[VersionRef, httpx.Response | None]:
     registered: dict[str, VersionRef | None] = app.state.registered_adapters
-    if constraint.exact_version is not None:
-        exact = VersionRef(run_id, constraint.exact_version)
-        # A loaded adapter outlives its staged files.
-        if cached := registered.get(exact.identity):
-            return cached, None
-    ref, path = _find_adapter(adapters, run_id, constraint)
+    ref = _find_adapter(adapters, run_id, constraint)
     name = ref.identity
+    # A loaded adapter outlives its staged files.
     if cached := registered.get(name):
         return cached, None
     pending: dict[str, _AdapterLoad] = app.state.adapter_loads
@@ -494,10 +478,13 @@ async def _prepare_adapter(
     if task is None:
 
         async def load() -> tuple[VersionRef, httpx.Response | None]:
+            bulletin = SnapshotBulletin(adapters)
+            bulletin.file_sizes(ref)
+            path = bulletin.snapshot_dir(ref)
             error = await _load_adapter(app.state.client, name, str(path))
             if error is not None:
-                if not _is_complete(path):
-                    raise AdapterNotStaged(f"{name} was withdrawn while loading")
+                # Stitch may have withdrawn the snapshot while SGLang was opening it.
+                bulletin.file_sizes(ref)
                 return ref, error
             if not registered:
                 timeline("sampler-lora").mark("first_adapter_loaded", adapter=name)

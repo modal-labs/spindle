@@ -42,6 +42,8 @@ def test_every_bundled_lora_recipe_describes_a_stitch_run(name: str) -> None:
     assert run.app_name == LoraPoolSpec.of(config, "spindle").app_name
     assert run.checkpoint == config.asset_path
     assert run.adapters == BULLETIN_ROOT
+    assert run.engine.env[sglang_plugin.ADAPTERS_ENV] == run.adapters
+    assert run.engine.env["SGLANG_LORA_BACKFILL_ROOTS"] == run.adapters
     options = json.loads(run.engine.env[sglang_plugin.OPTIONS_ENV])
     queued = options.get("max_queued_requests")
     assert queued is None or queued >= WARMUP_REQUESTS

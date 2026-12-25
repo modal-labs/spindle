@@ -119,7 +119,10 @@ class ModalSamplerStorage:
             pointer = await retry_rate_limited(read)
         except FileNotFoundError:
             return None
-        return VersionRef.parse(pointer.decode().strip()).version
+        ref = VersionRef.parse(pointer.decode().strip())
+        if ref.run_id != model_id:
+            raise ValueError(f"unexpected snapshot for {model_id}: {ref.identity}")
+        return ref.version
 
     async def external_weights_files(
         self, artifact: SamplerArtifactRecord

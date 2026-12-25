@@ -138,6 +138,7 @@ def _engine_env(
         "SGLANG_ENABLE_LORA_CSGMV_SPLIT_K": "1",
         **env,
         ADAPTERS_ENV: BULLETIN_ROOT,
+        "SGLANG_LORA_BACKFILL_ROOTS": BULLETIN_ROOT,
         FRONTEND_ENV: platform["frontend"],
         POOL_APP_ENV: pool.app_name,
         BASE_MODEL_ENV: recipe.model,
