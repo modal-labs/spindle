@@ -48,9 +48,7 @@ def test_long_context_adapter_layout(
     spec = LoomBackendConfig.from_recipe(deployment.recipe, str(tmp_path))
     assert presets[spec.preset].revision == spec.weights_revision
     with torch.device("meta"):
-        model = _build_model(
-            spec, loom.Parallelism(), torch.device("meta"), expert_weights=None
-        )
+        model = _build_model(spec, loom.Parallelism(), torch.device("meta"))
         adapter = loom.LoRAConfig(4, train_mlp=train_mlp, train_unembed=train_unembed)
         adapters.set_adapter_layout(
             model, (adapter,) + (None,) * (spec.num_adapters - 1)
@@ -476,7 +474,7 @@ def test_custom_checkpoint_rejects_other_architectures(tmp_path: Path) -> None:
     spec = LoomBackendConfig.from_recipe(recipe, str(tmp_path))
     (tmp_path / "config.json").write_text('{"model_type": "qwen3"}')
     with pytest.raises(ValueError, match="qwen3_5_text"):
-        _build_model(spec, loom.Parallelism(), torch.device("cpu"), expert_weights=None)
+        _build_model(spec, loom.Parallelism(), torch.device("cpu"))
 
 
 @pytest.mark.parametrize("sharded", [False, True])
@@ -511,9 +509,7 @@ def test_flat_qwen35_expanded_vocab(tmp_path: Path, sharded: bool) -> None:
     recipe.loom_cfg["max_lora_rank"] = 4
     recipe.trainer_max_clients_per_instance = 1
     spec = LoomBackendConfig.from_recipe(recipe, str(tmp_path))
-    model = _build_model(
-        spec, loom.Parallelism(), torch.device("cpu"), expert_weights=None
-    )
+    model = _build_model(spec, loom.Parallelism(), torch.device("cpu"))
     assert model.vocab_size == 252416
     assert model.lm_head.weight is model.backbone.embed_tokens.weight
     torch.testing.assert_close(

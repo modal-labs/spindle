@@ -14,10 +14,11 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 ### Changed
 
 - The OpenAI-compatible chat API takes images only as base64 data URLs, and only on configs that accept image inputs. Image links, file paths, video parts and audio parts now fail with a 400. Before, Qwen3.5 samplers fetched the link or opened the path.
-- The opt-in [Loom recipes](docs/loom.md) now use `loom-v0.3.0`. Custom recipes pinned to `loom-v0.2.0` should switch to the new trainer image. The Tinker client API is unchanged.
+- The [Loom recipes](docs/loom.md) now use Loom 0.3.4. In custom Loom recipes, set `trainer_image = "loom-v0.3.4"`. The Tinker client API is unchanged.
+- New Loom adapters that train routed experts now start with all per-expert factors at zero. The same seed gives different results than before. Existing checkpoints still load.
 - Each Loom recipe now lists its parallelism and microbatch size in a typed `LoomConfig`. In custom recipes, remove `dp` and set `cp`, `ep` and `fsdp` only when greater than 1. Each GPU processes whole documents independently by default. To keep splitting documents across GPUs, set `cp` to the GPU count. Set `ep` explicitly to keep sharding experts.
 - For [custom Qwen3.5 text checkpoints](docs/deployment-configs.md#text-only-qwen35-checkpoints), remove `loom_cfg.preset` and keep the full commit SHA in `weights_revision`.
-- On B300, Loom now uses W4A4 kernels for GPT-OSS routed experts. This changes training numerics. Sampler settings are unchanged.
+- On B300, Loom now uses MXFP4 weights and MXFP8 activations (W4A8) for GPT-OSS and DeepSeek V4.1 Flash routed experts. This changes training numerics. Sampler settings are unchanged.
 - Loom skips optimizer updates for adapters with no active targets. A fully masked batch leaves the weights, Adam moments and step counter unchanged.
 - Loom training checkpoints now save Adam state for each adapter parameter. Load weights from `hf_peft_lora_v1` checkpoints with `create_training_client_from_state` to start with a fresh optimizer. The earlier `loom.native.v1` format is no longer supported.
 

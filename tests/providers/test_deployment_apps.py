@@ -712,6 +712,7 @@ def test_recipes_select_trainer_images(builders, monkeypatch):
     image_for = deployment_apps.image_for
     assert image_for("miles") is miles_v011_image.image_02_52a7a99
     assert image_for("megatron") is deployment_apps.megatron_image
+    assert image_for("loom") is deployment_apps.loom_image.image
     assert image_for("sglang") is rollout_image.image_01_c4182b2
     assert (
         image_for("sglang", "sglang-v0.5.23-c4182b2") is rollout_image.image_01_c4182b2
