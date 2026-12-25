@@ -30,7 +30,7 @@ class Config(BaseConfig):
     trainer_memory_mib = 1_048_576
     trainer_disk_mib = 900_000
 
-    inference_image = "sglang-77c12ea-glm54"
+    inference_image = "sglang-61ba751-glm54"
     inference_gpu = "B300"
     inference_gpus_per_node = 8
     inference_cpu = 40
@@ -39,6 +39,11 @@ class Config(BaseConfig):
     inference_max_replicas = 1
     inference_startup_timeout_s = 7200
     inference_target_concurrency = 64
+    inference_env = {
+        "SGLANG_DETERMINISTIC_NCCL_NCHANNELS": "32",
+        "SGLANG_LORA_DENSE_CONFIG_DIR": "/opt/glm54_lora/dense",
+        "SGLANG_LORA_MOE_CONFIG_DIR": "/opt/glm54_lora/moe",
+    }
     sglang_cfg = {
         "ep_size": 8,
         "moe_runner_backend": "lora_cutedsl",

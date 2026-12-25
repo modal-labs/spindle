@@ -31,7 +31,7 @@ version = { attr = "spindle.__version__" }
 where = ["src"]
 
 [tool.setuptools.package-data]
-spindle = ["skills/**/*", "providers/modal/*.patch"]
+spindle = ["skills/**/*", "providers/modal/*.patch", "providers/modal/glm54_lora/*/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

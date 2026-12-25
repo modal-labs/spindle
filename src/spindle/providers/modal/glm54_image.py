@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import modal
 
 from .image_dependencies import (
@@ -10,7 +12,7 @@ from .loom_image import base_image
 from .rollout_image import SGLANG_REPOSITORY
 
 LOOM_COMMIT = "90f133d2d9f53e866a5d8adb9c32f7d42040705e"
-SGLANG_COMMIT = "77c12eacf19034fe69b8dc991ac4fcaf62e42911"
+SGLANG_COMMIT = "61ba7514715672cefd64ca8892db1541cb60906c"
 BASE_IMAGE = "lmsysorg/sglang:v1.0.1@sha256:a5e89fd879e37fe08dedf8f764c3a9af54a018350b5e316b73f4dea3942f1850"
 FLASHINFER = "0.7.8"
 SAMPLER_PACKAGES = (
@@ -49,6 +51,7 @@ sampler_image = (
         " python -m pip install --no-cache-dir --no-build-isolation --no-deps -e 'python[all]'"
     )
     .pip_install(*SAMPLER_PACKAGES, STITCH_PACKAGE, TINKER_PACKAGE)
+    .add_local_dir(Path(__file__).with_name("glm54_lora"), "/opt/glm54_lora", copy=True)
     .env(
         {
             "SPINDLE_SGLANG_ADMIN_AUTH": "1",
