@@ -9,7 +9,7 @@ from huggingface_hub.utils import validate_repo_id
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, model_validator
 from tinker import LoraConfig
 
-from spindle.config_validation import reject_managed_options
+from spindle.config_validation import reject_managed_options, runs_on_gb200
 from spindle.configuration import BaseConfig, LoomActivationCheckpointing
 
 
@@ -18,6 +18,8 @@ DEEPSEEK = "deepseek-v4.1-flash-1214"
 INKLING = "inkling-2-small"
 DEEPSEEK_ATTENTION = ("wq_a", "wkv", "wq_b", "wo_b")
 DEEPSEEK_SHARED = tuple(f"ffn.shared_experts.w{i}" for i in (1, 2, 3))
+GB200_GPUS_PER_HOST = 4
+NVL72_HOSTS = 18
 
 
 def inkling_sampler_target(name: str) -> str:
@@ -39,6 +41,28 @@ def check_lora_request(config: LoraConfig, max_rank: int, preset: str | None) ->
     # Torch generators accept both signed and unsigned 64-bit seeds.
     if config.seed is not None and not -(2**63) <= config.seed < 2**64:
         raise ValueError("LoRA seed must fit in a signed or unsigned 64-bit integer")
+
+
+def trainer_world_size(recipe: BaseConfig) -> int:
+    """Count the ranks torchrun starts across all trainer hosts."""
+    nodes, gpus = recipe.trainer_nodes, recipe.trainer_gpus_per_node
+    if nodes < 1:
+        raise ValueError("trainer_nodes must be positive")
+    if nodes > 1:
+        # The Loom images have no EFA libraries, so hosts can only talk over NVLink.
+        if not runs_on_gb200(recipe.trainer_gpu):
+            raise ValueError("Multi-node Loom trainers require trainer_gpu GB200")
+        if gpus != GB200_GPUS_PER_HOST:
+            raise ValueError(
+                "Multi-node GB200 trainers require "
+                f"trainer_gpus_per_node={GB200_GPUS_PER_HOST}"
+            )
+        if nodes > NVL72_HOSTS:
+            raise ValueError(
+                f"GB200 trainers support at most {NVL72_HOSTS} nodes, "
+                "the hosts on one NVLink fabric"
+            )
+    return nodes * gpus
 
 
 class _Preset(NamedTuple):
@@ -130,8 +154,6 @@ class LoomBackendConfig(BaseModel):
     def from_recipe(cls, recipe: BaseConfig, asset_path: str) -> Self:
         if recipe.parameterization != "lora":
             raise ValueError("Loom requires lora parameterization")
-        if recipe.trainer_nodes != 1:
-            raise ValueError("Loom supports only single-node trainers")
         if recipe.checkpoint_persistence_concurrency != 1:
             raise ValueError(
                 "Loom requires checkpoint_persistence_concurrency set to 1"
@@ -142,10 +164,12 @@ class LoomBackendConfig(BaseModel):
             )
         preset, revision = resolve_loom_checkpoint(recipe)
         settings = recipe.loom_cfg
-        gpus = recipe.trainer_gpus_per_node
+        world_size = trainer_world_size(recipe)
         cp = settings.get("cp", 1)
-        if cp not in (1, gpus):
-            raise ValueError("Loom cp must be 1 or trainer_gpus_per_node")
+        if cp not in (1, world_size):
+            raise ValueError(
+                f"Loom cp must be 1 or the total trainer GPU count ({world_size})"
+            )
         reject_managed_options(
             settings,
             {
@@ -157,7 +181,7 @@ class LoomBackendConfig(BaseModel):
                 "dp",
             },
         )
-        return cls.model_validate(
+        config = cls.model_validate(
             {
                 "microbatch_tokens": max(2, recipe.max_context_length),
                 **settings,
@@ -166,9 +190,15 @@ class LoomBackendConfig(BaseModel):
                 "weights_revision": revision,
                 "max_context_length": recipe.max_context_length,
                 "num_adapters": recipe.trainer_max_clients_per_instance,
-                "dp": gpus if cp == 1 else 1,
+                "dp": world_size if cp == 1 else 1,
             }
         )
+        gpus = recipe.trainer_gpus_per_node
+        if gpus % config.ep and config.ep % gpus:
+            raise ValueError(
+                f"Loom ep must divide or be a multiple of the {gpus} GPUs on each host"
+            )
+        return config
 
     @model_validator(mode="after")
     def validate_layout(self) -> Self:
@@ -186,7 +216,7 @@ class LoomBackendConfig(BaseModel):
         if self.dp > 1 and (self.cp, self.ep, self.fsdp) != (1, 1, 1):
             raise ValueError("Loom data parallelism requires cp=ep=fsdp=1")
         if self.cp % self.ep or self.cp % self.fsdp:
-            raise ValueError("ep and fsdp must divide trainer_gpus_per_node")
+            raise ValueError("ep and fsdp must divide the total trainer GPU count")
         if self.fsdp > self.ep and self.fsdp % self.ep:
             raise ValueError("ep must divide fsdp when fsdp is larger")
         if self.ep > 1 and (not model.experts or model.experts % self.ep):

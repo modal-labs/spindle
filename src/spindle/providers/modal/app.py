@@ -19,6 +19,7 @@ import modal
 from huggingface_hub import snapshot_download
 from stitch.pools.modal_flash import ModalFlashPool
 
+from spindle.config_validation import runs_on_gb200
 from spindle.configuration import BaseConfig
 from spindle.control_plane import ControlPlane, create_control_plane_app
 from spindle.control_plane.usage import SessionUsageWriter
@@ -47,7 +48,6 @@ from .deployment import image_builder_env, trainer_deployment_env
 from .deployment_apps import (
     assets_are_read_only,
     assets_volume,
-    runs_on_gb200,
 )
 from .deployment_configs import (
     FRONTEND_SETTINGS_ENV,

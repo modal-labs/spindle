@@ -25,6 +25,7 @@ import modal
 import modal.config
 import modal.experimental
 
+from spindle.config_validation import runs_on_gb200
 from spindle.deployments import DeploymentConfig
 from spindle.inference.serving import (
     SGLANG_ENV,
@@ -100,6 +101,7 @@ from .usage import USAGE_ROOT, sample_meter, start_usage_meter, usage_volume
 # Each entry notes the fork PR that last changed its commit.
 TRAINER_IMAGES = {
     "loom-v0.3.0": loom_image.image,
+    "loom-v0.3.0-arm64": loom_image.arm64_image,
     # https://github.com/modal-projects/miles/pull/69 Add Amazon Ergo LoRA support
     "miles-v0.2.0-fef0326-ergo": ergo_image.trainer_image,
     # https://github.com/modal-projects/miles/pull/61 Qwen4 text LoRA and matched K/V quantization.
@@ -140,7 +142,7 @@ TRAINER_IMAGES = {
     "megatron-2d1fa8d": megatron_image,
     "megatron-2d1fa8d-fla06": megatron_fla_image,
 }
-ARM64_TRAINER_IMAGES: frozenset[str] = frozenset()
+ARM64_TRAINER_IMAGES = frozenset({"loom-v0.3.0-arm64"})
 SAMPLER_IMAGES = {
     # https://github.com/modal-projects/sglang/pull/133 Serve LoRA adapters on text-only Qwen3.5 checkpoints
     "sglang-v0.5.23-6ce41f3": rollout_image.image_10_6ce41f3,
@@ -181,7 +183,7 @@ DEFAULT_IMAGES = {
     "megatron": "megatron-2d1fa8d",
     "sglang": "sglang-v0.5.23-c4182b2",
 }
-DEFAULT_ARM64_IMAGES: dict[str, str] = {}
+DEFAULT_ARM64_IMAGES = {"loom": "loom-v0.3.0-arm64"}
 
 
 def image_for(backend: str, name: str = "") -> modal.Image:
@@ -270,18 +272,6 @@ def secrets_for(
     return result
 
 
-def runs_on_gb200(gpu: str | Iterable[str]) -> bool:
-    """Return True for GB200 trainers and reject mixing arm64 GB200 with x86_64 GPUs."""
-    raw = (gpu,) if isinstance(gpu, str) else tuple(gpu)
-    families = {entry.split(":", 1)[0].strip().upper() for entry in raw}
-    if "GB200" in families and families != {"GB200"}:
-        raise ValueError(
-            "trainer_gpu cannot mix GB200 with other GPU types: "
-            "GB200 hosts are arm64 and require an arm64 trainer image"
-        )
-    return families == {"GB200"}
-
-
 def _resolve_trainer_image_name(backend: str, configured: str, *, gb200: bool) -> str:
     if ":" in configured:
         return configured
@@ -293,8 +283,10 @@ def _resolve_trainer_image_name(backend: str, configured: str, *, gb200: bool) -
     if name in TRAINER_IMAGES:
         is_arm64 = name in ARM64_TRAINER_IMAGES
         if gb200 and not is_arm64:
+            arm64 = DEFAULT_ARM64_IMAGES.get(backend)
+            hint = f". Set trainer_image to {arm64!r}" if arm64 else ""
             raise ValueError(
-                f"GB200 trainers require an arm64 image, got amd64 image {name!r}"
+                f"GB200 trainers require an arm64 image, got amd64 image {name!r}{hint}"
             )
         if not gb200 and is_arm64:
             raise ValueError(f"arm64 trainer image {name!r} can only run on GB200 GPUs")

@@ -26,6 +26,7 @@ import modal
 from rich.console import Console
 
 from spindle import deploy_wizard
+from spindle.config_validation import runs_on_gb200
 from spindle.configuration import BaseConfig
 from spindle.deployments import (
     DeploymentConfig,
@@ -38,7 +39,6 @@ from spindle.providers.modal.deployment_apps import (
     build_rollout_app,
     build_sampler_image,
     build_trainer_app,
-    runs_on_gb200,
 )
 from spindle.control_plane.deployments import FRONTEND_FIELDS, FrontendSettings
 from spindle.providers.modal.deployment_configs import (

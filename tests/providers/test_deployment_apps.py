@@ -32,6 +32,7 @@ from spindle.providers.modal import (
     inkling2_image,
     inkling2_mini_context_image,
     inkling2_mini_image,
+    loom_image,
     lora_pool,
     miles_v011_image,
     miles_v012_image,
@@ -789,6 +790,8 @@ UNUSED_IMAGE_WHITELIST = {
     "sglang-v0.5.23-3db151a",
     # Text-only Qwen3.5 checkpoints, configured by users (docs/deployment-configs.md).
     "miles-v0.2.0-9231c96",
+    # GB200 Loom trainers, configured by users (docs/loom.md).
+    "loom-v0.3.0-arm64",
 }
 
 
@@ -1272,15 +1275,22 @@ def test_assets_volume_supports_read_only_and_rejects_writable_cross_env(
     ]
 
 
+def gb200_loom_deployment(
+    trainer_image: str = "loom-v0.3.0-arm64",
+) -> DeploymentConfig:
+    recipe = load(config_path("gpt-oss-20b-lora-32k-loom"))
+    recipe.trainer_gpu = "GB200"
+    recipe.trainer_gpus_per_node = 4
+    recipe.trainer_nodes = 4
+    recipe.trainer_image = trainer_image
+    recipe.loom_cfg = {"cp": 16, "ep": 16}
+    return DeploymentConfig.create(recipe)
+
+
 def test_gb200_placement_runtime_and_image_validation(
     builders: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    row = deployment("qwen35-9b-lora-16k")
-    row.recipe.trainer_gpu = "gb200"
-    row.recipe.trainer_gpus_per_node = 4
-    row.recipe.trainer_nodes = 4
-    row.recipe.trainer_image = "pkg.mod:img"
-    row = DeploymentConfig.create(row.recipe)
+    row = gb200_loom_deployment(trainer_image="loom-v0.3.0")
 
     clusters: list[tuple[int, bool]] = []
     monkeypatch.setattr(
@@ -1292,14 +1302,21 @@ def test_gb200_placement_runtime_and_image_validation(
 
     monkeypatch.setattr(modal.config, "config", {"function_runtime": "gvisor"})
     with pytest.raises(ValueError, match="MODAL_FUNCTION_RUNTIME=runc"):
-        deployment_apps.build_trainer_app(row, image="test")
+        deployment_apps.build_trainer_app(row)
 
     monkeypatch.setattr(modal.config, "config", {"function_runtime": "runc"})
-    app, _ = deployment_apps.build_trainer_app(row, image="test")
-    settings, _ = app.functions["trainer"]
-    assert clusters == [(4, True)]
-    assert settings["gpu"] == "gb200:4"
-    assert settings["experimental_options"] == {"fabric_size": 4}
+    with pytest.raises(ValueError, match="Set trainer_image to 'loom"):
+        deployment_apps.build_trainer_app(row)
+    clusters.clear()
+
+    for trainer_image in ("", "loom-v0.3.0-arm64"):
+        row = gb200_loom_deployment(trainer_image=trainer_image)
+        app, _ = deployment_apps.build_trainer_app(row)
+        settings, _ = app.functions["trainer"]
+        assert clusters.pop() == (4, True)
+        assert settings["gpu"] == "GB200:4"
+        assert settings["experimental_options"] == {"fabric_size": 4}
+        assert settings["image"] is loom_image.arm64_image
 
     # Single-host GB200 with trainer_rdma=True must never request AWS EFA.
     assert (
@@ -1309,11 +1326,9 @@ def test_gb200_placement_runtime_and_image_validation(
         == {}
     )
 
-    with pytest.raises(ValueError, match="cannot mix GB200"):
-        deployment_apps.runs_on_gb200(["GB200", "B300"])
-    with pytest.raises(ValueError, match="require an arm64 image"):
+    with pytest.raises(ValueError, match="only run on GB200"):
         deployment_apps._resolve_trainer_image_name(
-            "miles", "miles-v0.1.1-52a7a99", gb200=True
+            "loom", "loom-v0.3.0-arm64", gb200=False
         )
     assert (
         deployment_apps._resolve_trainer_image_name("miles", "pkg.mod:img", gb200=True)
@@ -1324,11 +1339,7 @@ def test_gb200_placement_runtime_and_image_validation(
 def test_multihost_torchrun_trainer_skips_ray_and_separates_head_and_follower(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    row = deployment("qwen35-9b-lora-16k")
-    row.recipe.backend = "loom"
-    row.recipe.trainer_gpu = "GB200"
-    row.recipe.trainer_gpus_per_node = 4
-    row.recipe.trainer_nodes = 4
+    row = gb200_loom_deployment()
 
     reloads: list[bool] = []
     warmed: list[str] = []
