@@ -9,6 +9,7 @@ import os
 import shutil
 import tempfile
 import threading
+import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import suppress
@@ -429,6 +430,7 @@ class LoomSnapshots:
         requested_version: int,
         adapter: Adapter,
     ) -> SamplerPublication:
+        started = time.perf_counter()
         snapshot = self.trainer.capture_adapter(slot=adapter.slot)
         if snapshot is not None:
             capture = CapturedLoomSamplerSnapshot(
@@ -439,6 +441,7 @@ class LoomSnapshots:
                 publish_version=requested_version,
                 bulletin_root=os.environ["SPINDLE_BULLETIN_ROOT"],
                 weights=snapshot.weights,
+                capture_s=time.perf_counter() - started,
             )
             self._store(self.samplers, capture_id, capture)
         return SamplerPublication(requested_version, self.base_model, adapter.step)
