@@ -26,6 +26,7 @@ class Config(BaseConfig):
     trainer_max_clients_per_instance = 8
     sampler_persistence_concurrency = 1
     trainer_cpu = 40
+    trainer_env = {"OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
     trainer_memory_mib = 1_048_576
     trainer_disk_mib = 900_000
 

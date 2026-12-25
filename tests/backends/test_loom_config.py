@@ -163,6 +163,9 @@ def test_glm54_loom_deployment_targets_shared_outer_strict_loading() -> None:
     assert deployment.recipe.sampler_persistence_concurrency == 1
     assert trainer["head_chunk_size"] == 4096
     assert trainer["offload_optimizer_state"] == 1.0
+    for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+        threads = int(deployment.recipe.trainer_env[key])
+        assert 0 < threads * recipe.trainer_gpus_per_node <= recipe.trainer_cpu
     assert trainer["weights_revision"] == "e123c583d8cea643b7fec941d9b4b925a4ca4c2b"
     assert trainer["ep"] == 8 and trainer["cp"] == 8 and trainer["fsdp"] == 8
     assert sampler["experts_shared_outer_loras"] is True
