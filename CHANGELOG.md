@@ -20,12 +20,17 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 - On B300, Loom now uses W4A4 kernels for GPT-OSS routed experts. This changes training numerics. Sampler settings are unchanged.
 - Loom skips optimizer updates for adapters with no active targets. A fully masked batch leaves the weights, Adam moments and step counter unchanged.
 - Loom training checkpoints now save Adam state for each adapter parameter. Load weights from `hf_peft_lora_v1` checkpoints with `create_training_client_from_state` to start with a fresh optimizer. The earlier `loom.native.v1` format is no longer supported.
+- Loom now writes sampler weights directly from shared memory to one `adapter_model.safetensors` file. The trainer logs how long each publish step takes.
 
 ### Fixed
 
 - A sampling request the sampler cannot serve, such as a prompt over the context length or an image it cannot decode, now fails once with category `user`. Before, it ran three times and failed after about 10 seconds with category `server`.
 - On Miles LoRA recipes, a training request the trainer rejects before running it, such as a datum over the context length or with mismatched target lengths, no longer fails other clients' requests that were batched with it.
 - Training usage now counts image positions for an `ImageChunk` sent without `expected_tokens`.
+- Retrying a LoRA sampler export after a failed storage commit now commits again before reporting success. Before, the retry could skip the commit if a newer version had been written locally. The retry also fails if the stored files are missing or damaged.
+- Loom now flushes at least every 512 MiB per sampler export. If shared memory runs out on Linux, the export fails and the trainer stays up.
+- Requests for external weight download links now return HTTP 404 if a snapshot file is missing or truncated.
+- If a Loom sampler export process is killed, the trainer now starts a new one and retries the export. Before, every later export failed until the trainer restarted.
 - Loom now exports the correct sampler target names when an Inkling recipe uses a model alias.
 
 ## 0.2.0 - 2026-12-18

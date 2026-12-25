@@ -1,20 +1,27 @@
 from __future__ import annotations
 
+import errno
 import json
+import os
+import signal
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import closing
+from dataclasses import replace
+from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 import torch
 import torch.distributed.checkpoint as dcp
-from safetensors.torch import load_file, save_file
+from safetensors.torch import load_file, save, save_file
 from stitch.types import VersionRef
 from tinker import LoraConfig
 
+from spindle.backends import loom_sampler_publisher
 from spindle.backends.loom_hf_checkpoint import peft_tensors, read_checkpoint
 from spindle.backends.loom_publication import (
     LoomSnapshots,
@@ -27,6 +34,8 @@ from spindle.backends.loom_sampler_publisher import (
     CapturedLoomSamplerSnapshot,
     CoalescedCommitter,
     SubprocessSamplerPublisher,
+    _publish_shared,
+    publish_sampler_snapshot,
 )
 from spindle.inference.bulletin import SnapshotBulletin
 from spindle.providers.modal.checkpoint_storage import RETIRING_PREFIX
@@ -204,6 +213,141 @@ def test_subprocess_sampler_publisher_splits_gdn_and_unsqueezes_experts(
         key = f"{prefix}.linear_attn.in_proj_{proj}.lora_B.weight"
         assert weights[key].dtype == torch.bfloat16
         assert torch.equal(weights[key], expected.bfloat16())
+
+
+def adapter_snapshot(root: Path) -> CapturedLoomSamplerSnapshot:
+    generator = torch.Generator().manual_seed(0)
+    prefix = "base_model.model.model.layers"
+    return CapturedLoomSamplerSnapshot(
+        model_id="run-1",
+        base_model="Qwen/Qwen3-8B",
+        rank=4,
+        publish_version=1,
+        bulletin_root=str(root),
+        weights={
+            f"{prefix}.{layer}.self_attn.q_proj.lora_A.weight": torch.randn(
+                4, 16, generator=generator
+            ).bfloat16()
+            for layer in range(2)
+        },
+    )
+
+
+def test_single_file_export_matches_safetensors(tmp_path: Path) -> None:
+    snapshot = adapter_snapshot(tmp_path)
+    publish_sampler_snapshot(snapshot)
+    path = SnapshotBulletin(tmp_path).resolve(VersionRef("run-1", 1))
+    assert (path / "adapter_model.safetensors").read_bytes() == save(
+        snapshot.weights, metadata={"format": "pt"}
+    )
+
+
+@pytest.mark.skipif(not hasattr(os, "posix_fallocate"), reason="Linux shared memory")
+def test_full_shared_memory_leaves_publisher_usable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    snapshot = adapter_snapshot(tmp_path)
+    with closing(SubprocessSamplerPublisher(max_workers=1)) as publisher:
+        with monkeypatch.context() as patch:
+            full = OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            patch.setattr(os, "posix_fallocate", Mock(side_effect=full))
+            with pytest.raises(OSError) as error:
+                publisher.publish(snapshot)
+            assert error.value.errno == errno.ENOSPC
+        assert publisher.publish(snapshot)
+    path = SnapshotBulletin(tmp_path).resolve(VersionRef("run-1", 1))
+    assert (
+        load_file(path / "adapter_model.safetensors").keys() == snapshot.weights.keys()
+    )
+
+
+def _publish_or_die(
+    snapshot: CapturedLoomSamplerSnapshot,
+    shared: SharedMemory,
+    shapes: dict[str, torch.Size],
+) -> loom_sampler_publisher.Publication:
+    """Kill the subprocess while syncing a payload or the latest pointer."""
+    fsync = os.fsync
+    root = Path(snapshot.bulletin_root)
+    target = SnapshotBulletin(root).snapshot_dir(
+        VersionRef(snapshot.model_id, snapshot.publish_version)
+    )
+
+    def die(fd: int) -> None:
+        phase = "pointer" if target.exists() else "payload"
+        for planned in root.parent.glob(f"death-{phase}-*"):
+            planned.unlink()
+            os.kill(os.getpid(), signal.SIGKILL)
+        fsync(fd)
+
+    os.fsync = die
+    return _publish_shared(snapshot, shared, shapes)
+
+
+@pytest.mark.parametrize(
+    ("phase", "deaths"), [("payload", 1), ("payload", 2), ("pointer", 1)]
+)
+def test_killed_publisher_process_is_replaced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str, deaths: int
+) -> None:
+    monkeypatch.setattr(loom_sampler_publisher, "_publish_shared", _publish_or_die)
+    blocks = []
+
+    def shared_memory(*, create: bool, size: int) -> SharedMemory:
+        blocks.append(SharedMemory(create=create, size=size))
+        return blocks[-1]
+
+    monkeypatch.setattr(loom_sampler_publisher, "SharedMemory", shared_memory)
+    root = tmp_path / "bulletin"
+    snapshot = adapter_snapshot(root)
+    other = root / "run-1" / ".weight_v000002.other.tmp"
+    other.mkdir(parents=True)
+    with closing(SubprocessSamplerPublisher(max_workers=1)) as publisher:
+        for death in range(deaths):
+            (tmp_path / f"death-{phase}-{death}").touch()
+        if deaths == 2:
+            with pytest.raises(BrokenProcessPool):
+                publisher.publish(snapshot)
+            assert list(other.parent.iterdir()) == [other]
+        assert publisher.publish(snapshot)
+
+    assert not list(tmp_path.glob("death-*"))
+    board = SnapshotBulletin(root)
+    assert board.read_latest("run-1") == VersionRef("run-1", 1)
+    path = board.resolve(VersionRef("run-1", 1))
+    assert set(other.parent.iterdir()) == {other, path, other.parent / "latest"}
+    torch.testing.assert_close(
+        load_file(path / "adapter_model.safetensors"), snapshot.weights, rtol=0, atol=0
+    )
+    for block in blocks:
+        with pytest.raises(FileNotFoundError):
+            SharedMemory(block.name)
+
+
+def test_concurrent_exports_survive_a_worker_death(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(loom_sampler_publisher, "_publish_shared", _publish_or_die)
+    first = adapter_snapshot(tmp_path / "first" / "bulletin")
+    second = replace(
+        adapter_snapshot(tmp_path / "second" / "bulletin"),
+        model_id="run-2",
+        weights={name: -value for name, value in first.weights.items()},
+    )
+    (tmp_path / "first").mkdir()
+    (tmp_path / "first" / "death-payload-0").touch()
+    with closing(SubprocessSamplerPublisher(max_workers=2)) as publisher:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(publisher.publish, (first, second)))
+    for snapshot in (first, second):
+        board = SnapshotBulletin(snapshot.bulletin_root)
+        path = board.resolve(VersionRef(snapshot.model_id, 1))
+        torch.testing.assert_close(
+            load_file(path / "adapter_model.safetensors"),
+            snapshot.weights,
+            rtol=0,
+            atol=0,
+        )
 
 
 def test_inkling_sampler_preserves_model_alias_and_rewrites_targets(
