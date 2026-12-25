@@ -130,6 +130,13 @@ def test_external_weights_download_through_signed_urls(
         )
         assert sampler.status_code == 400
 
+        version = SnapshotBulletin(tmp_path).snapshot_dir(VersionRef(model_id, 7))
+        (version / "adapter_model.safetensors").write_bytes(b"short")
+        damaged = await client.get(
+            f"{checkpoint}/external_weights/final/external_weights_urls"
+        )
+        assert damaged.status_code == 404
+
     asyncio.run(run())
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import multiprocessing as mp
+import os
 import threading
 import time
 from collections.abc import Buffer, Callable, Generator, Mapping
@@ -150,6 +151,9 @@ def _shared_weights(
     size = sum(map(torch.Size.numel, shapes.values())) * torch.bfloat16.itemsize
     shared = SharedMemory(create=True, size=size)
     try:
+        # Writing an unreserved page when /dev/shm is full kills the trainer with SIGBUS.
+        if hasattr(os, "posix_fallocate"):
+            os.posix_fallocate(shared._fd, 0, size)
         for name, view in _view_weights(shared, shapes).items():
             view.copy_(weights[name])
         yield shared, shapes

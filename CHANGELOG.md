@@ -41,7 +41,8 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 - On Miles LoRA recipes, a training request the trainer rejects before running it, such as a datum over the context length or with mismatched target lengths, no longer fails other clients' requests that were batched with it.
 - Training usage now counts image positions for an `ImageChunk` sent without `expected_tokens`.
 - Retrying a LoRA sampler export after a failed storage commit now commits again before reporting success. Before, the retry could skip the commit if a newer version had been written locally. The retry also fails if the stored files are missing or damaged.
-- Loom sampler exports now flush to storage at least every 512 MiB, which limits the unsaved data a volume mount has to hold.
+- Loom now flushes at least every 512 MiB per sampler export. If shared memory runs out on Linux, the export fails and the trainer stays up.
+- Requests for external weight download links now return HTTP 404 if a snapshot file is missing or truncated.
 - If a Loom sampler export process is killed, the trainer now starts a new one and retries the export. Before, every later export failed until the trainer restarted.
 - Loom now exports the correct sampler target names when an Inkling recipe uses a model alias.
 
