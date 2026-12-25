@@ -8,14 +8,16 @@ import shutil
 import tempfile
 import threading
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Buffer, Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from stitch.types import VersionRef, decide_pointer_move
 
 PEFT_FILES = ("adapter_model.safetensors", "adapter_config.json")
+PEFT_INDEX = "adapter_model.safetensors.index.json"
+WRITEBACK_BYTES = 512 * 1024**2
 _MANIFEST = "snapshot.json"
 _POINTER = "latest"
 
@@ -70,22 +72,20 @@ class SnapshotBulletin:
         target = self.snapshot_dir(ref)
         try:
             manifest = json.loads((target / _MANIFEST).read_text(encoding="utf-8"))
-        except (FileNotFoundError, json.JSONDecodeError) as exc:
-            raise SnapshotNotFound(ref.identity) from exc
-        files = manifest.get("files")
-        try:
-            invalid = (
-                manifest.get("ref") != ref.identity
-                or not isinstance(files, dict)
-                or any(
-                    not isinstance(files.get(name), dict)
-                    or _file_manifest(target / name) != files[name]
-                    for name in PEFT_FILES
-                )
+            weight_files(target, manifest["files"])
+            valid = manifest["ref"] == ref.identity and all(
+                _file_manifest(target / name) == entry
+                for name, entry in manifest["files"].items()
             )
-        except FileNotFoundError as exc:
+        except (
+            AttributeError,
+            FileNotFoundError,
+            KeyError,
+            TypeError,
+            ValueError,
+        ) as exc:
             raise SnapshotNotFound(ref.identity) from exc
-        if invalid:
+        if not valid:
             raise SnapshotNotFound(ref.identity)
         return target
 
@@ -104,73 +104,77 @@ class SnapshotBulletin:
     def publish(self, ref: VersionRef, source_dir: str | Path) -> bool:
         source = Path(source_dir)
         with ThreadPoolExecutor(max_workers=1) as hasher:
-            manifest = hasher.submit(_manifest, ref, source)
-            return self._publish_with_installer(
-                ref,
-                manifest.result,
-                lambda temp: [
-                    shutil.copy2(source / name, temp / name) for name in PEFT_FILES
-                ],
+            files = hasher.submit(
+                lambda: {name: _file_manifest(source / name) for name in PEFT_FILES}
             )
 
-    def publish_bytes(self, ref: VersionRef, files: Mapping[str, bytes]) -> bool:
+            def write(staging: Path | None) -> dict[str, Any]:
+                if staging is not None:
+                    for name in PEFT_FILES:
+                        shutil.copy2(source / name, staging / name)
+                return files.result()
+
+            return self._publish(ref, write)
+
+    def publish_bytes(self, ref: VersionRef, files: Mapping[str, Buffer]) -> bool:
         """Write PEFT payloads once directly into the bulletin without staging copies."""
-        missing = [name for name in PEFT_FILES if name not in files]
-        if missing:
-            raise FileNotFoundError(f"missing PEFT payloads: {missing}")
-        manifest = {
-            "ref": ref.identity,
-            "files": {
-                name: {
-                    "sha256": hashlib.sha256(files[name]).hexdigest(),
-                    "size": len(files[name]),
-                }
-                for name in PEFT_FILES
-            },
-        }
-        return self._publish_with_installer(
+        return self._publish(
             ref,
-            lambda: manifest,
-            lambda temp: [
-                (temp / name).write_bytes(files[name]) for name in PEFT_FILES
-            ],
+            lambda staging: {
+                name: _write_file(staging and staging / name, (data,), WRITEBACK_BYTES)
+                for name, data in files.items()
+            },
         )
 
-    def _publish_with_installer(
-        self,
-        ref: VersionRef,
-        manifest_fn: Callable[[], dict[str, Any]],
-        write_files: Callable[[Path], Any],
+    def _publish(
+        self, ref: VersionRef, write: Callable[[Path | None], dict[str, Any]]
     ) -> bool:
+        """Install the files that write puts in staging, using the manifest it returns.
+
+        If the snapshot already exists, write gets None and only returns the manifest.
+        """
         target = self.snapshot_dir(ref)
         with self._lock:
-            created = self._install(target, manifest_fn, write_files)
+            created = self._install(ref, write)
+            superseded = False
             if not created:
-                if _read_manifest(target) != manifest_fn():
+                if _read_manifest(target) != {
+                    "ref": ref.identity,
+                    "files": write(None),
+                }:
                     raise ImmutableSnapshotError(ref.identity)
+                try:
+                    self.resolve(ref)
+                except SnapshotNotFound as exc:
+                    raise ImmutableSnapshotError(
+                        f"{ref.identity} has missing or corrupted files"
+                    ) from exc
                 current = self.read_latest(ref.run_id)  # ty: ignore[invalid-argument-type]
-                if current is not None and current.version > ref.version:
-                    return False
-            moved = self.advance(ref)
+                superseded = current is not None and current.version > ref.version
+            moved = not superseded and self.advance(ref)
+            # Local files do not prove that an earlier attempt's commit succeeded.
             if self._commit is not None:
                 self._commit()
             return created or moved
 
     def _install(
-        self,
-        target: Path,
-        manifest_fn: Callable[[], dict[str, Any]],
-        write_files: Callable[[Path], Any],
+        self, ref: VersionRef, write: Callable[[Path | None], dict[str, Any]]
     ) -> bool:
+        target = self.snapshot_dir(ref)
         if target.exists():
             return False
         target.parent.mkdir(parents=True, exist_ok=True)
         temp = target.parent / f".{target.name}.{uuid.uuid4().hex}.tmp"
         try:
             temp.mkdir()
-            write_files(temp)
+            files = write(temp)
+            weight_files(temp, files)
             (temp / _MANIFEST).write_text(
-                json.dumps(manifest_fn(), sort_keys=True, separators=(",", ":")),
+                json.dumps(
+                    {"ref": ref.identity, "files": files},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
                 encoding="utf-8",
             )
             try:
@@ -200,9 +204,68 @@ class SnapshotBulletin:
         return self.root / run_id
 
 
-def _manifest(ref: VersionRef, source: Path) -> dict[str, Any]:
-    files = {name: _file_manifest(source / name) for name in PEFT_FILES}
-    return {"ref": ref.identity, "files": files}
+def weight_files(directory: Path, files: Mapping[str, Any]) -> list[str]:
+    """Return the weight files a manifest lists, or raise ValueError if any are wrong.
+
+    A snapshot holds either one weight file, or shards 1 to N and their index.
+    """
+    weights, config = PEFT_FILES
+    listed = files.keys() - {config, PEFT_INDEX}
+    expected = {weights}
+    if PEFT_INDEX in files:
+        count = len(listed)
+        expected = {
+            f"adapter_model-{shard:05}-of-{count:05}.safetensors"
+            for shard in range(1, count + 1)
+        }
+    stored = {path.name for path in directory.glob("*.safetensors*")}
+    if (
+        not listed
+        or listed != expected
+        or config not in files
+        or stored != files.keys() - {config}
+        or (PEFT_INDEX in files and _indexed_files(directory / PEFT_INDEX) != expected)
+    ):
+        raise ValueError(f"incomplete or mixed LoRA weight files in {directory}")
+    return sorted(listed)
+
+
+def _indexed_files(path: Path) -> set[str]:
+    try:
+        return set(json.loads(path.read_text(encoding="utf-8"))["weight_map"].values())
+    except (AttributeError, KeyError, TypeError) as exc:
+        raise ValueError(f"invalid safetensors index: {path}") from exc
+
+
+def _write_file(
+    path: Path | None, parts: Iterable[Buffer], sync_bytes: int
+) -> dict[str, Any]:
+    """Write and hash parts, syncing every sync_bytes; without a path, only hash them."""
+    digest = hashlib.sha256()
+    size = unsynced = 0
+    with contextlib.nullcontext() if path is None else path.open("wb") as output:
+        for part in parts:
+            rest = memoryview(part)
+            while rest:
+                chunk = rest[: sync_bytes - unsynced]
+                rest = rest[len(chunk) :]
+                digest.update(chunk)
+                size += len(chunk)
+                if output is None:
+                    continue
+                output.write(chunk)
+                unsynced += len(chunk)
+                if unsynced == sync_bytes:
+                    _sync(output)
+                    unsynced = 0
+        if output is not None:
+            _sync(output)
+    return {"sha256": digest.hexdigest(), "size": size}
+
+
+def _sync(output: IO[bytes]) -> None:
+    output.flush()
+    os.fsync(output.fileno())
 
 
 def _file_manifest(path: Path) -> dict[str, Any]:

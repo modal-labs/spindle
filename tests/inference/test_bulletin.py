@@ -1,5 +1,10 @@
 import asyncio
+import hashlib
 import json
+import os
+from collections import defaultdict
+from itertools import pairwise
+from pathlib import Path
 
 import pytest
 from stitch.types import PointerRewind, VersionRef
@@ -7,7 +12,9 @@ from stitch.types import PointerRewind, VersionRef
 from spindle.inference import bulletin
 from spindle.inference.bulletin import (
     ImmutableSnapshotError,
+    PEFT_INDEX,
     SnapshotBulletin,
+    SnapshotNotFound,
 )
 
 
@@ -37,7 +44,7 @@ def test_publish_is_immutable_monotonic_and_historical(tmp_path):
     assert (
         board.resolve(v2).joinpath("adapter_model.safetensors").read_bytes() == b"two"
     )
-    assert len(commits) == 2
+    assert len(commits) == 3
 
     different = export(tmp_path, "different", b"different")
     with pytest.raises(ImmutableSnapshotError):
@@ -98,6 +105,151 @@ def test_publish_retries_commit(tmp_path):
         board.publish(ref, source)
     assert not board.publish(ref, source)
     assert attempts == 2
+
+
+def test_superseded_retry_commits_before_reporting_success(tmp_path: Path) -> None:
+    volume_is_down = True
+
+    def commit() -> None:
+        if volume_is_down:
+            raise RuntimeError("commit failed")
+
+    board = SnapshotBulletin(tmp_path / "model", commit=commit)
+    first, second = (export(tmp_path, name, name.encode()) for name in ("v1", "v2"))
+    for version, source in ((1, first), (2, second), (1, first)):
+        with pytest.raises(RuntimeError, match="commit failed"):
+            board.publish(VersionRef("run-a", version), source)
+    volume_is_down = False
+    assert board.publish(VersionRef("run-a", 1), first) is False
+    assert board.read_latest("run-a") == VersionRef("run-a", 2)
+
+
+@pytest.mark.parametrize("payload", [None, b"corrupted"], ids=["missing", "corrupted"])
+def test_superseded_retry_checks_installed_files(
+    tmp_path: Path, payload: bytes | None
+) -> None:
+    commits = []
+    board = SnapshotBulletin(tmp_path / "model", commit=lambda: commits.append(1))
+    first, second = (export(tmp_path, name, name.encode()) for name in ("v1", "v2"))
+    board.publish(VersionRef("run-a", 1), first)
+    board.publish(VersionRef("run-a", 2), second)
+    weights = board.snapshot_dir(VersionRef("run-a", 1)) / "adapter_model.safetensors"
+    if payload is None:
+        weights.unlink()
+    else:
+        weights.write_bytes(payload)
+
+    with pytest.raises(ImmutableSnapshotError, match="missing or corrupted"):
+        board.publish(VersionRef("run-a", 1), first)
+    assert len(commits) == 2
+
+
+SHARDS = (
+    "adapter_model-00001-of-00002.safetensors",
+    "adapter_model-00002-of-00002.safetensors",
+)
+
+
+def sharded_snapshot(
+    root: Path, shards: tuple[str, ...], indexed: tuple[str, ...]
+) -> Path:
+    """Write a snapshot whose manifest matches its files, whatever the layout."""
+    path = SnapshotBulletin(root).snapshot_dir(VersionRef("run-a", 1))
+    path.mkdir(parents=True)
+    index = {"weight_map": {str(n): name for n, name in enumerate(indexed)}}
+    files = {name: name.encode() for name in shards} | {
+        "adapter_config.json": b"{}",
+        PEFT_INDEX: json.dumps(index).encode(),
+    }
+    for name, data in files.items():
+        (path / name).write_bytes(data)
+    entries = {
+        name: {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+        for name, data in files.items()
+    }
+    manifest = {"ref": VersionRef("run-a", 1).identity, "files": entries}
+    (path / "snapshot.json").write_text(json.dumps(manifest))
+    return path
+
+
+@pytest.mark.parametrize(
+    ("shards", "indexed"),
+    [
+        (SHARDS[:1], SHARDS),
+        (SHARDS[:1], SHARDS[:1]),
+        (SHARDS, SHARDS[:1]),
+        ((*SHARDS, "adapter_model.safetensors"), SHARDS),
+        (("adapter_model.safetensors",), ("adapter_model.safetensors",)),
+        (("../escaped.safetensors",), ("../escaped.safetensors",)),
+        ((), ()),
+    ],
+    ids=["unlisted", "missing", "unindexed", "mixed", "single", "unsafe", "empty"],
+)
+def test_resolve_rejects_incomplete_or_mixed_shards(
+    tmp_path: Path, shards: tuple[str, ...], indexed: tuple[str, ...]
+) -> None:
+    sharded_snapshot(tmp_path, shards, indexed)
+    with pytest.raises(SnapshotNotFound):
+        SnapshotBulletin(tmp_path).resolve(VersionRef("run-a", 1))
+
+
+def test_resolve_requires_shards_on_disk_to_match_the_manifest(tmp_path: Path) -> None:
+    path = sharded_snapshot(tmp_path, SHARDS, SHARDS)
+    board, ref = SnapshotBulletin(tmp_path), VersionRef("run-a", 1)
+    assert board.resolve(ref) == path
+
+    stray = path / "adapter_model.safetensors"
+    stray.write_bytes(b"stray")
+    with pytest.raises(SnapshotNotFound):
+        board.resolve(ref)
+    stray.unlink()
+    (path / SHARDS[1]).unlink()
+    with pytest.raises(SnapshotNotFound):
+        board.resolve(ref)
+
+
+@pytest.mark.parametrize("sync_bytes", [4, 10, 16])
+def test_publish_bytes_syncs_every_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sync_bytes: int
+) -> None:
+    synced = defaultdict[int, list[int]](lambda: [0])
+
+    def fsync(fd: int) -> None:
+        status = os.fstat(fd)
+        synced[status.st_ino].append(status.st_size)
+
+    monkeypatch.setattr(bulletin, "WRITEBACK_BYTES", sync_bytes)
+    monkeypatch.setattr(os, "fsync", fsync)
+    board = SnapshotBulletin(tmp_path)
+    ref = VersionRef("run-a", 1)
+    files = {"adapter_model.safetensors": b"payload-v1", "adapter_config.json": b"{}"}
+    assert board.publish_bytes(ref, files)
+    assert not board.publish_bytes(ref, files)
+    path = board.resolve(ref)
+    for name, data in files.items():
+        assert (path / name).read_bytes() == data
+        sizes = synced[(path / name).stat().st_ino]
+        assert sizes[-1] == len(data)
+        assert all(after - before <= sync_bytes for before, after in pairwise(sizes))
+    with pytest.raises(ImmutableSnapshotError):
+        board.publish_bytes(ref, {**files, "adapter_model.safetensors": b"tampered"})
+
+
+def test_failed_writeback_leaves_no_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_writeback(fd: int) -> None:
+        assert os.fstat(fd).st_size == 4
+        raise OSError("writeback failed")
+
+    monkeypatch.setattr(bulletin, "WRITEBACK_BYTES", 4)
+    monkeypatch.setattr(os, "fsync", fail_writeback)
+    board = SnapshotBulletin(tmp_path)
+    files = {"adapter_model.safetensors": b"payload", "adapter_config.json": b"{}"}
+    with pytest.raises(OSError, match="writeback failed"):
+        board.publish_bytes(VersionRef("run-a", 1), files)
+    assert board.read_latest("run-a") is None
+    assert not list((tmp_path / "run-a").iterdir())
 
 
 def test_resolve_rejects_corrupted_snapshot(tmp_path):
