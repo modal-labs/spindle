@@ -137,9 +137,6 @@ class SGLangEngine(Engine):
             action="weight commit",
         )
 
-    async def flush_cache(self) -> None:
-        await self._get("/flush_cache", ok=(200, 404))
-
     async def pause(self) -> None:
         await self._post(
             "/pause_generation", {"mode": "in_place"}, timeout=self._control_timeout
@@ -210,12 +207,12 @@ class SGLangEngine(Engine):
             raise RuntimeError(f"sglang returned a non-object response from {path}")
         return data
 
-    async def _get(self, path: str, *, ok: tuple[int, ...] = (200,)) -> httpx.Response:
+    async def _get(self, path: str) -> httpx.Response:
         async with httpx.AsyncClient(
             timeout=self._control_timeout, trust_env=False
         ) as client:
             resp = await client.get(f"{self._base_url}{path}")
-        if resp.status_code not in ok:
+        if resp.status_code != 200:
             _raise_for_engine(resp, path)
         return resp
 

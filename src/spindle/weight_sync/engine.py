@@ -53,11 +53,6 @@ class Engine:
         requires replacing the replica."""
         raise NotImplementedError
 
-    async def flush_cache(self) -> None:
-        """Evict the engine's prefix/KV cache — the standalone ``/flush_cache`` primitive.
-        Commit-time eviction is controlled independently by ``commit(flush_cache=...)``."""
-        raise NotImplementedError
-
     async def pause(self) -> None:
         """Pause the scheduler in place (in_place commit); in-flight requests stay resident."""
         raise NotImplementedError

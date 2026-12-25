@@ -5,10 +5,9 @@ import httpx
 from .parallelism import SGLangParallelism
 
 
-def read_rank_count(upstream_url: str, admin_key: str | None = None) -> int:
+def read_rank_count(upstream_url: str) -> int:
     response = httpx.get(
         f"{upstream_url.rstrip('/')}/server_info",
-        headers={"Authorization": f"Bearer {admin_key}"} if admin_key else {},
         trust_env=False,
         timeout=30,
     )

@@ -110,6 +110,7 @@ def use_fake_runtime(monkeypatch) -> None:
             )
         ),
     )
+    monkeypatch.setattr(fft_publication, "publication_pool", lambda *_: None)
     monkeypatch.setenv("SPINDLE_DEFINITION_ID", "full-test")
 
 
@@ -117,8 +118,6 @@ def test_delta_writer_publishes_first_delta_from_base(tmp_path, monkeypatch) -> 
     pool = object()
     published_pools = []
     publish_version = fft_publication.publish_version
-    monkeypatch.setenv("SPINDLE_DEFINITION_ID", "full-test")
-    monkeypatch.setattr(fft_publication, "publication_pool", lambda *_: pool)
     monkeypatch.setattr(
         fft_publication,
         "publish_version",
@@ -143,6 +142,7 @@ def test_delta_writer_publishes_first_delta_from_base(tmp_path, monkeypatch) -> 
     )
     monkeypatch.setattr(delta_module, "dist", distributed)
     use_fake_runtime(monkeypatch)
+    monkeypatch.setattr(fft_publication, "publication_pool", lambda *_: pool)
     root = tmp_path / "bulletin"
     board = FFTSnapshotBulletin(root)
     board.claim("run-a")

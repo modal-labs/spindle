@@ -1,7 +1,7 @@
 """``ModalFlashPool`` — the ``Pool`` instance for a Modal Flash service.
 
 Replicas are the Flash containers; the gateway is the Flash URL. This is a *client*
-to a running pool — reach, enumerate, wake — not the pool's deployment.
+to a running pool — reach, enumerate — not the pool's deployment.
 
 The ``*_async`` overrides use the Modal SDK's native ``.aio()`` interface (every Modal
 call is synchronicity-wrapped and awaitable), so async callers never park a worker
@@ -10,11 +10,8 @@ thread just to wait on Modal's own event loop.
 
 from __future__ import annotations
 
-import logging
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-import httpx
 import modal
 from modal._utils.async_utils import synchronize_api
 from modal.client import _Client
@@ -22,33 +19,15 @@ from modal.config import config
 from modal_proto import api_pb2
 
 from spindle.weight_sync.pool import Pool
-from spindle.weight_sync.types import VersionRef
-
-logger = logging.getLogger(__name__)
 
 
 class ModalFlashPool(Pool):
     def __init__(self, app_name: str, cls_name: str) -> None:
         self.app_name = app_name
         self.cls_name = cls_name
-        self._upstream_url_cache: str | None = None
 
     def _server(self) -> modal.Server:
         return modal.Server.from_name(self.app_name, self.cls_name)
-
-    def _upstream_url(self) -> str:
-        """Cache the deployed Server URL for replica-directed requests."""
-        if self._upstream_url_cache is None:
-            self._upstream_url_cache = self._require_gateway(self._server().get_url())
-        return self._upstream_url_cache
-
-    def replica_request(self, replica: str, path: str) -> tuple[str, dict[str, str]]:
-        # Direct container URLs sit behind relay auth, so a replica is addressed
-        # through the pool URL. The edge keys upstreams by host:port.
-        host = replica.split("://", 1)[-1].rstrip("/")
-        if ":" not in host:
-            host = f"{host}:443"
-        return f"{self._upstream_url()}{path}", {"modal-flash-upstream": host}
 
     def gateway_url(self) -> str:
         return self._require_gateway(self._server().get_url())
@@ -70,24 +49,6 @@ class ModalFlashPool(Pool):
         return _replica_urls(
             await list_flash_containers_async(self.app_name, self.cls_name)
         )
-
-    def wake(self, replicas: list[str], ref: VersionRef) -> None:
-        # Fan out (this is on the publish hot path); each replica re-reads the pointer, so no version in the body.
-        if not replicas:
-            return
-        with httpx.Client(timeout=5.0, trust_env=False) as client:
-
-            def wake_one(url: str) -> None:
-                try:
-                    target, headers = self.replica_request(url, "/wake")
-                    client.post(target, headers=headers).raise_for_status()
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "failed to wake %s for %s: %s", url, ref.identity, exc
-                    )
-
-            with ThreadPoolExecutor(max_workers=min(16, len(replicas))) as pool:
-                list(pool.map(wake_one, replicas))
 
 
 @synchronize_api
