@@ -12,11 +12,11 @@ dependencies = [
     "fastapi>=0.141.1",
     "httpx>=0.28.1",
     "huggingface-hub>=0.34",
-    "modal>=1.6.3",
+    "modal>=1.7,<2",
     "numpy>=1.26",
     "protobuf>=5.29",
     "pydantic>=2.13.4",
-    "stitch @ git+https://github.com/modal-projects/stitch.git@d9f681fd894b02257da129ec3483a977659cd7ab",
+    "stitch @ git+https://github.com/modal-projects/stitch.git@5b9c688f76b5824bab0fd95a426593b679bf89d0",
     "tinker>=0.26.0",
     "uvicorn>=0.52.0",
     "xxhash>=3.8.1",
@@ -165,7 +165,6 @@ ignore = [
 "src/spindle/engine/server.py" = ["ANN"]
 "src/spindle/engine/spmd.py" = ["ANN"]
 "src/spindle/engine/training_transport.py" = ["ANN"]
-"src/spindle/inference/lora_sidecar.py" = ["ANN"]
 "src/spindle/inference/native_router.py" = ["ANN"]
 "src/spindle/inference/request_replay.py" = ["ANN"]
 "src/spindle/inference/sampling.py" = ["ANN"]
@@ -176,9 +175,7 @@ ignore = [
 "src/spindle/providers/modal/deployment_configs.py" = ["ANN"]
 "src/spindle/providers/modal/fft_pool.py" = ["ANN"]
 "src/spindle/providers/modal/image_dependencies.py" = ["ANN"]
-"src/spindle/providers/modal/lora_pool.py" = ["ANN"]
 "src/spindle/providers/modal/rollout_image.py" = ["ANN"]
-"src/spindle/providers/modal/router.py" = ["ANN"]
 "src/spindle/providers/modal/router_image.py" = ["ANN"]
 "src/spindle/providers/modal/scoped.py" = ["ANN"]
 "src/spindle/providers/modal/scoped_assignment.py" = ["ANN"]
@@ -237,7 +234,6 @@ ignore = [
 "tests/engine/test_training_transport.py" = ["ANN"]
 "tests/inference/test_bulletin.py" = ["ANN"]
 "tests/inference/test_full_bulletin.py" = ["ANN"]
-"tests/inference/test_lora_sidecar.py" = ["ANN"]
 "tests/inference/test_native_cache_export.py" = ["ANN"]
 "tests/inference/test_native_router.py" = ["ANN"]
 "tests/inference/test_request_replay.py" = ["ANN"]
@@ -251,7 +247,6 @@ ignore = [
 "tests/providers/test_deployment_presets.py" = ["ANN"]
 "tests/providers/test_deployment_volume.py" = ["ANN"]
 "tests/providers/test_fft_pool.py" = ["ANN"]
-"tests/providers/test_lora_pool.py" = ["ANN"]
 "tests/providers/test_modal_app.py" = ["ANN"]
 "tests/providers/test_modal_deployment.py" = ["ANN"]
 "tests/providers/test_modal_kv.py" = ["ANN"]
@@ -343,6 +338,7 @@ dev = [
     "pytest>=9.1.1",
     "pytest-xdist>=3.8",
     "ruff==0.16.6",
+    "toml>=0.10.2",
     "ty==0.0.100",
 ]
 

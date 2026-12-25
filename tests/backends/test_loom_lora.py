@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import shutil
 from collections.abc import Iterator
 from contextlib import closing
 from dataclasses import replace
@@ -13,7 +15,6 @@ from unittest.mock import Mock
 import pytest
 import torch
 from safetensors.torch import load_file, save_file
-from stitch.types import VersionRef
 from tinker import AdamParams, Datum, LoraConfig, ModelInput, TensorData
 
 from spindle.backends.contract import ForwardBatch, ForwardItem, ModelSpec
@@ -26,6 +27,7 @@ from spindle.inference.bulletin import SnapshotBulletin
 loom = pytest.importorskip("loom")
 
 from spindle.backends.loom_lora import LoomBackend, _build_model  # noqa: E402
+from spindle.weight_sync.types import VersionRef  # noqa: E402
 
 SPEC = ModelSpec("tiny", "lora", LoraConfig(rank=4, seed=4))
 ADAM = AdamParams(learning_rate=1e-3)
@@ -48,9 +50,7 @@ def test_long_context_adapter_layout(
     spec = LoomBackendConfig.from_recipe(deployment.recipe, str(tmp_path))
     assert presets[spec.preset].revision == spec.weights_revision
     with torch.device("meta"):
-        model = _build_model(
-            spec, loom.Parallelism(), torch.device("meta"), expert_weights=None
-        )
+        model = _build_model(spec, loom.Parallelism(), torch.device("meta"))
         adapter = loom.LoRAConfig(4, train_mlp=train_mlp, train_unembed=train_unembed)
         adapters.set_adapter_layout(
             model, (adapter,) + (None,) * (spec.num_adapters - 1)
@@ -224,6 +224,59 @@ def _restore_worker(rank: int, root: Path) -> None:
 
 def test_shared_mount_refresh_and_retry_after_invalid_expert(tmp_path: Path) -> None:
     pytest.importorskip("loom._testing").run_cpu_workers(_restore_worker, tmp_path)
+
+
+def _follower_host_worker(rank: int, root: Path) -> None:
+    testing = pytest.importorskip("loom._testing")
+    # One rank per host, each with its own mount of the volume.
+    os.environ["LOCAL_RANK"] = "0"
+    mount, volume = root / f"host{rank}", root / "volume"
+    torch.distributed.init_process_group(
+        "gloo", init_method=(root / "store").as_uri(), rank=rank, world_size=2
+    )
+    try:
+        with closing(
+            LoomBackend(
+                testing.build_test_gpt_oss(max_lora_rank=4, num_adapters=2),
+                loom.TrainingConfig(
+                    parallelism=loom.Parallelism(num_gpus=2, cp=2),
+                    microbatch_tokens=8,
+                    head_chunk_size=2,
+                ),
+                base_model="tiny",
+                checkpoint_dir=mount,
+                command_group=torch.distributed.group.WORLD,
+            )
+        ) as backend:
+            backend.accept_model("a", SPEC)
+            snapshot = backend.trainer.capture_adapter(slot=0)
+            if snapshot is not None:
+                saved = volume / "step" / "a"
+                saved.mkdir(parents=True)
+                save_file(
+                    peft_tensors(snapshot.weights), saved / "adapter_model.safetensors"
+                )
+
+            def reload() -> None:
+                shutil.copytree(volume, mount, dirs_exist_ok=True)
+
+            unavailable = OSError("volume unavailable")
+            backend.snapshots.volume = Mock(reload=Mock(side_effect=unavailable))
+            if rank == 0:
+                backend.snapshots.volume = Mock(reload=reload)
+            message = "volume unavailable" if rank else "Another trainer host"
+            with pytest.raises((OSError, RuntimeError), match=message):
+                backend.load_checkpoint("a", str(mount / "step" / "a"))
+            backend.snapshots.volume = Mock(reload=reload)
+            backend.load_checkpoint("a", str(mount / "step" / "a"))
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+def test_every_trainer_host_reloads_its_mount_before_restoring(tmp_path: Path) -> None:
+    pytest.importorskip("loom._testing").run_cpu_workers(
+        _follower_host_worker, tmp_path
+    )
 
 
 def test_multi_target_loss_and_masked_step(backend: LoomBackend) -> None:
@@ -476,7 +529,7 @@ def test_custom_checkpoint_rejects_other_architectures(tmp_path: Path) -> None:
     spec = LoomBackendConfig.from_recipe(recipe, str(tmp_path))
     (tmp_path / "config.json").write_text('{"model_type": "qwen3"}')
     with pytest.raises(ValueError, match="qwen3_5_text"):
-        _build_model(spec, loom.Parallelism(), torch.device("cpu"), expert_weights=None)
+        _build_model(spec, loom.Parallelism(), torch.device("cpu"))
 
 
 @pytest.mark.parametrize("sharded", [False, True])
@@ -511,9 +564,7 @@ def test_flat_qwen35_expanded_vocab(tmp_path: Path, sharded: bool) -> None:
     recipe.loom_cfg["max_lora_rank"] = 4
     recipe.trainer_max_clients_per_instance = 1
     spec = LoomBackendConfig.from_recipe(recipe, str(tmp_path))
-    model = _build_model(
-        spec, loom.Parallelism(), torch.device("cpu"), expert_weights=None
-    )
+    model = _build_model(spec, loom.Parallelism(), torch.device("cpu"))
     assert model.vocab_size == 252416
     assert model.lm_head.weight is model.backbone.embed_tokens.weight
     torch.testing.assert_close(

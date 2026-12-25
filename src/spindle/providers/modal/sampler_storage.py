@@ -18,12 +18,19 @@ import shutil
 import tempfile
 
 import modal
-from stitch.types import VersionRef
 
 from spindle.control_plane.records import SamplerArtifactRecord
 from spindle.control_plane.service import path_component
 from spindle.errors import RecordNotFound, SequenceConflict
-from spindle.inference.bulletin import PEFT_FILES, SnapshotBulletin
+from spindle.inference.bulletin import (
+    PEFT_FILES,
+    POINTER,
+    SnapshotBulletin,
+    SnapshotNotFound,
+)
+from spindle.weight_sync.types import VersionRef
+
+from .kv import retry_rate_limited
 
 BULLETIN_ROOT = "/bulletin"
 
@@ -101,20 +108,34 @@ class ModalSamplerStorage:
             await asyncio.to_thread(_install, directory, artifact)
             await asyncio.to_thread(self.volume.commit)
 
+    async def published_version(self, model_id: str) -> int | None:
+        """The newest version the model's trainer committed, or None before the first."""
+
+        async def read() -> bytes:
+            chunks = self.volume.read_file.aio(f"{model_id}/{POINTER}")
+            return b"".join([chunk async for chunk in chunks])
+
+        try:
+            pointer = await retry_rate_limited(read)
+        except FileNotFoundError:
+            return None
+        ref = VersionRef.parse(pointer.decode().strip())
+        if ref.run_id != model_id:
+            raise ValueError(f"unexpected snapshot for {model_id}: {ref.identity}")
+        return ref.version
+
     async def external_weights_files(
         self, artifact: SamplerArtifactRecord
     ) -> dict[str, int]:
         ref = VersionRef(artifact.model_id, artifact.publish_version)
-        manifest = SnapshotBulletin(self.root).snapshot_dir(ref) / "snapshot.json"
         async with self.lock:
             await asyncio.to_thread(self.volume.reload)
             try:
-                listed = json.loads(await asyncio.to_thread(manifest.read_text))
-            except FileNotFoundError:
-                listed = {}
-        if listed.get("ref") != ref.identity:
-            raise RecordNotFound("external weights snapshot", ref.identity)
-        return {name: listed["files"][name]["size"] for name in PEFT_FILES}
+                return await asyncio.to_thread(
+                    SnapshotBulletin(self.root).file_sizes, ref
+                )
+            except SnapshotNotFound as exc:
+                raise RecordNotFound("external weights snapshot", ref.identity) from exc
 
     async def read_external_weights(
         self, artifact: SamplerArtifactRecord, name: str

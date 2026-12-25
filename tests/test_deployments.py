@@ -430,6 +430,30 @@ def test_invalid_sampler_layout_fails_at_deploy(options: dict, message: str) -> 
 
 
 @pytest.mark.parametrize(
+    ("fields", "message"),
+    [
+        ({"inference_rdma": True}, "inference_rdma is not supported"),
+        ({"sglang_cfg": {"tokenizer_worker_num": 2}}, "one SGLang tokenizer worker"),
+        ({"inference_env": {"SGLANG_PLUGINS": "other"}}, "turns off Spindle's LoRA"),
+        ({"inference_env": {"SGLANG_PLUGINS": " , "}}, "turns off Spindle's LoRA"),
+        ({"inference_env": {"SGLANG_PLUGINS": "other, spindle"}}, None),
+        ({"inference_env": {"SGLANG_PLUGINS": ""}}, None),
+        ({"sglang_cfg": {"tokenizer_worker_num": 1}}, None),
+    ],
+)
+def test_settings_the_lora_server_cannot_honor_fail_at_deploy(
+    fields: dict, message: str | None
+) -> None:
+    if message is None:
+        assert resolved(**fields).stitch_lora_pool
+    else:
+        with pytest.raises(ValueError, match=message):
+            resolved(**fields)
+    # Full-weight samplers do not run it.
+    resolved(recipe("qwen35-4b-fft-64k", **fields))
+
+
+@pytest.mark.parametrize(
     "options", [{"attn_dp_size": 4}, {"dp_size": 4, "enable_dp_attention": True}]
 )
 def test_each_attention_rank_needs_a_request_slot(options: dict) -> None:

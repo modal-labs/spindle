@@ -21,10 +21,16 @@ from spindle.backends.deployment import (
 from spindle.backends.loom_config import resolve_loom_checkpoint
 from spindle.configuration import BaseConfig
 from spindle.inference.parallelism import SGLangParallelism
+from spindle.inference.serving import LORA_PLUGIN
 from spindle.stability import RecipeStabilityConfig
 
 # Modal's smallest ephemeral disk request.
 MIN_EPHEMERAL_DISK_MIB = 524_288
+MAX_APP_NAME_LENGTH = 63
+
+
+def lora_run_id(frontend: str, definition_id: str) -> str:
+    return f"{frontend}-lora-{definition_id}"
 
 
 def _jsonable(value):
@@ -100,6 +106,8 @@ class DeploymentConfig(BaseModel):
     trainer_refresh: str | None = Field(default=None, exclude_if=lambda v: v is None)
     # Unset on rows from releases whose frontend chose the data-parallel rank.
     sampler_handles_affinity: bool = Field(default=False, exclude_if=lambda v: not v)
+    # Unset on LoRA rows from releases whose inference app deploys no Stitch 0.1 pools.
+    stitch_lora_pool: bool = Field(default=False, exclude_if=lambda v: not v)
 
     @field_validator("recipe", mode="before")
     @classmethod
@@ -160,6 +168,9 @@ class DeploymentConfig(BaseModel):
             spindle_version=__version__,
         )
         deployment.sampler_handles_affinity = deployment.sampler_ranks > 1
+        deployment.stitch_lora_pool = pinned.parameterization == "lora"
+        if deployment.stitch_lora_pool:
+            _validate_lora_sampler(deployment)
         recipe = deployment.recipe
         if routing is None:
             routing = "cache_wait" if recipe.parameterization == "lora" else "affinity"
@@ -202,6 +213,18 @@ class DeploymentConfig(BaseModel):
     @property
     def inference_app_name(self) -> str:
         return f"{self.recipe.platform['frontend']}-inference-{self.recipe.name}"
+
+    def check_app_names(self) -> None:
+        names = [self.trainer_app_name, self.inference_app_name]
+        if self.stitch_lora_pool:
+            run_id = lora_run_id(str(self.recipe.platform["frontend"]), self.name)
+            names.append(f"stitch-{run_id}")
+        for name in names:
+            if len(name) > MAX_APP_NAME_LENGTH:
+                raise ValueError(
+                    f"name too long: app {name!r} would exceed "
+                    f"{MAX_APP_NAME_LENGTH} characters"
+                )
 
     @property
     def weights_repo(self) -> str:
@@ -293,6 +316,26 @@ class DeploymentConfig(BaseModel):
             self.inference_settings,
             self.spindle_version,
             self.sampler_handles_affinity,
+            self.stitch_lora_pool,
+        )
+
+
+def _validate_lora_sampler(deployment: DeploymentConfig) -> None:
+    """Reject settings that the LoRA server inside SGLang cannot honor."""
+    recipe = deployment.recipe
+    if recipe.inference_rdma:
+        raise ValueError("inference_rdma is not supported for LoRA samplers")
+    if deployment.inference_settings.get("tokenizer_worker_num", 1) > 1:
+        raise ValueError(
+            "LoRA samplers support one SGLang tokenizer worker, so leave "
+            "sglang_cfg.tokenizer_worker_num unset"
+        )
+    # SGLang loads every plugin when the variable is empty.
+    allowed = recipe.inference_env.get("SGLANG_PLUGINS")
+    if allowed and LORA_PLUGIN not in {name.strip() for name in allowed.split(",")}:
+        raise ValueError(
+            f"inference_env sets SGLANG_PLUGINS={allowed!r}, which turns off "
+            f"Spindle's LoRA server. Add {LORA_PLUGIN!r} to the list or unset it."
         )
 
 

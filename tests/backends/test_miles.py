@@ -11,7 +11,6 @@ import modal
 import pytest
 import torch
 import torch.distributed.checkpoint as dcp
-from stitch.types import VersionRef
 from tinker import AdamParams, Datum, LoraConfig, ModelInput, TensorData
 
 from spindle.backends import ForwardBatch, ForwardItem, ModelSpec, miles_lora
@@ -33,6 +32,7 @@ from spindle.deployments import DeploymentConfig
 from spindle.errors import BackendFailed, RequestRejected
 from spindle.inference.bulletin import SnapshotBulletin
 from spindle.providers.modal.checkpoint_storage import ModalCheckpointStorage
+from spindle.weight_sync.types import VersionRef
 
 
 class FakeMilesRuntime:

@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Any
 
 import modal
-from stitch.types import VersionRef
 from tinker import AdamParams, ForwardBackwardOutput, OptimStepResponse
 
 from spindle.engine.spmd import DistributedExecutor
@@ -22,6 +21,7 @@ from spindle.errors import BackendFailed, RequestRejected
 from spindle.inference.bulletin import SnapshotBulletin
 from spindle.providers.modal.checkpoint_storage import RETIRING_PREFIX, STAGING_PREFIX
 from spindle.startup_timing import BACKEND_COMPONENT, timeline
+from spindle.weight_sync.types import VersionRef
 
 from .contract import (
     Backend,

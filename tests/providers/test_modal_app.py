@@ -4,14 +4,18 @@ import importlib
 import json
 import subprocess
 import time
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import contextmanager
+from copy import copy
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import modal
 import pytest
+from stitch import AdapterRejectedError, ModeConflictError
+from stitch.engine import AdapterStage
 
 from spindle.control_plane.deployments import mark_registry_changed
 from spindle.control_plane.keys import model_key, placement_key, trainer_demand_key
@@ -19,6 +23,8 @@ from spindle.control_plane.records import ModelRecord
 from spindle.configuration import BaseConfig
 from spindle.deployments import DeploymentConfig, config_path, load
 from spindle.errors import RecordNotFound, RequestRejected
+from spindle.inference.bulletin import SnapshotBulletin
+from spindle.inference.lora_server import create_app
 from spindle.providers import SamplingTaskStatus
 from spindle.providers.local import InMemoryKeyValueStore, InMemorySessionKeyValueStores
 from spindle.providers.modal.sampling import ModalSamplingTaskPlatform, call_key
@@ -29,6 +35,8 @@ from spindle.providers.modal.capacity import gpu_label, gpu_wait
 from spindle.providers.modal.engines import EngineInstanceRecord
 from spindle.providers.modal.fft_pool import FFTPoolSpec
 from spindle.providers.modal.lora_pool import LoraPoolSpec
+from spindle.providers.modal.sampler_storage import ModalSamplerStorage
+from spindle.weight_sync.types import VersionRef
 
 
 def definition_id(preset):
@@ -60,6 +68,7 @@ def reset_lora_pool_cache(monkeypatch):
     monkeypatch.setattr(modal_app.DEPLOYMENTS, "_version_store", None)
     monkeypatch.setattr(modal_app, "_lora_pool_gateways", {})
     monkeypatch.setattr(modal_app, "_lora_pool_checks", {})
+    monkeypatch.setattr(modal_app, "_adapter_publishes", {})
     monkeypatch.setattr(modal_app, "_weights_ready", set())
     monkeypatch.setattr(modal_app, "_route_dimensions", {})
     monkeypatch.setattr(modal_app, "_weights_starts", {})
@@ -71,6 +80,74 @@ def reset_lora_pool_cache(monkeypatch):
             for name in ("qwen35-9b-fft-64k", "qwen35-9b-lora-16k")
         ],
     )
+
+
+def recorded_pools(*specs: LoraPoolSpec) -> InMemoryKeyValueStore:
+    """A registry that `ensure_lora_pool` already filled."""
+    registry = InMemoryKeyValueStore()
+    for spec in specs:
+        asyncio.run(registry.put(f"lora_pool:{spec.app_name}", spec.as_dict()))
+    return registry
+
+
+class SerialEnsure:
+    """Runs `ensure_lora_pool` one call at a time, as Modal does."""
+
+    def __init__(self, function: modal.Function) -> None:
+        self.function = function
+        self.turn = asyncio.Lock()
+        self.calls: list[asyncio.Task[str | None]] = []
+        self.remote = SimpleNamespace(aio=self.run)
+        self.spawn = SimpleNamespace(aio=self.start)
+
+    async def run(self, *args: dict) -> str | None:
+        async with self.turn:
+            return await self.function.local(*args)
+
+    async def start(self, *args: dict) -> None:
+        self.calls.append(asyncio.create_task(self.run(*args)))
+
+
+class LoraPoolApps:
+    """The deployed LoRA pools, for tests of when the frontend deploys and stops them."""
+
+    def __init__(self, registry: InMemoryKeyValueStore, *running: LoraPoolSpec) -> None:
+        self.registry = registry
+        self.running = {spec.app_name for spec in running}
+        self.events: list[str] = []
+        self.on_stop: Callable[[LoraPoolSpec], None] = lambda spec: None
+
+    def deploy(self, spec: LoraPoolSpec) -> str:
+        if spec.app_name not in self.running:
+            self.running.add(spec.app_name)
+            self.events.append(f"deploy:{spec.app_name}")
+        return f"https://{spec.app_name}"
+
+    def stop(self, spec: LoraPoolSpec) -> None:
+        self.on_stop(spec)
+        self.running.remove(spec.app_name)
+        self.events.append(f"stop:{spec.app_name}")
+
+    async def gateway(self, spec: LoraPoolSpec) -> str:
+        if spec.app_name not in self.running:
+            raise modal.exception.NotFoundError(spec.app_name)
+        return f"https://{spec.app_name}"
+
+
+@pytest.fixture
+def lora_apps(monkeypatch: pytest.MonkeyPatch) -> LoraPoolApps:
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    registry = InMemoryKeyValueStore()
+    apps = LoraPoolApps(registry, LoraPoolSpec(LORA_DEFINITION))
+    monkeypatch.setattr(modal_app, "shared_kv", lambda: RoutedTestStore(registry))
+    monkeypatch.setattr(modal_app, "ensure_lora_pool_app", apps.deploy)
+    monkeypatch.setattr(modal_app, "stop_lora_pool", apps.stop)
+    monkeypatch.setattr(modal_app, "lora_pool_gateway", apps.gateway)
+    monkeypatch.setattr(modal_app, "start_run", lambda pool: {"start_id": "new"})
+    monkeypatch.setattr(
+        modal_app, "ensure_lora_pool", SerialEnsure(modal_app.ensure_lora_pool)
+    )
+    return apps
 
 
 def weights_ready(monkeypatch, *definitions):
@@ -696,7 +773,7 @@ def test_spawn_engine_with_revision_snapshots_config_once(monkeypatch, preset) -
     [(instance_id, config_json, frontend_app_id)] = spawned
     assert (instance_id, frontend_app_id) == ("engine-1", "ap-frontend")
     config = json.loads(config_json)
-    assert "sampler_handles_affinity" not in config
+    assert not config.keys() & {"sampler_handles_affinity", "stitch_lora_pool"}
     assert DeploymentConfig.model_validate(config).trainer_revision() == revision
 
 
@@ -1005,9 +1082,8 @@ def test_execute_sample_routes_lora_models_to_shared_pool(monkeypatch) -> None:
         SimpleNamespace(remote=SimpleNamespace(aio=ensure)),
     )
     monkeypatch.setattr(modal_app, "lora_pool_gateway", gateway)
-    monkeypatch.setattr(
-        modal_app, "shared_kv", lambda: RoutedTestStore(InMemoryKeyValueStore())
-    )
+    registry = recorded_pools(LoraPoolSpec(LORA_DEFINITION))
+    monkeypatch.setattr(modal_app, "shared_kv", lambda: RoutedTestStore(registry))
     monkeypatch.setattr(modal_app, "sample_task", sample)
     task = {
         "engine_definition_id": LORA_DEFINITION,
@@ -1033,25 +1109,233 @@ def test_execute_sample_routes_lora_models_to_shared_pool(monkeypatch) -> None:
     }
 
 
-def test_ensure_lora_pool_records_deployment(monkeypatch) -> None:
+@pytest.mark.parametrize("stitch", [True, False])
+def test_ensure_lora_pool_deploys_the_kind_of_pool_its_config_asks_for(
+    monkeypatch, stitch: bool
+) -> None:
     modal_app = importlib.import_module("spindle.providers.modal.app")
+    config = DeploymentConfig.create(load(config_path(LORA_DEFINITION)))
+    # An earlier release saved the config, and this deploy did not change it.
+    config.stitch_lora_pool = stitch
+    configs = InMemoryKeyValueStore()
+    monkeypatch.setattr(modal_app, "deployment_kv", lambda: configs)
+    register_recipes(modal_app, configs, config)
     registry = InMemoryKeyValueStore()
-    spec = LoraPoolSpec(LORA_DEFINITION)
-
     monkeypatch.setattr(modal_app, "shared_kv", lambda: RoutedTestStore(registry))
     monkeypatch.setattr(
+        modal_app, "ensure_lora_pool_app", lambda pool: f"https://{pool.app_name}"
+    )
+    run = {"control_url": "https://control", "start_id": "start-1"}
+    monkeypatch.setattr(modal_app, "start_run", lambda pool: run)
+
+    # Trainers always ask for a Stitch pool.
+    request = LoraPoolSpec(LORA_DEFINITION).as_dict()
+    gateway = asyncio.run(modal_app.ensure_lora_pool.local(request))
+
+    spec = LoraPoolSpec(LORA_DEFINITION, stitch=stitch)
+    assert gateway == f"https://{spec.app_name}"
+    [(key, record)] = asyncio.run(registry.list_items(""))
+    assert key == f"lora_pool:{spec.app_name}"
+    assert record.pop("touched_at") > 0
+    assert record == spec.as_dict() | (run if stitch else {})
+
+
+def test_samples_missing_a_version_share_one_publication(monkeypatch) -> None:
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    spec = LoraPoolSpec(LORA_DEFINITION)
+    registry = recorded_pools(spec)
+    monkeypatch.setattr(modal_app, "shared_kv", lambda: RoutedTestStore(registry))
+    published = []
+
+    async def publish(run: dict, identity: str) -> None:
+        published.append(identity)
+        await asyncio.sleep(0.01)
+
+    monkeypatch.setattr(modal_app, "publish_snapshot_async", publish)
+
+    async def run() -> None:
+        first = "model-a/weight_v000001"
+        waiting = [
+            asyncio.create_task(modal_app._stage_adapter(spec, first)) for _ in range(8)
+        ]
+        await asyncio.sleep(0)
+        waiting[0].cancel()
+        await asyncio.gather(
+            *waiting[1:], modal_app._stage_adapter(spec, "model-a/weight_v000002")
+        )
+        assert published == [first, "model-a/weight_v000002"]
+        # A replica that lost the version later needs a new publication.
+        await modal_app._stage_adapter(spec, first)
+        assert published[2:] == [first]
+
+    asyncio.run(run())
+    assert modal_app._adapter_publishes == {}
+
+
+@pytest.mark.parametrize(
+    ("error", "ensures"),
+    [
+        (ModeConflictError("start_id is not current"), True),
+        (AdapterRejectedError("replica failed to copy"), False),
+        (None, True),
+    ],
+)
+def test_a_replaced_run_is_started_again_before_the_sample_retries(
+    monkeypatch, error: Exception | None, ensures: bool
+) -> None:
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    spec = LoraPoolSpec(LORA_DEFINITION)
+    registry = recorded_pools(spec) if error else InMemoryKeyValueStore()
+    monkeypatch.setattr(modal_app, "shared_kv", lambda: RoutedTestStore(registry))
+    monkeypatch.setattr(
+        modal_app, "publish_snapshot_async", AsyncMock(side_effect=error)
+    )
+    ensure = AsyncMock()
+    monkeypatch.setattr(
         modal_app,
-        "deploy_lora_pool",
-        lambda pool: f"https://{pool.app_name}",
+        "ensure_lora_pool",
+        SimpleNamespace(remote=SimpleNamespace(aio=ensure)),
+    )
+    asyncio.run(modal_app._stage_adapter(spec, "model-a/weight_v000001"))
+    assert [call.args for call in ensure.await_args_list] == (
+        [(spec.as_dict(),)] if ensures else []
     )
 
-    gateway = asyncio.run(modal_app.ensure_lora_pool.local(spec.as_dict()))
 
-    assert gateway == f"https://{spec.app_name}"
-    record = asyncio.run(registry.get(f"lora_pool:{spec.app_name}"))
-    assert record["touched_at"] > 0
-    record.pop("touched_at")
-    assert record == spec.as_dict()
+def test_latest_samples_share_only_reads_started_after_they_arrive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    definition = asyncio.run(modal_app.module_for(LORA_DEFINITION))
+    task = {"model_id": "model-a", "publish_version": 1, "latest": True}
+    started, release = asyncio.Event(), asyncio.Event()
+    observed: list[int] = []
+    committed = 2
+
+    async def read_file(_: str) -> AsyncIterator[bytes]:
+        observed.append(committed)
+        pointer = VersionRef("model-a", committed).identity.encode()
+        started.set()
+        await release.wait()
+        yield pointer
+
+    volume = Mock(spec=modal.Volume)
+    volume.read_file.aio = read_file
+    monkeypatch.setattr(modal_app, "sampler_storage", ModalSamplerStorage(volume))
+
+    async def run() -> None:
+        nonlocal committed
+        before = asyncio.gather(
+            *(modal_app._follow_published_version(task, definition) for _ in range(50))
+        )
+        await asyncio.wait_for(started.wait(), timeout=5)
+        committed = 3
+        after = asyncio.gather(
+            *(modal_app._follow_published_version(task, definition) for _ in range(50))
+        )
+        release.set()
+        assert {r["publish_version"] for r in await before} == {2}
+        assert {r["publish_version"] for r in await after} == {3}
+
+    asyncio.run(run())
+    assert observed == [2, 3]
+
+
+@pytest.mark.parametrize("api", ["sample", "openai"])
+def test_a_latest_client_gets_the_new_version_when_the_trainer_could_not_announce_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, api: str
+) -> None:
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    spec = LoraPoolSpec(LORA_DEFINITION)
+    registry = recorded_pools(spec)
+    committed, staged = tmp_path / "bulletin", tmp_path / "staged"
+    source = tmp_path / "source"
+    source.mkdir()
+    for name in ("adapter_model.safetensors", "adapter_config.json"):
+        (source / name).write_text("{}")
+
+    def commit(version: int) -> str:
+        ref = VersionRef("model-a", version)
+        SnapshotBulletin(committed).publish(ref, source)
+        return ref.identity
+
+    adapters = AdapterStage(staged, committed, reload=lambda: None)
+
+    async def stage(run: dict, identity: str) -> None:
+        errors = adapters.sync([{"path": identity}], None, Mock())
+        assert not errors
+
+    async def read_file(path: str) -> AsyncIterator[bytes]:
+        yield (committed / path).read_bytes()
+
+    def sglang(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/load_lora_adapter":
+            return httpx.Response(200, json={"success": True})
+        served.append(json.loads(request.content)["lora_path"])
+        return httpx.Response(
+            200, json={"meta_info": {"output_token_logprobs": [[-0.1, 5]]}}
+        )
+
+    served: list[str] = []
+    replica = create_app(staged, transport=httpx.MockTransport(sglang))
+    pool = modal_app.SamplerPool(
+        asyncio.run(modal_app.module_for(LORA_DEFINITION)),
+        "http://replica",
+        False,
+        AsyncMock(),
+        on_missing_adapter=lambda identity: modal_app._stage_adapter(spec, identity),
+    )
+    volume = Mock(spec=modal.Volume)
+    volume.read_file.aio = read_file
+    monkeypatch.setattr(modal_app, "shared_kv", lambda: RoutedTestStore(registry))
+    monkeypatch.setattr(modal_app, "sampler_storage", ModalSamplerStorage(volume))
+    monkeypatch.setattr(modal_app, "publish_snapshot_async", stage)
+    monkeypatch.setattr(modal_app, "_sampler_pool", AsyncMock(return_value=pool))
+    monkeypatch.setattr(modal_app, "proxy_auth_headers", dict)
+    task = {
+        **base_task(LORA_DEFINITION),
+        "model_id": "model-a",
+        "publish_version": 1,
+        "latest": True,
+        "session_id": "s",
+        "base_model": "base",
+    }
+
+    async def sample(request_id: str, exact: int | None = None) -> None:
+        request = {**task, "request_id": request_id}
+        if exact is not None:
+            request.update(latest=False, publish_version=exact)
+        if api == "sample":
+            prompt = {"chunks": [{"type": "encoded_text", "tokens": [1]}]}
+            await modal_app.execute_sample.local(
+                {**request, "payload": {"prompt": prompt}}
+            )
+        else:
+            body = {"model": "m", "prompt": [1], "max_tokens": 1}
+            payload = {"route": "completions", "body": body}
+            async for _ in modal_app.execute_openai.local(
+                {**request, "payload": payload}
+            ):
+                pass
+
+    async def run() -> None:
+        async with (
+            replica.router.lifespan_context(replica),
+            httpx.AsyncClient(transport=httpx.ASGITransport(replica)) as client,
+        ):
+            monkeypatch.setattr(modal_app, "_pool_http_client", lambda: client)
+            await stage({}, commit(1))
+            await sample("before")
+            commit(2)  # The trainer saved it, but its call to the pool failed.
+            await sample("after")
+            (committed / "model-a/latest").write_text("model-b/weight_v000001")
+            with pytest.raises(ValueError, match="unexpected snapshot for model-a"):
+                await sample("invalid")
+            await sample("named", exact=2)
+            await sample("previous", exact=1)
+
+    asyncio.run(run())
+    assert served == [VersionRef("model-a", v).identity for v in (1, 2, 2, 1)]
 
 
 def test_checkpoint_metadata_reader_reloads_existing_volume(
@@ -1163,12 +1447,13 @@ def test_cleanup_redeploys_pool_touched_while_stopping(monkeypatch) -> None:
     assert events == [f"stop:{spec.app_name}", f"deploy:{spec.app_name}"]
 
 
-def test_cleanup_stops_superseded_lora_pool(monkeypatch) -> None:
+def test_cleanup_stops_superseded_lora_pool(lora_apps: LoraPoolApps) -> None:
     modal_app = importlib.import_module("spindle.providers.modal.app")
-    registry = InMemoryKeyValueStore()
+    registry = lora_apps.registry
     current = LoraPoolSpec(LORA_DEFINITION)
-    superseded = LoraPoolSpec("retired-lora")
-    stopped = []
+    superseded = LoraPoolSpec(LORA_DEFINITION, stitch=False)
+    in_use = LoraPoolSpec("other-lora")
+    lora_apps.running.update(spec.app_name for spec in (superseded, in_use))
 
     model = ModelRecord(
         model_id="model-a",
@@ -1179,23 +1464,59 @@ def test_cleanup_stops_superseded_lora_pool(monkeypatch) -> None:
         created_at=1.0,
     )
 
-    monkeypatch.setattr(modal_app, "shared_kv", lambda: RoutedTestStore(registry))
-    monkeypatch.setattr(
-        modal_app,
-        "stop_lora_pool",
-        lambda spec: stopped.append(spec.app_name),
-    )
-
     async def run() -> tuple[str, ...]:
         await registry.put(model_key(model.model_id), model.model_dump(mode="json"))
         await registry.put(f"lora_pool:{current.app_name}", current.as_dict())
         await registry.put(f"lora_pool:{superseded.app_name}", superseded.as_dict())
-        return await modal_app._cleanup_lora_pools()
+        await registry.put(f"lora_pool:{in_use.app_name}", in_use.as_dict())
+        await registry.put(
+            f"lora_pool_touch:{in_use.app_name}", {"touched_at": time.time()}
+        )
+        idle = await modal_app._cleanup_lora_pools()
+        await asyncio.gather(*modal_app.ensure_lora_pool.calls)
+        return idle
 
     assert asyncio.run(run()) == (superseded.app_name,)
-    assert stopped == [superseded.app_name]
+    assert lora_apps.events == [f"stop:{superseded.app_name}"]
     assert asyncio.run(registry.get(f"lora_pool:{current.app_name}")) is not None
+    assert asyncio.run(registry.get(f"lora_pool:{in_use.app_name}")) is not None
     assert asyncio.run(registry.get(f"lora_pool:{superseded.app_name}")) is None
+
+
+def test_stale_adapters_leave_running_stitch_pools(monkeypatch, caplog) -> None:
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    pools = [LoraPoolSpec("broken-lora"), LoraPoolSpec(LORA_DEFINITION)]
+    legacy = LoraPoolSpec(LORA_DEFINITION, stitch=False)
+    registry = recorded_pools(legacy)
+    monkeypatch.setattr(modal_app, "shared_kv", lambda: RoutedTestStore(registry))
+    withdrawn = []
+
+    async def withdraw(pool: LoraPoolSpec, run: dict, live: set[str]) -> None:
+        if pool.definition_id == "broken-lora":
+            raise RuntimeError("control unreachable")
+        withdrawn.append((pool, run["start_id"], live))
+
+    monkeypatch.setattr(modal_app, "withdraw_stale", withdraw)
+    model = ModelRecord(
+        model_id="model-a",
+        session_id="session",
+        model_seq_id=0,
+        engine_definition_id=LORA_DEFINITION,
+        spec={},
+        created_at=1.0,
+    )
+
+    async def run() -> None:
+        await registry.put(model_key(model.model_id), model.model_dump(mode="json"))
+        for pool in pools:
+            await registry.put(
+                f"lora_pool:{pool.app_name}", {**pool.as_dict(), "start_id": "start-1"}
+            )
+        await modal_app._withdraw_stale_adapters()
+
+    asyncio.run(run())
+    assert withdrawn == [(pools[1], "start-1", {"model-a"})]
+    assert "control unreachable" in caplog.text
 
 
 def test_cleaner_loses_models_on_removed_definitions(monkeypatch) -> None:
@@ -1418,6 +1739,8 @@ def test_concurrent_lora_pool_checks_only_resolve_once(monkeypatch, missing):
     )
 
     async def run():
+        if not missing:
+            await registry.put(f"lora_pool:{spec.app_name}", spec.as_dict())
         values = await asyncio.gather(
             *(modal_app._ready_lora_pool(spec) for _ in range(96))
         )
@@ -1432,8 +1755,9 @@ def test_concurrent_lora_pool_checks_only_resolve_once(monkeypatch, missing):
 
 def test_lora_readiness_refreshes_touch_and_recovers_missing_pool(monkeypatch):
     modal_app = importlib.import_module("spindle.providers.modal.app")
-    registry = InMemoryKeyValueStore()
     spec = LoraPoolSpec(LORA_DEFINITION)
+    registry = recorded_pools(spec)
+    touch = f"lora_pool_touch:{spec.app_name}"
     clock = [1000.0]
     exists = [True]
     lookups, deployments = [], []
@@ -1466,17 +1790,21 @@ def test_lora_readiness_refreshes_touch_and_recovers_missing_pool(monkeypatch):
         await modal_app._ready_lora_pool(spec)
         clock[0] += 59
         await modal_app._ready_lora_pool(spec)
-        assert (await registry.get(f"lora_pool:{spec.app_name}"))["touched_at"] == 1000
+        assert await registry.get(touch) == {"touched_at": 1000}
         clock[0] += 1
         await modal_app._ready_lora_pool(spec)
-        assert (await registry.get(f"lora_pool:{spec.app_name}"))["touched_at"] == 1060
+        assert await registry.get(touch) == {"touched_at": 1060}
         exists[0] = False
+        clock[0] += 60
+        await modal_app._ready_lora_pool(spec)
+        # The pool runs, but nothing could publish to it.
+        await registry.delete(f"lora_pool:{spec.app_name}")
         clock[0] += 60
         await modal_app._ready_lora_pool(spec)
 
     asyncio.run(run())
-    assert lookups == [1000, 1060, 1120]
-    assert deployments == [spec.as_dict()]
+    assert lookups == [1000, 1060, 1120, 1180]
+    assert deployments == [spec.as_dict()] * 2
 
 
 def test_lora_readiness_does_not_cache_errors_or_deploy_on_network_failure(monkeypatch):
@@ -1494,9 +1822,8 @@ def test_lora_readiness_does_not_cache_errors_or_deploy_on_network_failure(monke
         pytest.fail("Only NotFound should deploy a pool")
 
     monkeypatch.setattr(modal_app, "lora_pool_gateway", lookup)
-    monkeypatch.setattr(
-        modal_app, "shared_kv", lambda: RoutedTestStore(InMemoryKeyValueStore())
-    )
+    registry = recorded_pools(spec)
+    monkeypatch.setattr(modal_app, "shared_kv", lambda: RoutedTestStore(registry))
     monkeypatch.setattr(
         modal_app,
         "ensure_lora_pool",
@@ -1524,9 +1851,8 @@ def test_sampling_session_readiness_reuses_cached_pool(monkeypatch):
         pytest.fail("Warm session creation should not use serialized deployment")
 
     monkeypatch.setattr(modal_app, "lora_pool_gateway", lookup)
-    monkeypatch.setattr(
-        modal_app, "shared_kv", lambda: RoutedTestStore(InMemoryKeyValueStore())
-    )
+    registry = recorded_pools(LoraPoolSpec(LORA_DEFINITION))
+    monkeypatch.setattr(modal_app, "shared_kv", lambda: RoutedTestStore(registry))
     monkeypatch.setattr(modal_app, "fft_pool_kv", InMemoryKeyValueStore)
     monkeypatch.setattr(modal_app, "ModalSessionKeyValueStores", SimpleNamespace)
     monkeypatch.setattr(
@@ -1556,9 +1882,8 @@ def test_lora_readiness_cache_is_per_definition(monkeypatch):
         return f"https://{spec.app_name}"
 
     monkeypatch.setattr(modal_app, "lora_pool_gateway", lookup)
-    monkeypatch.setattr(
-        modal_app, "shared_kv", lambda: RoutedTestStore(InMemoryKeyValueStore())
-    )
+    registry = recorded_pools(LoraPoolSpec(LORA_DEFINITION), LoraPoolSpec("other-lora"))
+    monkeypatch.setattr(modal_app, "shared_kv", lambda: RoutedTestStore(registry))
 
     async def run():
         first = LoraPoolSpec(LORA_DEFINITION)
@@ -1572,32 +1897,104 @@ def test_lora_readiness_cache_is_per_definition(monkeypatch):
     assert [spec.definition_id for spec in lookups] == [LORA_DEFINITION, "other-lora"]
 
 
-def test_lora_cleanup_continues_after_failure_and_retries(monkeypatch, caplog):
+def test_lora_cleanup_continues_after_failure_and_retries(
+    lora_apps: LoraPoolApps,
+) -> None:
     modal_app = importlib.import_module("spindle.providers.modal.app")
-    registry = InMemoryKeyValueStore()
-    specs = [LoraPoolSpec("failed-lora"), LoraPoolSpec("healthy-lora")]
-    fail = True
+    registry = lora_apps.registry
+    failed, healthy = LoraPoolSpec("failed-lora"), LoraPoolSpec("healthy-lora")
+    lora_apps.running = {failed.app_name, healthy.app_name}
 
-    def stop(spec):
-        if spec.definition_id == "failed-lora" and fail:
+    def fail(spec: LoraPoolSpec) -> None:
+        if spec == failed:
             raise RuntimeError("stop unavailable")
 
-    monkeypatch.setattr(modal_app, "shared_kv", lambda: RoutedTestStore(registry))
-    monkeypatch.setattr(modal_app, "stop_lora_pool", stop)
+    async def clean() -> list[str | BaseException | None]:
+        modal_app.ensure_lora_pool.calls.clear()
+        await modal_app._cleanup_lora_pools()
+        return await asyncio.gather(
+            *modal_app.ensure_lora_pool.calls, return_exceptions=True
+        )
 
-    async def run():
-        nonlocal fail
-        for spec in specs:
+    async def run() -> None:
+        for spec in (failed, healthy):
             await registry.put(f"lora_pool:{spec.app_name}", spec.as_dict())
-        assert await modal_app._cleanup_lora_pools() == (specs[1].app_name,)
-        assert await registry.get(f"lora_pool:{specs[0].app_name}") is not None
-        assert await registry.get(f"lora_pool:{specs[1].app_name}") is None
-        fail = False
-        assert await modal_app._cleanup_lora_pools() == (specs[0].app_name,)
+        lora_apps.on_stop = fail
+        [error, _] = await clean()
+        assert str(error) == "stop unavailable"
+        assert [key for key, _ in await registry.list_items("lora_pool:")] == [
+            f"lora_pool:{failed.app_name}"
+        ]
+        lora_apps.on_stop = lambda spec: None
+        await clean()
         assert not await registry.list_items("lora_pool:")
 
     asyncio.run(run())
-    assert "stop unavailable" in caplog.text
+    assert lora_apps.events == [f"stop:{healthy.app_name}", f"stop:{failed.app_name}"]
+
+
+def test_a_sample_during_an_idle_stop_gets_a_new_pool(lora_apps: LoraPoolApps) -> None:
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    registry = lora_apps.registry
+    spec = LoraPoolSpec(LORA_DEFINITION)
+    record_key = f"lora_pool:{spec.app_name}"
+
+    async def run() -> None:
+        loop = asyncio.get_running_loop()
+        samples = []
+
+        def sample_arrives(stopping: LoraPoolSpec) -> None:
+            async def start() -> None:
+                samples.append(asyncio.create_task(modal_app._ready_lora_pool(spec)))
+                while await registry.get(f"lora_pool_touch:{spec.app_name}") is None:
+                    await asyncio.sleep(0)
+
+            asyncio.run_coroutine_threadsafe(start(), loop).result(timeout=5)
+
+        lora_apps.on_stop = sample_arrives
+        await registry.put(record_key, {**spec.as_dict(), "start_id": "old"})
+        await modal_app._cleanup_lora_pools()
+        await asyncio.gather(*modal_app.ensure_lora_pool.calls)
+        assert await samples[0] == f"https://{spec.app_name}"
+        assert (await registry.get(record_key))["start_id"] == "new"
+
+    asyncio.run(run())
+    assert lora_apps.events == [f"stop:{spec.app_name}", f"deploy:{spec.app_name}"]
+
+
+@pytest.mark.parametrize(
+    "change", ["replaced", "touched", "touched at the last moment"]
+)
+def test_an_idle_stop_leaves_a_pool_that_came_back_into_use(
+    lora_apps: LoraPoolApps, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    registry = lora_apps.registry
+    spec = LoraPoolSpec(LORA_DEFINITION)
+    idle = {**spec.as_dict(), "start_id": "old"}
+    expected = {**idle, "start_id": "new"} if change == "replaced" else idle
+    record_key = f"lora_pool:{spec.app_name}"
+
+    async def touch() -> None:
+        await registry.put(
+            f"lora_pool_touch:{spec.app_name}", {"touched_at": time.time()}
+        )
+
+    async def delete(key: str) -> None:
+        await InMemoryKeyValueStore.delete(registry, key)
+        await touch()
+
+    async def run() -> None:
+        await registry.put(record_key, expected)
+        if change == "touched":
+            await touch()
+        elif change == "touched at the last moment":
+            monkeypatch.setattr(registry, "delete", delete)
+        await modal_app.ensure_lora_pool.run(spec.as_dict(), idle)
+        assert await registry.get(record_key) == expected
+
+    asyncio.run(run())
+    assert lora_apps.events == []
 
 
 def test_startup_failure_expires_so_transient_errors_do_not_disable_training(
@@ -1660,6 +2057,7 @@ def app_deploy_fakes(monkeypatch, deployed):
         return name in deployed
 
     monkeypatch.setattr(modal_app, "_app_exists", exists)
+    monkeypatch.setattr(modal_app, "stop_lora_pool", lambda pool: None)
     return modal_app, store
 
 
@@ -1758,14 +2156,20 @@ def test_stop_apps_stops_and_forgets_the_configs_sampler_pools(monkeypatch):
     modal_app = importlib.import_module("spindle.providers.modal.app")
     recipe = asyncio.run(modal_app.module_for(LORA_DEFINITION))
     lora = LoraPoolSpec(recipe.definition_id, modal_app.APP_NAME)
+    legacy = LoraPoolSpec(recipe.definition_id, modal_app.APP_NAME, stitch=False)
     fft = FFTPoolSpec.base(recipe.definition_id, modal_app.APP_NAME)
     other = FFTPoolSpec.base("other-config", modal_app.APP_NAME)
-    modal_app, store = app_deploy_fakes(monkeypatch, {lora.app_name})
+    modal_app, store = app_deploy_fakes(monkeypatch, {legacy.app_name})
     stopped = []
     monkeypatch.setattr(modal_app, "_stop_app", stopped.append)
+    monkeypatch.setattr(
+        modal_app, "stop_lora_pool", lambda pool: stopped.append(pool.app_name)
+    )
 
     async def run():
-        await store.put(f"lora_pool:{lora.app_name}", lora.as_dict())
+        for pool in (lora, legacy):
+            await store.put(f"lora_pool:{pool.app_name}", pool.as_dict())
+            await store.put(f"lora_pool_touch:{pool.app_name}", {"touched_at": 1.0})
         for spec in (fft, other):
             await store.put(f"fft_pool:{spec.app_name}", spec.as_dict())
             await store.put(f"fft_pool_touch:{spec.app_name}", {"touched_at": 1.0})
@@ -1773,7 +2177,7 @@ def test_stop_apps_stops_and_forgets_the_configs_sampler_pools(monkeypatch):
         return {key for key, _ in await store.list_items("")}
 
     remaining = asyncio.run(run())
-    assert sorted(stopped) == sorted([lora.app_name, fft.app_name])
+    assert sorted(stopped) == sorted([lora.app_name, legacy.app_name, fft.app_name])
     assert remaining == {
         f"fft_pool:{other.app_name}",
         f"fft_pool_touch:{other.app_name}",
@@ -2011,3 +2415,170 @@ def test_concurrent_rollouts_share_capture_store_per_loop(
     asyncio.run(run())
     assert stores[0] is stores[1] and stores[2] is stores[3]
     assert stores[0] is not stores[2]
+
+
+TARGET_SHARDS = [f"model-0000{i}-of-00002.safetensors" for i in (1, 2)]
+TARGET_INDEX = {
+    "model.safetensors.index.json": json.dumps(
+        {"weight_map": {"a": TARGET_SHARDS[0], "b": TARGET_SHARDS[1]}}
+    )
+}
+
+
+def read_only_assets(
+    monkeypatch: pytest.MonkeyPatch, root: Path, registry: InMemoryKeyValueStore
+) -> tuple[SimpleNamespace, list[str]]:
+    """Serve LORA_DEFINITION from a read-only volume at `root`; record volume calls."""
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    events: list[str] = []
+
+    async def reload_vol() -> None:
+        events.append("reload")
+
+    async def commit_vol() -> None:
+        events.append("commit")
+
+    original = asyncio.run(modal_app.module_for(LORA_DEFINITION))
+    definition = SimpleNamespace(
+        definition_id=original.definition_id,
+        weights_repo=original.weights_repo,
+        asset_path=str(root / "target"),
+        draft_asset_path=None,
+        recipe=copy(original.recipe),
+    )
+
+    async def module_for(_definition_id: str, check: bool = False) -> SimpleNamespace:
+        return definition
+
+    async def definitions() -> list[SimpleNamespace]:
+        return [definition]
+
+    monkeypatch.setattr(modal_app, "ASSETS_READ_ONLY", True)
+    monkeypatch.setattr(modal_app, "MODEL_ASSET_ROOT", str(root))
+    monkeypatch.setattr(modal_app, "shared_kv", lambda: RoutedTestStore(registry))
+    monkeypatch.setattr(modal_app, "module_for", module_for)
+    monkeypatch.setattr(modal_app.DEPLOYMENTS, "definitions", definitions)
+    monkeypatch.setattr(modal_app, "kick_trainer_reconciler", AsyncMock())
+    monkeypatch.setattr(
+        modal_app, "snapshot_download", lambda **_: events.append("download")
+    )
+    monkeypatch.setattr(
+        modal_app,
+        "model_assets",
+        SimpleNamespace(
+            reload=SimpleNamespace(aio=reload_vol),
+            commit=SimpleNamespace(aio=commit_vol),
+        ),
+    )
+    return definition, events
+
+
+def write_files(directory: Path, files: dict[str, str]) -> None:
+    directory.mkdir(parents=True)
+    for name, text in files.items():
+        (directory / name).write_text(text)
+
+
+@pytest.mark.parametrize("role", ["target", "draft"])
+@pytest.mark.parametrize(
+    ("files", "error"),
+    [
+        ({"model.safetensors": ""}, None),
+        ({"pytorch_model.bin": ""}, None),
+        ({**dict.fromkeys(TARGET_SHARDS, ""), **TARGET_INDEX}, None),
+        (dict.fromkeys(TARGET_SHARDS, ""), None),
+        (None, "no weight files"),
+        ({}, "no weight files"),
+        ({"training_args.bin": ""}, "no weight files"),
+        (TARGET_INDEX, "missing model-00001-of-00002.safetensors, model-00002"),
+        ({TARGET_SHARDS[0]: "", **TARGET_INDEX}, "missing model-00002-of-00002"),
+        ({TARGET_SHARDS[0]: ""}, "1 of 00002"),
+        (
+            {"model.safetensors": "", "model.safetensors.index.json": "{"},
+            "invalid weight index",
+        ),
+    ],
+    ids=[
+        "single-file",
+        "single-bin",
+        "indexed-shards",
+        "shards-without-index",
+        "no-directory",
+        "config-only",
+        "trainer-state-only",
+        "index-only",
+        "missing-indexed-shard",
+        "missing-shard-without-index",
+        "truncated-index",
+    ],
+)
+def test_prepare_model_assets_read_only_requires_every_weight_file(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    role: str,
+    files: dict[str, str] | None,
+    error: str | None,
+) -> None:
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    registry = InMemoryKeyValueStore()
+    definition, events = read_only_assets(monkeypatch, tmp_path, registry)
+    if role == "draft":
+        write_files(tmp_path / "target", {"model.safetensors": ""})
+        definition.recipe.inference_draft_model = "org/draft"
+        definition.draft_asset_path = str(tmp_path / "draft")
+    if files is not None:
+        write_files(tmp_path / role, {"config.json": "{}", **files})
+
+    prepare = modal_app.prepare_model_assets.local(LORA_DEFINITION)
+    if error is None:
+        asyncio.run(prepare)
+    else:
+        with pytest.raises((FileNotFoundError, ValueError), match=error):
+            asyncio.run(prepare)
+    assert events == ["reload"]
+    key = asyncio.run(modal_app._weights_ready_key(LORA_DEFINITION))
+    assert (asyncio.run(registry.get(key)) is not None) == (error is None)
+
+
+@pytest.mark.parametrize("environment", ["", "weights-env"])
+def test_legacy_ready_key_does_not_vouch_for_an_empty_read_only_volume(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, environment: str
+) -> None:
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    prepare_model_assets = modal_app.prepare_model_assets
+    registry = InMemoryKeyValueStore()
+    spawned = weight_downloads(monkeypatch, registry, {})
+    definition, _ = read_only_assets(monkeypatch, tmp_path, registry)
+    monkeypatch.setitem(
+        modal_app.PLATFORM["storage"], "assets_environment", environment
+    )
+    legacy_key = f"model_assets_ready:{LORA_DEFINITION}:{definition.weights_repo}@"
+
+    async def run() -> None:
+        await registry.put(legacy_key, 1.0)
+        assert not await modal_app._weights_are_ready(LORA_DEFINITION)
+        assert await modal_app._start_weights_download(LORA_DEFINITION) is not None
+        with pytest.raises(FileNotFoundError, match="no weight files"):
+            await prepare_model_assets.local(LORA_DEFINITION)
+        assert not await modal_app._weights_are_ready(LORA_DEFINITION)
+
+    asyncio.run(run())
+    assert spawned == [LORA_DEFINITION]
+
+
+def test_ready_keys_do_not_carry_over_to_another_writable_volume(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    registry = InMemoryKeyValueStore()
+    spawned = weight_downloads(monkeypatch, registry, {})
+    repo = asyncio.run(modal_app.module_for(LORA_DEFINITION)).weights_repo
+
+    async def run() -> None:
+        await registry.put(f"model_assets_ready:{LORA_DEFINITION}:{repo}@", 1.0)
+        await registry.put(await modal_app._weights_ready_key(LORA_DEFINITION), 1.0)
+        monkeypatch.setitem(modal_app.PLATFORM["storage"], "assets", "other-volume")
+        assert await modal_app._start_weights_download(LORA_DEFINITION) is not None
+
+    asyncio.run(run())
+    assert spawned == [LORA_DEFINITION]

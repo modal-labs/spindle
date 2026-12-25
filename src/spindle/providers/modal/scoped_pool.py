@@ -1,4 +1,4 @@
-"""Stitch pool routing by hydrated IDs, including ephemeral parent apps."""
+"""Pool routing by hydrated IDs, including ephemeral parent apps."""
 
 from __future__ import annotations
 
@@ -6,7 +6,8 @@ import os
 
 import httpx
 import modal
-from stitch.pools.base import Pool
+
+from spindle.weight_sync.pool import Pool
 
 from .deployment import APP_NAME_ENV
 from .fft_pool import proxy_auth_headers

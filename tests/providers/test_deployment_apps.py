@@ -32,6 +32,7 @@ from spindle.providers.modal import (
     inkling2_image,
     inkling2_mini_context_image,
     inkling2_mini_image,
+    loom_image,
     lora_pool,
     miles_v011_image,
     miles_v012_image,
@@ -42,6 +43,7 @@ from spindle.providers.modal import (
     qwen4_vision_image,
     rollout_image,
     scoped,
+    stitch_pool,
 )
 from spindle.providers.modal.fft_pool import FFTPoolSpec
 from spindle.providers.modal.lora_pool import LoraPoolSpec
@@ -152,6 +154,7 @@ def test_trainer_declaration_and_executor_configuration(
         "run_engine_with_backend",
         lambda *args, **kwargs: calls.append((args, kwargs)),
     )
+    monkeypatch.setattr(deployment_apps, "_warm_lora_pool", lambda *args: None)
     monkeypatch.setenv("SPINDLE_FRONTEND_APP_ID", "previous")
     trainer("instance-a", row.model_dump_json(), "ap-frontend")
     assert os.environ["SPINDLE_FRONTEND_APP_ID"] == "ap-frontend"
@@ -261,37 +264,31 @@ def test_multinode_trainer_checks_live_registry_only_on_rank_zero(
         assert len(runs) == 1
 
 
-@pytest.mark.parametrize("kind", ["lora", "base", "latest", "pinned"])
+@pytest.mark.parametrize("kind", ["base", "latest", "pinned"])
 def test_pool_starts_native_server_and_correct_sidecar(builders, monkeypatch, kind):
-    row = deployment("qwen35-9b-lora-16k" if kind == "lora" else "qwen35-4b-fft-64k")
+    row = deployment("qwen35-4b-fft-64k")
     pool = (
-        LoraPoolSpec(row.definition_id)
-        if kind == "lora"
-        else (
-            FFTPoolSpec.base(row.definition_id)
-            if kind == "base"
-            else FFTPoolSpec(row.definition_id, "job", kind == "latest", 7)
-        )
+        FFTPoolSpec.base(row.definition_id)
+        if kind == "base"
+        else FFTPoolSpec(row.definition_id, "job", kind == "latest", 7)
     )
     row.recipe.trainer_env["TRAINER_ONLY"] = "trainer-only-value"
     app, server = deployment_apps.build_rollout_app(row, pool)
     assert app.tags["spindle_role"] == "inference"
     assert app.tags["_modal_job_type"] == "serving"
     assert app.tags["_modal_framework"] == "sglang"
-    assert app.tags["_modal_model_name"] == (
-        "qwen3.5-9b-base" if kind == "lora" else "qwen3.5-4b"
-    )
+    assert app.tags["_modal_model_name"] == "qwen3.5-4b"
     settings, _ = app.servers["Server"]
     assert app.name == pool.app_name
-    assert settings["gpu"] == (["B200:1", "H200:1"] if kind == "lora" else "H100:1")
+    assert settings["gpu"] == "H100:1"
     assert settings["min_containers"] == 0
-    assert settings["target_concurrency"] == (128 if kind == "lora" else 32)
+    assert settings["target_concurrency"] == 32
     assert settings["env"]["SGLANG_RETURN_ORIGINAL_LOGPROB"] == "1"
     assert settings.get("scaleup_window") is None
     assert "compute_region" not in settings
     assert "routing_region" not in settings
 
-    calls, commands, stops, watches, supervisors = [], [], [], [], []
+    calls, commands, stops, supervisors = [], [], [], []
     process = object()
     monkeypatch.setattr(
         subprocess, "Popen", lambda argv, **kw: commands.append(argv) or process
@@ -305,18 +302,8 @@ def test_pool_starts_native_server_and_correct_sidecar(builders, monkeypatch, ki
     )
     monkeypatch.setattr(
         deployment_apps,
-        "watch_health",
-        lambda *args, **kw: watches.append((args, kw)),
-    )
-    monkeypatch.setattr(
-        deployment_apps,
-        "start_lora_sidecar",
-        lambda **kw: calls.append(("lora", kw)) or process,
-    )
-    monkeypatch.setattr(
-        deployment_apps,
         "start_fft_sidecar",
-        lambda **kw: calls.append(("fft", kw)) or process,
+        lambda **kw: calls.append(kw) or process,
     )
     monkeypatch.setattr(deployment_apps, "terminate", stops.append)
     assert not settings.get("serialized")
@@ -329,7 +316,7 @@ def test_pool_starts_native_server_and_correct_sidecar(builders, monkeypatch, ki
     )
     replica = worker_class()
     replica.start()
-    assert calls[0][1]["bulletin_volume"] == row.recipe.platform["storage"]["bulletin"]
+    assert calls[0]["bulletin_volume"] == row.recipe.platform["storage"]["bulletin"]
     assert supervisors == [
         (
             (process, process),
@@ -339,47 +326,16 @@ def test_pool_starts_native_server_and_correct_sidecar(builders, monkeypatch, ki
             },
         )
     ]
-    if kind == "lora":
-        assert watches == [
-            (
-                ("http://127.0.0.1:8001/health",),
-                {
-                    "sidecar": process,
-                    "engine": process,
-                    "stop": replica.shutdown,
-                    "on_unhealthy": deployment_apps.retire_container,
-                },
-            )
-        ]
-    else:
-        assert watches == []
     assert commands[0][2] == "spindle.inference.sglang"
     assert commands[0][3] == row.asset_path
     native = json.loads(commands[0][4])
     assert native["context_length"] == row.max_context_length
-    if kind == "lora":
-        assert native["enable_lora"] is True
-        assert native["max_lora_rank"] == 32
-        assert native["lora_target_modules"] == [
-            "q_proj",
-            "k_proj",
-            "v_proj",
-            "o_proj",
-            "gate_proj",
-            "up_proj",
-            "down_proj",
-            "lm_head",
-            "in_proj_qkvz",
-            "in_proj_ba",
-            "out_proj",
-        ]
-    else:
-        assert native["weight_update_staging"] == "cpu"
-        assert native["weight_version"] == "0"
-        assert calls[0][1]["run_id"] == pool.model_id
-        assert calls[0][1]["pinned_version"] == (
-            None if kind == "latest" else 0 if kind == "base" else 7
-        )
+    assert native["weight_update_staging"] == "cpu"
+    assert native["weight_version"] == "0"
+    assert calls[0]["run_id"] == pool.model_id
+    assert calls[0]["pinned_version"] == (
+        None if kind == "latest" else 0 if kind == "base" else 7
+    )
     replica.stop()
     assert replica.shutdown.is_set()
     assert stops == [process, process]
@@ -500,15 +456,8 @@ def test_trainer_import_and_deployment_identity(builders, monkeypatch):
         trainer("instance", changed.model_dump_json(), "ap-frontend")
 
 
-@pytest.mark.parametrize("kind", ["lora", "full"])
-def test_pool_launch_uses_only_generic_deployment_app(monkeypatch, kind):
-    row = deployment("qwen35-9b-lora-16k" if kind == "lora" else "qwen35-4b-fft-64k")
-    module = lora_pool if kind == "lora" else fft_pool
-    spec = (
-        LoraPoolSpec(row.definition_id)
-        if kind == "lora"
-        else FFTPoolSpec(row.definition_id, "model", True, 0)
-    )
+def test_full_weight_pool_launch_uses_only_generic_deployment_app(monkeypatch):
+    row = deployment("qwen35-4b-fft-64k")
     calls = []
 
     class Pool:
@@ -521,18 +470,15 @@ def test_pool_launch_uses_only_generic_deployment_app(monkeypatch, kind):
                 raise modal.exception.NotFoundError("not deployed")
             return "https://pool"
 
-    monkeypatch.setattr(module, "ModalFlashPool", Pool)
-    monkeypatch.setattr(module.shutil, "which", lambda _: "/bin/modal")
+    monkeypatch.setattr(fft_pool, "ModalFlashPool", Pool)
+    monkeypatch.setattr(fft_pool.shutil, "which", lambda _: "/bin/modal")
     monkeypatch.setattr(
-        module.subprocess,
+        fft_pool.subprocess,
         "run",
         lambda command, **kwargs: calls.append((command, kwargs)),
     )
-    monkeypatch.delenv("SPINDLE_FRONTEND_APP_ID", raising=False)
-    deploy_kwargs = {"config": row}
-    if kind == "lora":
-        deploy_kwargs["frontend_app_id"] = "ap-frontend"
-    assert module.deploy_pool(spec, **deploy_kwargs) == "https://pool"
+    spec = FFTPoolSpec(row.definition_id, "model", True, 0)
+    assert fft_pool.deploy_pool(spec, config=row) == "https://pool"
     command, kwargs = calls[0]
     assert (
         command[command.index("-m") + 1]
@@ -542,9 +488,6 @@ def test_pool_launch_uses_only_generic_deployment_app(monkeypatch, kind):
         json.loads(kwargs["env"][deployment_configs.POOL_CONFIG_ENV])["recipe"]["name"]
         == row.name
     )
-    if kind == "lora":
-        assert kwargs["env"]["SPINDLE_FRONTEND_APP_ID"] == "ap-frontend"
-        assert "SPINDLE_FRONTEND_APP_ID" not in os.environ
 
 
 @pytest.mark.parametrize("kind", ["lora", "full"])
@@ -589,11 +532,13 @@ def test_missing_pool_uses_saved_provisioner(monkeypatch, kind):
     monkeypatch.setattr(
         module.subprocess, "run", lambda *a, **k: pytest.fail("frontend rebuilt pool")
     )
-    assert module.deploy_pool(spec) == "https://saved-runtime"
+    ensure = lora_pool.ensure_pool if kind == "lora" else fft_pool.deploy_pool
+    assert ensure(spec) == "https://saved-runtime"
     assert calls == [(row.inference_app_name, "provision")]
     assert len(sent) == 1
     assert "trainer_refresh" not in sent[0]
     assert "sampler_handles_affinity" not in sent[0]
+    assert "stitch_lora_pool" not in sent[0]
 
 
 def test_provisioner_rejects_wrong_settings_and_uses_saved_config(
@@ -606,24 +551,22 @@ def test_provisioner_rejects_wrong_settings_and_uses_saved_config(
     assert app.tags["spindle_role"] == "inference-provisioner"
 
     calls = []
-    monkeypatch.delenv("SPINDLE_FRONTEND_APP_ID", raising=False)
     monkeypatch.setattr(
         deployment_apps,
         "deploy_lora",
-        lambda pool, *, config, platform=None, frontend_app_id=None: (
-            calls.append((pool, config, frontend_app_id)) or "https://pool"
-        ),
+        lambda pool, config, platform: calls.append((pool, config.name)),
+    )
+    monkeypatch.setattr(
+        LoraPoolSpec,
+        "servers",
+        lambda pool: SimpleNamespace(gateway_url=lambda: f"https://{pool.app_name}"),
     )
     pool = LoraPoolSpec(row.definition_id)
-    assert provision(row.model_dump_json(), pool.as_dict()) == "https://pool"
-    assert calls[0][1].name == row.name
-    assert calls[0][2] is None
-    assert (
-        provision(row.model_dump_json(), pool.as_dict(), "ap-frontend")
-        == "https://pool"
-    )
-    assert calls[1][2] == "ap-frontend"
-    assert "SPINDLE_FRONTEND_APP_ID" not in os.environ
+    # Frontends from earlier releases also send their app ID.
+    for arguments in ((), ("ap-frontend",)):
+        url = provision(row.model_dump_json(), pool.as_dict(), *arguments)
+        assert url == f"https://{pool.app_name}"
+    assert calls == [(pool, row.name)] * 2
     changed = row.model_copy(deep=True)
     changed.recipe.name = "other-model"
     with pytest.raises(ValueError, match="inference settings"):
@@ -677,7 +620,10 @@ def test_spawn_passes_job_configuration_to_saved_trainer(monkeypatch):
         ),
     )
     assert asyncio.run(app._spawn_engine(row.definition_id, "instance")) == "call-id"
-    assert calls == [("instance", row.model_dump_json(), "ap-frontend")]
+    saved = row.model_dump_json(
+        exclude={"sampler_handles_affinity", "stitch_lora_pool"}
+    )
+    assert calls == [("instance", saved, "ap-frontend")]
 
 
 def test_declared_compute_settings_reach_modal(builders):
@@ -692,22 +638,19 @@ def test_declared_compute_settings_reach_modal(builders):
     spec.inference_cpu = 6
     spec.inference_memory_mib = 45000
     spec.inference_disk_mib = 550_000
+    spec.inference_gpu = ["H200", "B200"]
     row = DeploymentConfig.create(spec)
     trainer_app, _ = deployment_apps.build_trainer_app(row, image="test")
     trainer, _ = trainer_app.functions["trainer"]
     assert (trainer["cpu"], trainer["memory"], trainer["timeout"]) == (12, 123456, 90)
     assert trainer["ephemeral_disk"] == 600_000
-    pool_app, _ = deployment_apps.build_rollout_app(
-        row, LoraPoolSpec(row.definition_id), image="test"
-    )
-    server, _ = pool_app.servers["Server"]
-    assert (server["cpu"], server["memory"], server["startup_timeout"]) == (
-        6,
-        45000,
-        90,
-    )
-    assert (server["min_containers"], server["max_containers"]) == (1, 3)
-    assert server["ephemeral_disk"] == 550_000
+    pool = stitch_pool.run_config(
+        row, LoraPoolSpec(row.definition_id), row.recipe.platform, "im-1"
+    ).pool
+    assert (pool.cpu, pool.memory, pool.startup_timeout) == (6, 45000, 90)
+    assert (pool.min_containers, pool.max_containers) == (1, 3)
+    assert pool.ephemeral_disk == 550_000
+    assert pool.gpu == ["H200:1", "B200:1"]
 
 
 @pytest.mark.parametrize(
@@ -738,6 +681,7 @@ def test_recipes_select_trainer_images(builders, monkeypatch):
     image_for = deployment_apps.image_for
     assert image_for("miles") is miles_v011_image.image_02_52a7a99
     assert image_for("megatron") is deployment_apps.megatron_image
+    assert image_for("loom") is deployment_apps.loom_image.image
     assert image_for("sglang") is rollout_image.image_01_c4182b2
     assert (
         image_for("sglang", "sglang-v0.5.23-c4182b2") is rollout_image.image_01_c4182b2
@@ -789,6 +733,8 @@ UNUSED_IMAGE_WHITELIST = {
     "sglang-v0.5.23-3db151a",
     # Text-only Qwen3.5 checkpoints, configured by users (docs/deployment-configs.md).
     "miles-v0.2.0-9231c96",
+    # GB200 Loom trainers, configured by users (docs/loom.md).
+    "loom-v0.3.4-arm64",
 }
 
 
@@ -962,25 +908,26 @@ def test_image_names_match_the_fork_commit_they_install(name):
 
 
 def test_gpu_type_lists_become_modal_fallbacks(builders):
-    row = deployment("qwen36-35b-a3b-lora-32k")
+    row = deployment("qwen35-35b-a3b-fft-64k")
     row.recipe.trainer_gpu = ["H200", "B300"]
     row.recipe.inference_gpu = ["H200", "B200"]
     trainer_app, _ = deployment_apps.build_trainer_app(row, image="test")
     pool_app, _ = deployment_apps.build_rollout_app(
-        row, LoraPoolSpec(row.definition_id), image="test"
+        row, FFTPoolSpec.base(row.definition_id), image="test"
     )
     assert trainer_app.functions["trainer"][0]["gpu"] == ["H200:8", "B300:8"]
-    assert pool_app.servers["Server"][0]["gpu"] == ["H200:2", "B200:2"]
+    assert pool_app.servers["Server"][0]["gpu"] == ["H200:4", "B200:4"]
 
 
 def test_deployed_apps_carry_version_tags(builders, monkeypatch):
     monkeypatch.setenv("SPINDLE_COMMIT", "54ba00b8cf90d3bead803e334bfdad56584da548")
     row = deployment()
+    full = deployment("qwen35-4b-fft-64k")
     apps = [
         deployment_apps.build_trainer_app(row, image="test")[0],
         deployment_apps.build_inference_app(row, image="test")[0],
         deployment_apps.build_rollout_app(
-            row, LoraPoolSpec(row.definition_id), image="test"
+            full, FFTPoolSpec.base(full.definition_id), image="test"
         )[0],
     ]
     for app in apps:
@@ -1053,7 +1000,7 @@ def test_trainer_can_exclude_reserved_capacity(builders, monkeypatch, rdma):
 @pytest.mark.parametrize("exclude", [False, True])
 @pytest.mark.parametrize("rdma", [False, True])
 def test_sampler_can_exclude_reserved_capacity(builders, monkeypatch, exclude, rdma):
-    row = deployment()
+    row = deployment("qwen35-4b-fft-64k")
     original_identity = row.inference_identity()
     row.recipe.platform["modal"]["exclude_reserved_capacity"] = exclude
     row.recipe.inference_rdma = rdma
@@ -1065,7 +1012,7 @@ def test_sampler_can_exclude_reserved_capacity(builders, monkeypatch, exclude, r
 
     monkeypatch.setattr(modal, "clustered", clustered)
     app, _ = deployment_apps.build_rollout_app(
-        row, LoraPoolSpec(row.definition_id), image="test"
+        row, FFTPoolSpec.base(row.definition_id), image="test"
     )
     settings, _ = app.servers["Server"]
     assert settings["experimental_options"] == (
@@ -1173,52 +1120,21 @@ def test_first_sampler_is_held_until_the_trainer_is_ready(monkeypatch):
 
 
 def test_samplers_keep_sglang_caches_local_unless_the_recipe_moves_them(builders):
-    row = deployment()
+    row = deployment("qwen35-4b-fft-64k")
     app, _ = deployment_apps.build_rollout_app(
-        row, LoraPoolSpec(row.definition_id), image="test"
+        row, FFTPoolSpec.base(row.definition_id), image="test"
     )
     assert "SGLANG_CACHE_DIR" not in app.servers["Server"][0]["env"]
 
     row.recipe.inference_env = {"SGLANG_CACHE_DIR": "/tmp/sglang"}
     app, _ = deployment_apps.build_rollout_app(
-        row, LoraPoolSpec(row.definition_id), image="test"
+        row, FFTPoolSpec.base(row.definition_id), image="test"
     )
     assert app.servers["Server"][0]["env"]["SGLANG_CACHE_DIR"] == "/tmp/sglang"
 
 
-def test_build_rollout_app_sets_frontend_app_id_env(builders, monkeypatch):
-    row = deployment()
-    pool = LoraPoolSpec(row.definition_id)
-    monkeypatch.delenv("SPINDLE_FRONTEND_APP_ID", raising=False)
-
-    app_unset, _ = deployment_apps.build_rollout_app(row, pool, image="test")
-    assert "SPINDLE_FRONTEND_APP_ID" not in app_unset.servers["Server"][0]["env"]
-
-    app, _ = deployment_apps.build_rollout_app(
-        row, pool, image="test", frontend_app_id="ap-frontend-123"
-    )
-    assert (
-        app.servers["Server"][0]["env"]["SPINDLE_FRONTEND_APP_ID"] == "ap-frontend-123"
-    )
-    assert "SPINDLE_FRONTEND_APP_ID" not in os.environ
-
-    monkeypatch.setenv("SPINDLE_FRONTEND_APP_ID", "ap-from-env")
-    app_explicit, _ = deployment_apps.build_rollout_app(
-        row, pool, image="test", frontend_app_id="ap-frontend-123"
-    )
-    assert (
-        app_explicit.servers["Server"][0]["env"]["SPINDLE_FRONTEND_APP_ID"]
-        == "ap-frontend-123"
-    )
-    app_from_env, _ = deployment_apps.build_rollout_app(row, pool, image="test")
-    assert (
-        app_from_env.servers["Server"][0]["env"]["SPINDLE_FRONTEND_APP_ID"]
-        == "ap-from-env"
-    )
-
-
 def test_launchers_do_not_reparse_backend_config(builders, monkeypatch):
-    row = deployment()
+    row = deployment("qwen35-4b-fft-64k")
 
     def unexpected(*args, **kwargs):
         pytest.fail("launcher must use the saved resolved settings")
@@ -1227,5 +1143,179 @@ def test_launchers_do_not_reparse_backend_config(builders, monkeypatch):
     monkeypatch.setattr(backend, "serving_options", unexpected)
     deployment_apps.build_trainer_app(row, image="test")
     deployment_apps.build_rollout_app(
-        row, LoraPoolSpec(row.definition_id), image="test"
+        row, FFTPoolSpec.base(row.definition_id), image="test"
     )
+
+
+def test_assets_volume_supports_read_only_and_rejects_writable_cross_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, dict[str, object]]] = []
+
+    class FakeVolume:
+        def __init__(self, name: str, kwargs: dict[str, object]) -> None:
+            self.name = name
+            self.kwargs = kwargs
+            self.is_read_only = False
+
+        def read_only(self) -> "FakeVolume":
+            self.is_read_only = True
+            return self
+
+    def fake_from_name(name: str, **kwargs: object) -> FakeVolume:
+        calls.append((name, kwargs))
+        return FakeVolume(name, kwargs)
+
+    monkeypatch.setattr(modal.Volume, "from_name", staticmethod(fake_from_name))
+
+    platform = deepcopy(deployment().recipe.platform)
+    platform["modal"]["environment"] = "train-env"
+    platform["storage"]["assets"] = "shared-weights"
+    platform["storage"]["assets_environment"] = "inference-env"
+
+    with pytest.raises(ValueError, match="assets_read_only=True"):
+        deployment_apps.assets_volume(platform)
+
+    platform["storage"]["assets_read_only"] = True
+    volume = deployment_apps.assets_volume(platform)
+    assert isinstance(volume, FakeVolume)
+    assert volume.is_read_only is True
+    assert calls == [
+        (
+            "shared-weights",
+            {"environment_name": "inference-env", "create_if_missing": False},
+        )
+    ]
+
+
+def gb200_loom_deployment(
+    trainer_image: str = "loom-v0.3.4-arm64",
+) -> DeploymentConfig:
+    recipe = load(config_path("gpt-oss-20b-lora-32k-loom"))
+    recipe.trainer_gpu = "GB200"
+    recipe.trainer_gpus_per_node = 4
+    recipe.trainer_nodes = 4
+    recipe.trainer_image = trainer_image
+    recipe.loom_cfg = {"cp": 16, "ep": 16}
+    return DeploymentConfig.create(recipe)
+
+
+def test_gb200_placement_runtime_and_image_validation(
+    builders: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    row = gb200_loom_deployment(trainer_image="loom-v0.3.4")
+
+    clusters: list[tuple[int, bool]] = []
+    monkeypatch.setattr(
+        modal,
+        "clustered",
+        lambda *, size, rdma: lambda fn: (clusters.append((size, rdma)), fn)[1],
+    )
+    monkeypatch.setattr(modal, "is_local", lambda: True)
+
+    monkeypatch.setattr(modal.config, "config", {"function_runtime": "gvisor"})
+    with pytest.raises(ValueError, match="MODAL_FUNCTION_RUNTIME=runc"):
+        deployment_apps.build_trainer_app(row)
+
+    monkeypatch.setattr(modal.config, "config", {"function_runtime": "runc"})
+    with pytest.raises(ValueError, match="Set trainer_image to 'loom"):
+        deployment_apps.build_trainer_app(row)
+    clusters.clear()
+
+    for trainer_image in ("", "loom-v0.3.4-arm64"):
+        row = gb200_loom_deployment(trainer_image=trainer_image)
+        app, _ = deployment_apps.build_trainer_app(row)
+        settings, _ = app.functions["trainer"]
+        assert clusters.pop() == (4, True)
+        assert settings["gpu"] == "GB200:4"
+        assert settings["experimental_options"] == {"fabric_size": 4}
+        assert settings["image"] is loom_image.arm64_image
+
+    # Single-host GB200 with trainer_rdma=True must never request AWS EFA.
+    assert (
+        deployment_apps.trainer_experimental_options(
+            True, row.recipe.platform, fabric_size=None, gb200=True
+        )
+        == {}
+    )
+
+    with pytest.raises(ValueError, match="only run on GB200"):
+        deployment_apps._resolve_trainer_image_name(
+            "loom", "loom-v0.3.4-arm64", gb200=False
+        )
+    assert (
+        deployment_apps._resolve_trainer_image_name("miles", "pkg.mod:img", gb200=True)
+        == "pkg.mod:img"
+    )
+
+
+def test_multihost_torchrun_trainer_skips_ray_and_separates_head_and_follower(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    row = gb200_loom_deployment()
+
+    reloads: list[bool] = []
+    warmed: list[str] = []
+    head_calls: list[dict[str, object]] = []
+    follower_calls: list[dict[str, object]] = []
+
+    monkeypatch.setattr(deployment_apps, "shared_kv", lambda: "store")
+    monkeypatch.setattr(
+        deployment_apps,
+        "volumes_for",
+        lambda _: {"/assets": SimpleNamespace(reload=lambda: reloads.append(True))},
+    )
+    monkeypatch.setattr(
+        deployment_apps,
+        "start_trainer_cluster",
+        lambda *a, **kw: pytest.fail("multi-host torchrun trainer must not start Ray"),
+    )
+    monkeypatch.setattr(
+        deployment_apps,
+        "_warm_lora_pool",
+        lambda _f, d, _ready: warmed.append(d.definition_id),
+    )
+    monkeypatch.setattr(
+        deployment_apps,
+        "run_engine_with_backend",
+        lambda *a, **kw: head_calls.append(kw),
+    )
+    monkeypatch.setattr(
+        deployment_apps,
+        "run_backend_follower_host",
+        lambda *a, **kw: follower_calls.append(kw),
+    )
+
+    head_cluster = deployment_apps.TorchrunCluster(
+        nodes=4,
+        node_rank=0,
+        master_addr="2001:db8::1",
+        host_addresses=("2001:db8::1",),
+        fabric_peers=(0, 1, 2, 3),
+    )
+    monkeypatch.setattr(
+        deployment_apps, "discover_torchrun_cluster", lambda *a, **kw: head_cluster
+    )
+    deployment_apps.run_trainer(row, "inst-head")
+    assert len(head_calls) == 1
+    assert head_calls[0]["cluster"] == head_cluster
+    assert head_calls[0]["nproc"] == 4
+    assert warmed == [row.definition_id]
+    assert not follower_calls
+
+    follower_cluster = deployment_apps.TorchrunCluster(
+        nodes=4,
+        node_rank=2,
+        master_addr="2001:db8::1",
+        host_addresses=("2001:db8::3",),
+        fabric_peers=(0, 1, 2, 3),
+    )
+    monkeypatch.setattr(
+        deployment_apps, "discover_torchrun_cluster", lambda *a, **kw: follower_cluster
+    )
+    deployment_apps.run_trainer(row, "inst-follower")
+    assert len(follower_calls) == 1
+    assert follower_calls[0]["cluster"] == follower_cluster
+    assert follower_calls[0]["nproc"] == 4
+    assert len(warmed) == 1
+    assert len(reloads) == 2

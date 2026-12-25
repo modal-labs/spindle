@@ -12,10 +12,10 @@ from typing import Any
 
 import httpx
 import modal
-from stitch.pools.modal_flash import ModalFlashPool, list_flash_containers
-from stitch.types import VersionRef
 
 from spindle.version import deployment_tag
+from spindle.weight_sync.modal_flash import ModalFlashPool, list_flash_containers
+from spindle.weight_sync.types import VersionRef
 
 from .deployment_configs import (
     PLATFORM_ENV,

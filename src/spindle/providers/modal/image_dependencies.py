@@ -8,7 +8,7 @@ CORE_PACKAGES = (
     "httpx>=0.28.1",
     "opentelemetry-sdk==1.43.0",
     "opentelemetry-exporter-otlp-proto-http==1.43.0",
-    "modal>=1.5.3",
+    "modal>=1.6.3",
     "protobuf>=5.29",
     "pyyaml>=6.0.2",
     "pydantic>=2.13.4",
@@ -18,7 +18,7 @@ CORE_PACKAGES = (
 )
 STITCH_PACKAGE = (
     "stitch @ git+https://github.com/modal-projects/stitch.git"
-    "@d9f681fd894b02257da129ec3483a977659cd7ab"
+    "@5b9c688f76b5824bab0fd95a426593b679bf89d0"
 )
 
 # Exact Tinker SDK release installed in the server images.

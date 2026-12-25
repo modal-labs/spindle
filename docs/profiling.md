@@ -186,7 +186,7 @@ If client training time is well above `timing/trainer_step_s`:
 
 Signals:
 
-- **Sampler logs** (`modal app logs <frontend>-lora-<config>`): SGLang decode
+- **Sampler logs** (`modal app logs stitch-<frontend>-lora-<config>`): SGLang decode
   lines with `#running-req`, `#queue-req`, `token usage` (KV cache in use) and
   `gen throughput`.
 - **Startup marks:** `sglang_healthy` and `first_adapter_loaded` mid-round mean
@@ -220,36 +220,38 @@ means the KV cache is the limit.
 Writing a trace pauses a sampler replica for about a second, so profile a copy
 of your config, not the pool your training uses. Make a
 [variant](deployment-configs.md#variants) with its own name, one replica, and
-SGLang's trace directory on the checkpoint volume:
+a local trace directory. LoRA sampler replicas mount Volumes read-only:
 
 ```python
 class Config(Parent):
     name = "my-config-profile"
     inference_max_replicas = 1
-    inference_env = {"SGLANG_TORCH_PROFILER_DIR": "/checkpoints/torch-profile/my-config-profile"}
+    inference_env = {"SGLANG_TORCH_PROFILER_DIR": "/tmp/torch-profile"}
 ```
 
 Deploy it and keep it busy with the [rollout benchmark](#rollout-benchmark).
 While a round runs, find the replica's container in `modal container list`
-(app `<frontend>-lora-<config name>`) and ask SGLang to record 20 forward
-passes:
+(app `stitch-<frontend>-lora-<config name>`) and ask SGLang to record 20 forward
+passes. SGLang accepts this request only with the replica's admin key. Stitch makes
+a new key for each replica, so the command reads it from SGLang's command line:
 
 ```bash
-uv run modal container exec <container id> -- curl -s -X POST http://127.0.0.1:8001/start_profile \
-  -H 'Content-Type: application/json' \
-  -d '{"num_steps": 20, "activities": ["CPU", "GPU"], "with_stack": false, "record_shapes": false}'
+uv run modal container exec <container id> -- sh -c '
+key=$(cat /proc/[0-9]*/cmdline | tr "\0" "\n" | grep -x -A1 -e "--admin-api-ke[y]" | sed -n 2p)
+curl -s -X POST http://127.0.0.1:8000/start_profile \
+  -H "Authorization: Bearer $key" \
+  -H "Content-Type: application/json" \
+  -d "{\"num_steps\": 20, \"activities\": [\"CPU\", \"GPU\"], \"with_stack\": false, \"record_shapes\": false}"'
 ```
 
 A forward pass is one SGLang batch: a prefill, or one decoded token for every
 running request. SGLang stops after `num_steps` on its own and writes one
 `.trace.json.gz` per GPU. The replica pauses while it writes: under a second for
 20 passes of Qwen3.5-2B on an H100, longer for more passes or with stacks and
-shapes on. Download the trace from your checkpoint volume
-(`platform.storage.checkpoints`, `spindle-checkpoints` by default):
+shapes on. Copy the traces from the replica before it scales down:
 
 ```bash
-uv run modal volume ls <checkpoint volume> /torch-profile/my-config-profile/
-uv run modal volume get <checkpoint volume> /torch-profile/my-config-profile/<file> .
+uv run modal container exec --no-pty <container id> -- tar -cf - -C /tmp torch-profile > traces.tar
 ```
 
 Open the trace in Perfetto and search for:
@@ -374,8 +376,10 @@ cost of the phase ending at this mark.
 | `backend_ready`, `engine_serving` (trainer) | Engine reachable; `since_spawn_s` is the total from request to ready. |
 | `first_slot_loaded`, `first_forward_backward_done`, `first_optim_step_done`, `first_sampler_export_done` (trainer-backend) | First client's work, including kernel compilation; `duration_s` is the call. |
 
-Sampler replicas print `server_enter`, `sglang_healthy` (base model loaded, CUDA
-graphs captured), `sidecar_healthy` and `first_adapter_loaded`. Pool deployment
+LoRA sampler replicas print `plugin_loaded` (SGLang's process started),
+`sglang_healthy` (base model loaded, CUDA graphs captured) and
+`first_adapter_loaded`. Full-weight replicas print `server_enter`,
+`sglang_healthy` and `sidecar_healthy`. Pool deployment
 prints `pool_deployed`, and the model download prints `assets_ready`. Trainer
 instance records also keep `spawned_at`, `started_at`, `ready_at` and the phase
 breakdown.

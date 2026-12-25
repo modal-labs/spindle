@@ -55,6 +55,7 @@ def test_configured_trainers_point_compilers_at_the_kernel_cache() -> None:
         with (
             patch.object(deployment_apps, "volumes_for") as volumes,
             patch.object(deployment_apps, "shared_kv"),
+            patch.object(deployment_apps, "_warm_lora_pool"),
             patch.object(deployment_apps, "run_engine_with_backend") as run,
         ):
             deployment_apps.run_trainer(deployment, "test-instance")

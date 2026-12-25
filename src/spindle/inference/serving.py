@@ -11,11 +11,29 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
 SGLANG_ENV = {"SGLANG_RETURN_ORIGINAL_LOGPROB": "1"}
+LORA_PLUGIN = "spindle"
+
+
+def server_arguments(
+    options: Mapping[str, Any], parameters: Collection[str]
+) -> dict[str, Any]:
+    """Fit SGLang options to the ServerArgs parameters of the installed release."""
+    arguments = dict(options)
+    if "attn_dp_size" in arguments and "attn_dp_size" not in parameters:
+        attention = arguments.pop("attn_dp_size")
+        if attention > 1:
+            arguments.update(dp_size=attention, enable_dp_attention=True)
+    # SGLang replaces this backend for some models unless it parsed the flag itself.
+    marker = "_moe_a2a_backend_explicitly_set"
+    if "moe_a2a_backend" in arguments and marker in parameters:
+        arguments[marker] = True
+    return arguments
 
 
 def start_sglang(
@@ -194,41 +212,6 @@ def start_fft_sidecar(
     return subprocess.Popen(command, start_new_session=True)
 
 
-def start_lora_sidecar(
-    *,
-    port: int,
-    sglang_port: int,
-    bulletin_root: str,
-    bulletin_volume: str,
-    capture_store: str | None = None,
-    capture_app_id: str | None = None,
-    capture_num_layers: int | None = None,
-    capture_experts_per_token: int | None = None,
-) -> subprocess.Popen:
-    command = [
-        sys.executable,
-        "-m",
-        "spindle.inference.lora_sidecar",
-        "--port",
-        str(port),
-        "--upstream-url",
-        f"http://127.0.0.1:{sglang_port}",
-        "--bulletin-root",
-        bulletin_root,
-        "--bulletin-volume",
-        bulletin_volume,
-    ]
-    if capture_store:
-        command.extend(["--capture-store", capture_store])
-    if capture_app_id:
-        command.extend(["--capture-app-id", capture_app_id])
-    if capture_num_layers is not None:
-        command.extend(["--capture-num-layers", str(capture_num_layers)])
-    if capture_experts_per_token is not None:
-        command.extend(["--capture-experts-per-token", str(capture_experts_per_token)])
-    return subprocess.Popen(command, start_new_session=True)
-
-
 def request_activity(metrics: str) -> tuple[float, float]:
     """SGLang's running or queued and finished request counts, summed over its ranks."""
     totals = {"num_running_reqs": 0.0, "num_queue_reqs": 0.0, "num_requests_total": 0.0}
@@ -296,109 +279,10 @@ def terminate(process: subprocess.Popen | None) -> None:
             pass
 
 
-def _probe_health(url: str, timeout: float) -> tuple[bool, str]:
-    try:
-        with urllib.request.urlopen(url, timeout=timeout) as response:
-            return True, f"HTTP {response.status}"
-    except urllib.error.HTTPError as exc:
-        return False, f"HTTP {exc.code}"
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        return False, str(exc)
-
-
-def _log_gpu_state() -> None:
-    try:
-        result = subprocess.run(
-            [
-                "nvidia-smi",
-                "--query-gpu=index,utilization.gpu,memory.used,power.draw",
-                "--format=csv,noheader",
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=5,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return
-    if result.stdout.strip():
-        logger.error("GPU state before sampler termination:\n%s", result.stdout.strip())
-
-
 def retire_container() -> None:
     """Signal PID 1 to exit so the platform replaces an unhealthy replica."""
     logger.error("Retiring unhealthy sampler container")
     os.kill(1, signal.SIGTERM)
-
-
-def watch_health(
-    url: str,
-    *,
-    sidecar: subprocess.Popen,
-    engine: subprocess.Popen,
-    stop: threading.Event | None = None,
-    interval: float = 30.0,
-    probe_timeout: float | None = None,
-    max_failures: int = 4,
-    on_unhealthy: Callable[[], None] | None = None,
-) -> threading.Thread:
-    """Retire a sampler replica after consecutive health check failures."""
-    done = stop or threading.Event()
-    if probe_timeout is None:
-        sglang_timeout = float(os.environ.get("SGLANG_HEALTH_CHECK_TIMEOUT", "20"))
-        probe_timeout = max(30.0, sglang_timeout + 10.0)
-
-    def monitor() -> None:
-        failures = 0
-        while not done.wait(interval):
-            if sidecar.poll() is not None or engine.poll() is not None:
-                return
-            ok, detail = _probe_health(url, probe_timeout)
-            if done.is_set() or sidecar.poll() is not None or engine.poll() is not None:
-                return
-            if ok:
-                failures = 0
-                continue
-            failures += 1
-            logger.warning(
-                "Sampler health check %s failed (%d/%d): %s",
-                url,
-                failures,
-                max_failures,
-                detail,
-            )
-            if failures < max_failures:
-                continue
-            logger.error(
-                "Sampler health check %s failed %d consecutive times (%s); "
-                "retiring unhealthy replica",
-                url,
-                failures,
-                detail,
-            )
-            _log_gpu_state()
-            if done.is_set() or sidecar.poll() is not None or engine.poll() is not None:
-                return
-            done.set()
-            # Close the proxy port first so in-flight callers retry instead of
-            # waiting out exit_grace_period, then retire immediately.
-            terminate(sidecar)
-            if on_unhealthy is not None:
-                try:
-                    on_unhealthy()
-                except Exception:
-                    logger.exception("Unhealthy sampler callback failed")
-            else:
-                terminate(engine)
-            return
-
-    thread = threading.Thread(
-        target=monitor,
-        name="tinker-rollout-health-watchdog",
-        daemon=True,
-    )
-    thread.start()
-    return thread
 
 
 def supervise_children(

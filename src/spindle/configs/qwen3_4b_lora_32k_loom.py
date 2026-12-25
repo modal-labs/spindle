@@ -7,7 +7,7 @@ class Config(BaseConfig):
     max_context_length = 32768
 
     backend = "loom"
-    trainer_image = "loom-v0.3.0"
+    trainer_image = "loom-v0.3.4"
     trainer_gpu = "B300"
     trainer_gpus_per_node = 1
     loom_cfg = LoomConfig(microbatch_tokens=32768)

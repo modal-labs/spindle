@@ -1,11 +1,12 @@
-"""Adapt Stitch's run switching to a scoped deployment's current model."""
+"""Adapt run switching to a scoped deployment's current model."""
 
 from contextvars import ContextVar
 
-from stitch.service import create_app
-from stitch.sync import AdmissionGate, Reconciler
-from stitch.types import VersionRef
 from starlette.responses import JSONResponse
+
+from spindle.weight_sync.service import create_app
+from spindle.weight_sync.sync import AdmissionGate, Reconciler
+from spindle.weight_sync.types import VersionRef
 
 from .full_bulletin import FFTSnapshotStore
 
@@ -94,7 +95,7 @@ def assigned_app(reconciler, engine, registry):
         reconciler.gate,
         reconciler,
         engine,
-        proxy_max_connections=None,  # ty: ignore[invalid-argument-type]
+        proxy_max_connections=None,
     )
 
     @app.middleware("http")

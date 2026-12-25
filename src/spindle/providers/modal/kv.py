@@ -52,6 +52,7 @@ KEY_STORES = {
     "model_assets_ready": "engines",
     "model_assets_call": "engines",
     "lora_pool": "engines",
+    "lora_pool_touch": "engines",
     "sampler_warm": "engines",
     "deployment_failure": "engines",
     "app_deploy": "engines",
@@ -244,7 +245,7 @@ def fft_pool_kv(app_id: str | None = None) -> ModalKeyValueStore:
 VOLUME_RETRY_DELAYS_S = (0.5, 1.0, 2.0, 4.0)
 
 
-async def _retry_rate_limited(call: Callable[[], Awaitable[object]]) -> object:
+async def retry_rate_limited[T](call: Callable[[], Awaitable[T]]) -> T:
     for delay in (*VOLUME_RETRY_DELAYS_S, None):
         try:
             return await call()
@@ -252,6 +253,7 @@ async def _retry_rate_limited(call: Callable[[], Awaitable[object]]) -> object:
             if delay is None:
                 raise
             await asyncio.sleep(delay * (1 + random.random()))
+    raise AssertionError("unreachable")
 
 
 class ModalVolumeStore:
@@ -271,7 +273,7 @@ class ModalVolumeStore:
             return None
 
     async def get(self, key: str) -> object | None:
-        return await _retry_rate_limited(lambda: asyncio.to_thread(self.read, key))
+        return await retry_rate_limited(lambda: asyncio.to_thread(self.read, key))
 
     async def put(self, key: str, value: object) -> None:
         await self.put_many({key: value})
@@ -305,7 +307,7 @@ class ModalVolumeStore:
 
     async def list_keys(self, prefix: str) -> tuple[str, ...]:
         try:
-            entries = await _retry_rate_limited(
+            entries = await retry_rate_limited(
                 lambda: self.volume.listdir.aio(f"/{self.folder}")
             )
         except (FileNotFoundError, modal.exception.NotFoundError):

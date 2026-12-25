@@ -12,11 +12,11 @@ import shutil
 from typing import Any
 
 import modal
-from stitch.publish import publish_version as stitch_publish_version
-from stitch.types import VersionRef
 
 from spindle.inference.fft_bulletin import FFTSnapshotBulletin, FFTSnapshotStore
 from spindle.providers.modal.scoped_pool import publication_pool
+from spindle.weight_sync.publish import publish_version
+from spindle.weight_sync.types import VersionRef
 
 
 def bulletin_board(bulletin_root: str, bulletin_volume: str) -> FFTSnapshotBulletin:
@@ -36,7 +36,7 @@ def publish_staged(
     staging = board.staging_dir(ref)
     board.prepare(ref, staging, metadata=metadata)
     pool = publication_pool(os.environ["SPINDLE_DEFINITION_ID"], ref.run_id)  # ty: ignore[invalid-argument-type]
-    stitch_publish_version(
+    publish_version(
         FFTSnapshotStore(board, ref.run_id),  # ty: ignore[invalid-argument-type]
         pool,
         str(staging),

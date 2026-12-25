@@ -10,8 +10,6 @@ from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
 import httpx
-from stitch.publish import constrain_request
-from stitch.types import VersionRef
 
 if TYPE_CHECKING:
     from .native_router import NativeRouter as Router
@@ -19,6 +17,12 @@ if TYPE_CHECKING:
 from spindle.errors import RequestRejected, without_image_data
 from spindle.inference.affinity import apply_affinity
 from spindle.inference.capture import capture_errors, extract_capture
+from spindle.inference.version_headers import (
+    ACCEPT_VERSION_HEADERS_HEADER,
+    ADAPTER_MISSING_HEADER,
+    WEIGHT_VERSION_END_HEADER,
+    WEIGHT_VERSION_START_HEADER,
+)
 from spindle.telemetry.sample_stats import SampleAttempt, event_sink, timing_metadata
 from spindle.telemetry.http_trace import HTTPTrace
 from spindle.stability import (
@@ -30,6 +34,8 @@ from spindle.stability import (
 )
 from spindle.stability.config import sampling_filter_state
 from spindle.stability.store import gather_or_cancel
+from spindle.weight_sync.publish import constrain_request
+from spindle.weight_sync.types import VersionRef
 
 RETRY_INITIAL_DELAY_SECONDS = 1.0
 RETRY_MAX_DELAY_SECONDS = 5.0
@@ -50,9 +56,6 @@ REMOVED_REPLAY_FLAGS = (
     "return_sampling_mask",
     "return_sampling_probabilities",
 )
-WEIGHT_VERSION_START_HEADER = "x-spindle-weight-version-start"
-WEIGHT_VERSION_END_HEADER = "x-spindle-weight-version-end"
-ACCEPT_VERSION_HEADERS_HEADER = "x-spindle-accept-version-headers"
 
 
 def keepalive_transport(**kwargs: Any) -> httpx.AsyncHTTPTransport:
@@ -80,6 +83,7 @@ async def sample_task(
     api_key: str | None = None,
     headers: dict[str, str] | None = None,
     on_wait: Callable[[], Awaitable[None]] | None = None,
+    on_missing_adapter: Callable[[str], Awaitable[None]] | None = None,
     stats: dict[str, Any] | None = None,
     session_id: str | None = None,
     on_event: Callable[[dict], None] | None = None,
@@ -199,6 +203,7 @@ async def sample_task(
             retry_timeout=retry_timeout,
             gateway=gateway,
             on_wait=on_wait,
+            on_missing_adapter=on_missing_adapter,
             stats=sequence_stats[index],
             on_event=emit,
             trace_attrs=trace_attrs,
@@ -295,6 +300,7 @@ async def _sample_one(
     retry_timeout: float,
     gateway: str | GatewayResolver,
     on_wait: Callable[[], Awaitable[None]] | None = None,
+    on_missing_adapter: Callable[[str], Awaitable[None]] | None = None,
     stats: dict[str, Any] | None = None,
     on_event: Callable[[dict], None] = lambda event: None,
     trace_attrs: dict | None = None,
@@ -347,8 +353,10 @@ async def _sample_one(
     rejected: set[str] = set()
     waiting_logged = False
     physical_attempt = 0
+    staged = False
     while True:
         cause: httpx.TransportError | None = None
+        adapter_missing = False
         resolved = (
             (gateway.rstrip("/"),) if isinstance(gateway, str) else await gateway()
         )
@@ -387,7 +395,6 @@ async def _sample_one(
         if model_id is not None:
             constrain_request(
                 body,
-                headers,
                 latest=int(version) if latest else None,  # ty: ignore[invalid-argument-type]
                 exact=None if latest else int(version),  # ty: ignore[invalid-argument-type]
             )
@@ -500,6 +507,7 @@ async def _sample_one(
                     return result
             else:
                 reason = f"HTTP {response.status_code}: {response.text[:500]}"
+                adapter_missing = ADAPTER_MISSING_HEADER in response.headers
                 if response.status_code >= 500:
                     if not isinstance(gateway, str):
                         rejected.add(gateway_url)
@@ -520,6 +528,12 @@ async def _sample_one(
             raise RuntimeError(
                 f"rollout {state} after {retry_timeout:g}s: {reason}"
             ) from cause
+        if adapter_missing and on_missing_adapter is not None:
+            identity = VersionRef(model_id, int(version)).identity  # ty: ignore[invalid-argument-type]
+            await _wait_for(on_missing_adapter(identity), stats)
+            if not staged:
+                staged = True
+                continue
         if on_wait is not None:
             await on_wait()
         await _backoff(stats, min(remaining, delay * random.uniform(0.8, 1.2)))
@@ -542,6 +556,7 @@ async def openai_task(
     timeout: float = 3000.0,
     retry_timeout: float = OPENAI_RETRY_TIMEOUT_SECONDS,
     on_wait: Callable[[], Awaitable[None]] | None = None,
+    on_missing_adapter: Callable[[str], Awaitable[None]] | None = None,
     stats: dict[str, Any] | None = None,
 ) -> AsyncIterator[dict[str, Any] | bytes]:
     """Forward one OpenAI-compatible request. Yields the status, then the body."""
@@ -572,7 +587,6 @@ async def openai_task(
         body["weight_run_id"] = model_id
         constrain_request(
             body,
-            headers,
             latest=version if latest else None,
             exact=None if latest else version,
         )
@@ -580,7 +594,9 @@ async def openai_task(
     deadline = loop.time() + retry_timeout
     delay = RETRY_INITIAL_DELAY_SECONDS
     started = False
+    staged = False
     while True:
+        adapter_missing = False
         try:
             if budget is not None:
                 prompt = body["prompt"]
@@ -613,6 +629,7 @@ async def openai_task(
                 }
                 if response.status_code in OPENAI_RETRY_STATUSES:
                     content = await response.aread()
+                    adapter_missing = ADAPTER_MISSING_HEADER in response.headers
                     raise _Retry(f"HTTP {response.status_code}: {content[:500]!r}")
                 if response.is_error or not stream:
                     content = await response.aread()
@@ -641,6 +658,12 @@ async def openai_task(
             raise RuntimeError(
                 f"rollout unavailable after {retry_timeout:g}s: {reason}"
             )
+        if adapter_missing and on_missing_adapter is not None:
+            identity = VersionRef(model_id, int(task["publish_version"])).identity
+            await _wait_for(on_missing_adapter(identity), stats)
+            if not staged:
+                staged = True
+                continue
         if on_wait is not None:
             await on_wait()
         await _backoff(stats, min(remaining, delay * random.uniform(0.8, 1.2)))
@@ -718,6 +741,14 @@ def _record_usage(stats: dict[str, Any] | None, usage: Any) -> None:
         cached_prompt_tokens=int(details.get("cached_tokens") or 0),
         generated_tokens=int(usage.get("completion_tokens") or 0),
     )
+
+
+async def _wait_for(work: Awaitable[None], stats: dict[str, Any] | None) -> None:
+    started = asyncio.get_running_loop().time()
+    await work
+    if stats is not None:
+        elapsed = asyncio.get_running_loop().time() - started
+        stats["wait_s"] = stats.get("wait_s", 0.0) + elapsed
 
 
 async def _backoff(stats: dict[str, Any] | None, seconds: float) -> None:

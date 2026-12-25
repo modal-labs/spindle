@@ -4,8 +4,6 @@ from pathlib import Path
 import numpy as np
 import pytest
 from safetensors.numpy import save_file
-from stitch.publish import claim_run, publish_version
-from stitch.types import VersionRef
 
 from spindle.inference.fft_bulletin import (
     FFTSnapshotBulletin,
@@ -13,6 +11,8 @@ from spindle.inference.fft_bulletin import (
     FFTSnapshotStore,
     PinnedFFTSnapshotStore,
 )
+from spindle.weight_sync.publish import publish_version
+from spindle.weight_sync.types import VersionRef
 
 
 def exported(tmp_path, version: int):
@@ -110,7 +110,7 @@ def test_full_snapshot_store_publishes_through_stitch(tmp_path) -> None:
         commit=lambda: commits.append(True),
     )
     store = FFTSnapshotStore(board, "run-a")
-    claim_run(store, None, "run-a")
+    store.claim(VersionRef("run-a", 0))
     ref = VersionRef("run-a", 1)
     source = exported(tmp_path, 1)
     staging = board.staging_dir(ref)

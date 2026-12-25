@@ -117,20 +117,14 @@ def pool_config(definition_id):
     return None if row is None else DeploymentConfig.from_registry(row)
 
 
-def provision_pool(deployment, pool, platform, *, frontend_app_id=None):
+def provision_pool(deployment, pool, platform):
     # Inference apps from earlier releases reject fields they do not know.
     config_json = deployment.model_dump_json(
-        exclude={"trainer_refresh", "sampler_handles_affinity"}
+        exclude={"trainer_refresh", "sampler_handles_affinity", "stitch_lora_pool"}
     )
     provision = modal.Function.from_name(
         deployment.inference_app_name,
         "provision",
         environment_name=platform["modal"]["environment"],
     )
-    if frontend_app_id is not None:
-        return provision.remote(
-            config_json,
-            pool.as_dict(),
-            frontend_app_id=frontend_app_id,
-        )
     return provision.remote(config_json, pool.as_dict())

@@ -3,9 +3,10 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from stitch.engines.sglang import SGLangEngine
-from stitch.service import serve
-from stitch.types import VersionRef
+
+from spindle.weight_sync.sglang import SGLangEngine
+from spindle.weight_sync.service import serve
+from spindle.weight_sync.types import VersionRef
 
 from .affinity import apply_affinity, read_rank_count
 from .fft_bulletin import (
@@ -76,7 +77,7 @@ def main() -> None:
         host=args.host,
         port=args.port,
         # SGLang's max_running_requests and max_queued_requests admit requests.
-        proxy_max_connections=None,  # ty: ignore[invalid-argument-type]
+        proxy_max_connections=None,
     )
 
 

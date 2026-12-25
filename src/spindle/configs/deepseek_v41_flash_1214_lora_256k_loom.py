@@ -11,7 +11,7 @@ class Config(BaseConfig):
     }
 
     backend = "loom"
-    trainer_image = "loom-v0.3.0"
+    trainer_image = "loom-v0.3.4"
     trainer_gpu = "B300"
     trainer_gpus_per_node = 8
     loom_cfg = LoomConfig(

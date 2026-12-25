@@ -26,6 +26,8 @@ from spindle.providers.local import InMemoryKeyValueStore
 from spindle.providers.modal import deployment_configs
 from spindle.providers.modal.deployment_configs import (
     FRONTEND_SETTINGS_ENV,
+    WORKER_CONFIG_ENV,
+    WORKER_ROLE_ENV,
     deployed_configs,
 )
 from spindle.providers.modal.fft_pool import FFTPoolSpec
@@ -49,7 +51,6 @@ def deployed(monkeypatch):
         images=[],
         weights=[],
         rollout_builds=[],
-        frontend_lookups=[],
     )
 
     class FakeApp:
@@ -111,17 +112,24 @@ def deployed(monkeypatch):
     )
     monkeypatch.setattr(cli.modal, "enable_output", lambda: nullcontext())
 
-    def lookup_frontend_app_id(frontend, environment):
-        state.frontend_lookups.append((frontend, environment))
-        return f"ap-{frontend}" if state.platform is not None else None
+    monkeypatch.setattr(
+        cli,
+        "frontend_app_id",
+        lambda frontend, environment: (
+            f"ap-{frontend}" if state.platform is not None else None
+        ),
+    )
 
-    monkeypatch.setattr(cli, "frontend_app_id", lookup_frontend_app_id)
-
-    def build_rollout(row, pool, platform, *, frontend_app_id=None):
-        state.rollout_builds.append((pool.app_name, frontend_app_id))
+    def build_rollout(row, pool, platform):
+        state.rollout_builds.append(pool.app_name)
         return FakeApp(pool.app_name, "pool"), None
 
     monkeypatch.setattr(cli, "build_rollout_app", build_rollout)
+    monkeypatch.setattr(
+        cli,
+        "deploy_lora_pool",
+        lambda pool, row, platform, **k: build_rollout(row, pool, platform)[0].deploy(),
+    )
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(
         cli,
@@ -287,6 +295,37 @@ def test_frontend_deploys_while_the_sampler_image_builds(monkeypatch, deployed):
     assert deployed.images == ["spindle"]
 
 
+def test_gb200_trainer_deploys_with_runc_in_its_own_process(
+    monkeypatch: pytest.MonkeyPatch, deployed: SimpleNamespace
+) -> None:
+    recipe = load(config_path("gpt-oss-20b-lora-32k-loom"))
+    recipe.trainer_gpu = "GB200"
+    recipe.trainer_gpus_per_node = 4
+    recipe.trainer_nodes = 2
+    recipe.trainer_image = ""
+    recipe.loom_cfg = {"cp": 8, "ep": 8}
+    config = DeploymentConfig.create(recipe)
+    deploy_frontend = subprocess.run
+    trainer_envs: list[dict[str, str]] = []
+
+    def run(command: list[str], *, env: dict[str, str], check: bool) -> None:
+        if command[-1] == "spindle.providers.modal.deployment_worker_app":
+            trainer_envs.append(env)
+        else:
+            assert "MODAL_FUNCTION_RUNTIME" not in env
+            deploy_frontend(command, env=env, check=check)
+
+    monkeypatch.delenv("MODAL_FUNCTION_RUNTIME", raising=False)
+    monkeypatch.setattr(subprocess, "run", run)
+    cli.deploy([config])
+    assert deployed.calls == ["inference", "frontend"]
+    (env,) = trainer_envs
+    assert env["MODAL_FUNCTION_RUNTIME"] == "runc"
+    assert env[WORKER_ROLE_ENV] == "trainer"
+    built = DeploymentConfig.from_registry(json.loads(env[WORKER_CONFIG_ENV]))
+    assert built.trainer_settings == config.trainer_settings
+
+
 def test_deploy_starts_weight_downloads_on_the_new_frontend(deployed, capsys):
     cli.deploy([deployment()])
     assert deployed.weights == [(deployment().definition_id, True)]
@@ -354,7 +393,23 @@ def test_unregistered_multi_rank_sampler_refreshes_with_its_base_pool(deployed, 
     deployed.calls.clear()
     cli.deploy([row])
     assert deployed.calls == ["inference", "pool", "frontend"]
-    assert [name for name, _ in deployed.rollout_builds] == [base.app_name]
+    assert deployed.rollout_builds == [base.app_name]
+    deployed.calls.clear()
+    cli.deploy([row])
+    assert deployed.calls == ["frontend"]
+
+
+@pytest.mark.parametrize("stitch", [False, True])
+def test_unregistered_lora_sampler_gets_an_app_that_builds_stitch_pools(
+    deployed: SimpleNamespace, stitch: bool
+) -> None:
+    row = deployment()
+    pool = LoraPoolSpec(row.name, stitch=stitch)
+    # An older inference app, and maybe its pool, outlived the frontend's registry.
+    deployed.apps |= {row.trainer_app_name, row.inference_app_name, pool.app_name}
+    cli.deploy([row])
+    assert deployed.calls == ["inference", *(["pool"] if stitch else []), "frontend"]
+    assert deployed.rollout_builds == ([pool.app_name] if stitch else [])
     deployed.calls.clear()
     cli.deploy([row])
     assert deployed.calls == ["frontend"]
@@ -419,13 +474,42 @@ def test_inference_changes_refresh_existing_pools_and_retry_before_frontend(
     deployed.fail = None
     deployed.calls.clear()
     deployed.rollout_builds.clear()
-    deployed.frontend_lookups.clear()
     cli.deploy([changed])
     assert deployed.calls == ["inference", "pool", "frontend"]
-    assert deployed.frontend_lookups == [
-        (row.recipe.platform["frontend"], row.recipe.platform["modal"]["environment"])
-    ]
-    assert deployed.rollout_builds == [(pool.app_name, "ap-spindle")]
+    assert deployed.rollout_builds == [pool.app_name]
+
+
+def test_upgrade_moves_only_listed_configs_to_stitch_pools(deployed):
+    row = deployment()
+    other = DeploymentConfig.create(load(config_path("qwen3-8b-lora-32k")))
+    cli.deploy([row, other])
+    # Releases before Stitch 0.1 saved no flag, and their pools have other names.
+    for saved in deployed.configs:
+        del saved["stitch_lora_pool"]
+    legacy = LoraPoolSpec(row.name, stitch=False)
+    deployed.apps.add(legacy.app_name)
+    deployed.pools = [legacy.as_dict()]
+    deployed.calls.clear()
+    cli.deploy([row])
+    # The frontend stops the old pool once it is idle.
+    assert deployed.calls == ["inference", "frontend"]
+    assert deployed.rollout_builds == []
+    pools = {
+        config.name: LoraPoolSpec.of(config, "spindle").app_name
+        for config in map(DeploymentConfig.from_registry, deployed.configs)
+    }
+    assert pools == {
+        row.name: "stitch-spindle-lora-qwen35-9b-lora-16k",
+        other.name: "spindle-lora-qwen3-8b-lora-32k",
+    }
+
+
+def test_names_too_long_for_a_sampler_app_fail_before_deploying(deployed):
+    recipe = deepcopy(deployment().recipe)
+    recipe.name = "a" * 44
+    with pytest.raises(ValueError, match=r"stitch-spindle-lora-a+' would exceed 63"):
+        cli.deploy([DeploymentConfig.create(recipe)])
+    assert deployed.calls == []
 
 
 @pytest.mark.parametrize(
@@ -444,9 +528,8 @@ def test_retry_discovers_completed_apps_without_pending_configs(
     deployed.calls.clear()
     deployed.fail = None
     cli.deploy([row])
-    assert deployed.calls == (
-        ["inference", "frontend"] if failure == "inference" else ["frontend"]
-    )
+    # No registry row says which release built an inference app that is already there.
+    assert deployed.calls == ["inference", "frontend"]
 
 
 def test_refresh_redeploys_only_that_trainer(deployed):
@@ -885,6 +968,8 @@ def test_stop_stops_the_frontend_then_pool_creators_then_pools(
         monkeypatch.setenv("CLICOLOR_FORCE", "1")
         monkeypatch.setenv("TERM", "screen-256color")
     listed = [
+        ("stitch-my-spindle-lora-qwen35-9b-lora-16k", "deployed"),
+        ("stitch-spindle-lora-qwen35-9b-lora-16k", "deployed"),
         ("my-spindle-lora-qwen35-9b-lora-16k", "deployed"),
         ("my-spindle-trainer-qwen35-9b-lora-16k", "deployed"),
         ("my-spindle-trainer-qwen3-8b-lora-32k", "stopped"),
@@ -925,13 +1010,20 @@ def test_stop_stops_the_frontend_then_pool_creators_then_pools(
         return subprocess.CompletedProcess(command, 0, "", "")
 
     deleted = []
+    stopped_runs = []
     monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(
+        cli,
+        "stop_run",
+        lambda run_id, environment: stopped_runs.append((run_id, environment)),
+    )
     monkeypatch.setattr(cli, "frontend_app_id", lambda frontend, env: f"ap-{frontend}")
     monkeypatch.setattr(
         cli, "delete_registry", lambda app_id, env: deleted.append((app_id, env))
     )
     cli.main(["stop", "--app", "my-spindle", "--env", "dev"])
     assert deleted == [("ap-my-spindle", "dev")]
+    assert stopped_runs == [("my-spindle-lora-qwen35-9b-lora-16k", "dev")]
     assert [command[3] for command in calls[1:]] == [
         "my-spindle",
         "my-spindle-inference-qwen35-9b-lora-16k",
@@ -943,7 +1035,7 @@ def test_stop_stops_the_frontend_then_pool_creators_then_pools(
         ["app", "list", "--json", "--env", "dev"],
         ["app", "stop", "-y", "my-spindle", "--env", "dev"],
     ]
-    assert capsys.readouterr().out.count("Stopped ") == 5
+    assert capsys.readouterr().out.count("Stopped ") == 6
     calls.clear()
     listed[:] = [("my-spindle", "stopped")]
     cli.main(["stop", "--app", "my-spindle"])
@@ -1060,13 +1152,20 @@ def test_billed_app_costs_sums_every_app_the_deployment_created() -> None:
             hour=later + timedelta(hours=1),
         ),
         report_item("dd-lora-qwen", "0.50"),  # An idle pool with no usage rows.
+        report_item("stitch-dd-lora-qwen", "0.25"),
+        report_item("stitch-dd-dev-lora-qwen", "4.00"),
         report_item("dd", "0.10"),
         report_item("dd-dev-trainer-qwen", "4.00"),  # Another deployment's app.
         report_item("unrelated-app", "4.00"),
     ]
 
     assert cli.billed_app_costs(report, "main", {"dd"}) == (
-        {"dd-trainer-qwen": 2.0, "dd-lora-qwen": 0.5, "dd": 0.1},
+        {
+            "dd-trainer-qwen": 2.0,
+            "dd-lora-qwen": 0.5,
+            "stitch-dd-lora-qwen": 0.25,
+            "dd": 0.1,
+        },
         later + timedelta(hours=1),
     )
 

@@ -24,8 +24,10 @@ from pathlib import Path
 import httpx
 import modal
 from rich.console import Console
+from stitch import stop_run
 
 from spindle import deploy_wizard
+from spindle.config_validation import runs_on_gb200
 from spindle.configuration import BaseConfig
 from spindle.deployments import (
     DeploymentConfig,
@@ -42,6 +44,9 @@ from spindle.providers.modal.deployment_apps import (
 from spindle.control_plane.deployments import FRONTEND_FIELDS, FrontendSettings
 from spindle.providers.modal.deployment_configs import (
     FRONTEND_SETTINGS_ENV,
+    PLATFORM_ENV,
+    WORKER_CONFIG_ENV,
+    WORKER_ROLE_ENV,
     delete_registry,
     deployed_configs,
     deployed_platform,
@@ -52,6 +57,7 @@ from spindle.providers.modal.deployment_configs import (
 )
 from spindle.providers.modal.fft_pool import FFTPoolSpec
 from spindle.providers.modal.lora_pool import LoraPoolSpec
+from spindle.providers.modal.lora_pool import deploy_pool as deploy_lora_pool
 from spindle.usage import attribute_cost, row_from, usage_window
 from spindle.version import __version__, deployment_tag, source_commit
 
@@ -108,8 +114,11 @@ def apps_to_publish(configs, current_configs, environment, trainers, inference):
             trainers.add(deployment.name)
         if (
             app_is_missing(deployment.inference_app_name, environment)
-            # Without a registry row, a multi-rank sampler may predate affinity.
-            or (current is None and deployment.sampler_handles_affinity)
+            # Without a registry row, the app may predate sampler affinity or Stitch pools.
+            or (
+                current is None
+                and (deployment.sampler_handles_affinity or deployment.stitch_lora_pool)
+            )
             or (
                 current is not None
                 and deployment.inference_identity() != current.inference_identity()
@@ -134,6 +143,8 @@ def deploy(configs, *, refresh_trainers=(), refresh_inference=(), run_steps=None
     if unknown:
         raise ValueError(f"unknown configs to refresh: {sorted(unknown)}")
     validate_frontend([deployment.recipe for deployment in configs])
+    for deployment in configs:
+        deployment.check_app_names()
     for deployment in configs:
         if deployment.inference_settings.get("enable_metrics") is False:
             print(
@@ -199,6 +210,29 @@ def deploy(configs, *, refresh_trainers=(), refresh_inference=(), run_steps=None
     pools = deployed_pools(platform["frontend"], environment) if inference else []
 
     def deploy_trainer(deployment):
+        if runs_on_gb200(deployment.recipe.trainer_gpu):
+            command = [
+                sys.executable,
+                "-m",
+                "modal",
+                "deploy",
+                "--tag",
+                deployment_tag(),
+            ]
+            if environment:
+                command += ["--env", environment]
+            command += ["-m", "spindle.providers.modal.deployment_worker_app"]
+            env = {
+                **os.environ,
+                PLATFORM_ENV: json.dumps(platform),
+                WORKER_CONFIG_ENV: deployment.model_dump_json(),
+                WORKER_ROLE_ENV: "trainer",
+                "MODAL_FUNCTION_RUNTIME": "runc",
+            }
+            env.pop(FRONTEND_SETTINGS_ENV, None)
+            captured = {"capture_output": True, "text": True} if run_steps else {}
+            subprocess.run(command, env=env, check=True, **captured)
+            return
         build_trainer_app(deployment, platform)[0].deploy(
             environment_name=environment, tag=deployment_tag()
         )
@@ -207,10 +241,15 @@ def deploy(configs, *, refresh_trainers=(), refresh_inference=(), run_steps=None
         build_inference_app(deployment, platform)[0].deploy(
             environment_name=environment, tag=deployment_tag()
         )
+        if deployment.parameterization == "lora":
+            pool = LoraPoolSpec.of(deployment, platform["frontend"])
+            if not app_is_missing(pool.app_name, environment):
+                deploy_lora_pool(
+                    pool, deployment, platform, capture_output=bool(run_steps)
+                )
+            return
         known = [
-            LoraPoolSpec.from_dict(record)
-            if deployment.parameterization == "lora"
-            else FFTPoolSpec.from_dict(record)
+            FFTPoolSpec.from_dict(record)
             for record in pools
             if record["definition_id"] == deployment.definition_id
         ]
@@ -225,10 +264,9 @@ def deploy(configs, *, refresh_trainers=(), refresh_inference=(), run_steps=None
             if pool.frontend == platform["frontend"] and not app_is_missing(
                 pool.app_name, environment
             ):
-                app_id = frontend_app_id(platform["frontend"], environment)
-                build_rollout_app(deployment, pool, platform, frontend_app_id=app_id)[
-                    0
-                ].deploy(environment_name=environment, tag=deployment_tag())
+                build_rollout_app(deployment, pool, platform)[0].deploy(
+                    environment_name=environment, tag=deployment_tag()
+                )
 
     def register():
         # An older frontend serves recipes without a registry; carry them over.
@@ -312,9 +350,16 @@ def deploy(configs, *, refresh_trainers=(), refresh_inference=(), run_steps=None
             )
 
 
-# Stop order: the frontend and inference apps create pools, so they go before
-# the pools; trainers only use them.
-APP_ROLES = ("inference", "fft", "lora", "trainer")
+def app_prefixes(frontend: str) -> list[str]:
+    # Stop order: the frontend and inference apps create pools, so they go before
+    # the pools; trainers only use them.
+    return [
+        f"{frontend}-inference-",
+        f"{frontend}-fft-",
+        f"{frontend}-lora-",
+        f"stitch-{frontend}-lora-",
+        f"{frontend}-trainer-",
+    ]
 
 
 def deployment_apps(frontend, environment):
@@ -330,7 +375,7 @@ def deployment_apps(frontend, environment):
             command, check=True, capture_output=True, text=True, env=environment_vars
         ).stdout
     )
-    prefixes = [f"{frontend}-{role}-" for role in APP_ROLES]
+    prefixes = app_prefixes(frontend)
 
     def rank(name):
         if name == frontend:
@@ -360,6 +405,11 @@ def stop(frontend, environment):
     if not names:
         print(f"No running apps for {frontend}.")
     for name in names:
+        if name.startswith(f"stitch-{frontend}-lora-"):
+            # Also clears the run state, so a later deploy starts without its adapters.
+            stop_run(name.removeprefix("stitch-"), environment=environment)
+            print(f"Stopped {name}")
+            continue
         command = [sys.executable, "-m", "modal", "app", "stop", "-y", name]
         if environment:
             command += ["--env", environment]
@@ -638,9 +688,8 @@ def billed_app_costs(
     for item in report:
         name = item.description
         created = any(
-            name == frontend or name.startswith(f"{frontend}-{role}-")
+            name == frontend or name.startswith(tuple(app_prefixes(frontend)))
             for frontend in frontends
-            for role in APP_ROLES
         )
         if created and item.environment_name == environment:
             costs[name] += float(item.cost)

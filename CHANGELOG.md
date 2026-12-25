@@ -11,25 +11,39 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 - Add `qwen38-27b-vision-lora-16k`, the same image support on Qwen3.8-27B.
 - Add `qwen4-35b-a3b-vision-lora-16k`, the same image support on Qwen4-35B-A3B.
 - `ergo-lora-256k`: experimental Amazon Ergo LoRA with 256K context on B300. Adapters train attention and the shared expert, and routed experts stay frozen. The BF16 trainer runs on four 8xB300 nodes, and each sampler replica runs on 8xB300 with routed experts quantized to MXFP8 at load. The recipe allows sampling mask and probability capture for [score centering](docs/sampler-replay.md).
+- Model weights can come from a read-only volume, including one in another Modal environment. Set `platform.storage.assets_read_only` to `True`, and `platform.storage.assets_environment` if the volume is in another environment. Spindle then checks that every weight file is present instead of downloading them. A volume in another environment must be read-only.
+- Experimental: Loom recipes can train on several GB200 hosts that share one NVLink fabric, up to 18. Set `trainer_gpu` to `GB200`, `trainer_gpus_per_node` to 4, `trainer_nodes` to the host count and `trainer_image` to `loom-v0.3.4-arm64`. `cp`, `ep` and `fsdp` count GPUs across all hosts. See [Train on several GB200 hosts](docs/loom.md#train-on-several-gb200-hosts).
 
 ### Changed
 
 - Rollout workers now save stability data after checking the sampled weight version. Rejected attempts no longer overwrite a sequence's replay data.
+- LoRA sampler pools now run on Stitch 0.1. The pool's app is named `stitch-<frontend>-lora-<recipe>`, for example in `modal app logs`. Replicas copy each published adapter to local disk before it is sampled, and keep the newest three versions of each model that is still training; an older version is copied again when you sample it. The first deploy moves the recipes you list, and the frontend stops each old pool once it is idle. Other recipes keep their existing pools. The first replica after an upgrade compiles its kernels again.
+- LoRA sampler replicas mount Volumes read-only. If a recipe writes SGLang profiles to a Volume, set `SGLANG_TORCH_PROFILER_DIR` to a local directory and [copy the traces out](docs/profiling.md#profile-the-sampler). `spindle deploy` now rejects LoRA recipes that set `inference_rdma` or more than one SGLang tokenizer worker. It also rejects an `SGLANG_PLUGINS` value in `inference_env` that leaves out `spindle`, because SGLang would then serve the base model without your adapters.
+- `spindle deploy` rejects a recipe name that would make an app name longer than 63 characters before it deploys anything. With the default frontend name, a LoRA recipe name can have 43 characters.
+- LoRA samplers now queue at least 16 requests, because each new replica warms up with 16 at once. A lower `sglang_cfg.max_queued_requests` is raised to 16, and the pool's deploy logs a warning.
 - SGLang now chooses a data-parallel rank for independent samples. Grouped samples and conversation turns with a shared prefix keep their rank affinity within each sampler replica. The first deploy refreshes multi-rank samplers for the recipes you list. Other recipes keep serving with their existing samplers.
 - With SGLang attention data parallelism (`attn_dp_size`, or `dp_size` with `enable_dp_attention`), `sglang_cfg.max_running_requests` now defaults to 32 per attention rank, because SGLang divides it among the ranks. Before, it was 32 for the whole replica. An explicit limit must allow at least one request per rank. The default autoscaling target counts only whole slots per rank. Spindle now rejects multi-rank data parallelism for LoRA at deploy time because SGLang cannot load adapter versions on demand in that mode. Scale out with `inference_max_replicas` instead.
 - The OpenAI-compatible chat API takes images only as base64 data URLs, and only on configs that accept image inputs. Image links, file paths, video parts and audio parts now fail with a 400. Before, Qwen3.5 samplers fetched the link or opened the path.
-- The opt-in [Loom recipes](docs/loom.md) now use `loom-v0.3.0`. Custom recipes pinned to `loom-v0.2.0` should switch to the new trainer image. The Tinker client API is unchanged.
+- The [Loom recipes](docs/loom.md) now use Loom 0.3.4. In custom Loom recipes, set `trainer_image = "loom-v0.3.4"`. The Tinker client API is unchanged.
+- New Loom adapters that train routed experts now start with all per-expert factors at zero. The same seed gives different results than before. Existing checkpoints still load.
 - Each Loom recipe now lists its parallelism and microbatch size in a typed `LoomConfig`. In custom recipes, remove `dp` and set `cp`, `ep` and `fsdp` only when greater than 1. Each GPU processes whole documents independently by default. To keep splitting documents across GPUs, set `cp` to the GPU count. Set `ep` explicitly to keep sharding experts.
 - For [custom Qwen3.5 text checkpoints](docs/deployment-configs.md#text-only-qwen35-checkpoints), remove `loom_cfg.preset` and keep the full commit SHA in `weights_revision`.
-- On B300, Loom now uses W4A4 kernels for GPT-OSS routed experts. This changes training numerics. Sampler settings are unchanged.
+- On B300, Loom now uses MXFP4 weights and MXFP8 activations (W4A8) for GPT-OSS and DeepSeek V4.1 Flash routed experts. This changes training numerics. Sampler settings are unchanged.
 - Loom skips optimizer updates for adapters with no active targets. A fully masked batch leaves the weights, Adam moments and step counter unchanged.
 - Loom training checkpoints now save Adam state for each adapter parameter. Load weights from `hf_peft_lora_v1` checkpoints with `create_training_client_from_state` to start with a fresh optimizer. The earlier `loom.native.v1` format is no longer supported.
+- Loom now writes sampler weights directly from shared memory to one `adapter_model.safetensors` file. The trainer logs how long each publish step takes.
 
 ### Fixed
 
+- A LoRA client following the latest weights now sees a completed save even if the trainer could not notify the sampler pool.
+- Sampling retries the requested LoRA version if a storage refresh interrupts a reload after eviction. Streaming requests retry only before the first token.
 - A sampling request the sampler cannot serve, such as a prompt over the context length or an image it cannot decode, now fails once with category `user`. Before, it ran three times and failed after about 10 seconds with category `server`.
 - On Miles LoRA recipes, a training request the trainer rejects before running it, such as a datum over the context length or with mismatched target lengths, no longer fails other clients' requests that were batched with it.
 - Training usage now counts image positions for an `ImageChunk` sent without `expected_tokens`.
+- Retrying a LoRA sampler export after a failed storage commit now commits again before reporting success. Before, the retry could skip the commit if a newer version had been written locally. The retry also fails if the stored files are missing or damaged.
+- Loom now flushes at least every 512 MiB per sampler export. If shared memory runs out on Linux, the export fails and the trainer stays up.
+- Requests for external weight download links now return HTTP 404 if a snapshot file is missing or truncated.
+- If a Loom sampler export process is killed, the trainer now starts a new one and retries the export. Before, every later export failed until the trainer restarted.
 - Loom now exports the correct sampler target names when an Inkling recipe uses a model alias.
 
 ## 0.2.0 - 2026-12-18
