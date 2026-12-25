@@ -22,8 +22,10 @@ import modal
 from spindle.control_plane.records import SamplerArtifactRecord
 from spindle.control_plane.service import path_component
 from spindle.errors import RecordNotFound, SequenceConflict
-from spindle.inference.bulletin import PEFT_FILES, SnapshotBulletin
+from spindle.inference.bulletin import PEFT_FILES, POINTER, SnapshotBulletin
 from spindle.weight_sync.types import VersionRef
+
+from .kv import retry_rate_limited
 
 BULLETIN_ROOT = "/bulletin"
 
@@ -100,6 +102,19 @@ class ModalSamplerStorage:
             await asyncio.to_thread(self.volume.reload)
             await asyncio.to_thread(_install, directory, artifact)
             await asyncio.to_thread(self.volume.commit)
+
+    async def published_version(self, model_id: str) -> int | None:
+        """The newest version the model's trainer committed, or None before the first."""
+
+        async def read() -> bytes:
+            chunks = self.volume.read_file.aio(f"{model_id}/{POINTER}")
+            return b"".join([chunk async for chunk in chunks])
+
+        try:
+            pointer = await retry_rate_limited(read)
+        except FileNotFoundError:
+            return None
+        return VersionRef.parse(pointer.decode().strip()).version
 
     async def external_weights_files(
         self, artifact: SamplerArtifactRecord

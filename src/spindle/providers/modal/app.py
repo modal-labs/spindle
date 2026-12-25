@@ -21,7 +21,11 @@ from spindle.control_plane import ControlPlane, create_control_plane_app
 from spindle.control_plane.usage import SessionUsageWriter
 from spindle.control_plane.deployments import DeploymentRoutes, RegistryUnavailable
 from spindle.control_plane.keys import model_key, placement_key, trainer_demand_key
-from spindle.control_plane.queues import RECENT_WINDOW_S, prune_queue_events
+from spindle.control_plane.queues import (
+    RECENT_WINDOW_S,
+    SharedSnapshot,
+    prune_queue_events,
+)
 from spindle.control_plane.records import ModelRecord
 from spindle.deployments import DeploymentConfig
 from spindle.errors import RequestRejected
@@ -116,12 +120,14 @@ SESSION_IDLE_TIMEOUT = SETTINGS.session_idle_timeout_s
 FFT_POOL_IDLE_TIMEOUT = LORA_POOL_IDLE_TIMEOUT = SETTINGS.pool_idle_timeout_s
 FFT_POOL_TOUCH_INTERVAL = 60.0
 LORA_POOL_CHECK_INTERVAL = 60.0
+PUBLISHED_VERSION_MAX_AGE = 1.0
 SWEEP_PERIOD = modal.Period(seconds=SETTINGS.sweep_interval_s)
 CHECKPOINT_READ_LOCK = asyncio.Lock()
 _pool_touches: dict[str, float] = {}
 _lora_pool_gateways: dict[str, tuple[float, str]] = {}
 _lora_pool_checks: dict[str, asyncio.Lock] = {}
 _adapter_publishes: dict[str, asyncio.Task[None]] = {}
+_published_versions: dict[str, SharedSnapshot[int | None]] = {}
 _weights_ready: set[str] = set()
 _route_dimensions: dict[str, tuple[int | None, int | None]] = {}
 _weights_starts: dict[str, asyncio.Lock] = {}
@@ -575,6 +581,33 @@ async def _publish_adapter(spec: LoraPoolSpec, identity: str) -> None:
         logging.getLogger(__name__).warning("could not stage %s: %s", identity, error)
 
 
+async def _follow_published_version(task: dict, definition: DeploymentConfig) -> dict:
+    """Have a `latest` sample ask for the newest version its trainer committed.
+
+    A replica that has not staged that version then reports it missing. It would
+    otherwise keep serving an old one if the trainer could not announce the new one.
+    """
+    if not (definition.stitch_lora_pool and task["model_id"] and task.get("latest")):
+        return task
+    model_id = str(task["model_id"])
+    published = _published_versions.setdefault(
+        model_id,
+        SharedSnapshot(
+            lambda _: sampler_storage.published_version(model_id),
+            time.monotonic,
+            PUBLISHED_VERSION_MAX_AGE,
+        ),
+    )
+    try:
+        _, version = await published.get()
+    except Exception:
+        logging.getLogger(__name__).exception("read the latest version of %s", model_id)
+        return task
+    if version is None:
+        return task
+    return {**task, "publish_version": max(int(task["publish_version"]), version)}
+
+
 async def _check_capture_owner(task: dict) -> None:
     # Concurrent submissions can both spawn before the frontend records the winning call.
     call_id = modal.current_function_call_id()
@@ -629,6 +662,7 @@ async def execute_sample(task: dict) -> dict:
                 with capture_errors():
                     await _check_capture_owner(task)
             pool = await _sampler_pool(task, stats)
+            task = await _follow_published_version(task, pool.definition)
             store = None
             layers = experts = None
             if plan:
@@ -674,6 +708,7 @@ async def execute_openai(task: dict):
     stats: dict = {}
     with sample_trace(task, stats):
         pool = await _sampler_pool(task, stats)
+        task = await _follow_published_version(task, pool.definition)
         if pool.stop_token_ids_only:
             raise ValueError("this model's sampler runs without a tokenizer")
         async for chunk in openai_task(

@@ -2,10 +2,12 @@ import asyncio
 import contextlib
 import importlib
 import json
+import shutil
 import subprocess
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -20,6 +22,8 @@ from spindle.control_plane.records import ModelRecord
 from spindle.configuration import BaseConfig
 from spindle.deployments import DeploymentConfig, config_path, load
 from spindle.errors import RecordNotFound, RequestRejected
+from spindle.inference.bulletin import SnapshotBulletin
+from spindle.inference.lora_server import create_app
 from spindle.providers import SamplingTaskStatus
 from spindle.providers.local import InMemoryKeyValueStore, InMemorySessionKeyValueStores
 from spindle.providers.modal.sampling import ModalSamplingTaskPlatform, call_key
@@ -30,6 +34,8 @@ from spindle.providers.modal.capacity import gpu_label, gpu_wait
 from spindle.providers.modal.engines import EngineInstanceRecord
 from spindle.providers.modal.fft_pool import FFTPoolSpec
 from spindle.providers.modal.lora_pool import LoraPoolSpec
+from spindle.providers.modal.sampler_storage import ModalSamplerStorage
+from spindle.weight_sync.types import VersionRef
 
 
 def definition_id(preset):
@@ -62,6 +68,7 @@ def reset_lora_pool_cache(monkeypatch):
     monkeypatch.setattr(modal_app, "_lora_pool_gateways", {})
     monkeypatch.setattr(modal_app, "_lora_pool_checks", {})
     monkeypatch.setattr(modal_app, "_adapter_publishes", {})
+    monkeypatch.setattr(modal_app, "_published_versions", {})
     monkeypatch.setattr(modal_app, "_weights_ready", set())
     monkeypatch.setattr(modal_app, "_route_dimensions", {})
     monkeypatch.setattr(modal_app, "_weights_starts", {})
@@ -1193,6 +1200,88 @@ def test_a_replaced_run_is_started_again_before_the_sample_retries(
     assert [call.args for call in ensure.await_args_list] == (
         [(spec.as_dict(),)] if ensures else []
     )
+
+
+@pytest.mark.parametrize("api", ["sample", "openai"])
+def test_a_latest_client_gets_the_new_version_when_the_trainer_could_not_announce_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, api: str
+) -> None:
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+    spec = LoraPoolSpec(LORA_DEFINITION)
+    registry = recorded_pools(spec)
+    committed, staged = tmp_path / "bulletin", tmp_path / "staged"
+    source = tmp_path / "source"
+    source.mkdir()
+    for name in ("adapter_model.safetensors", "adapter_config.json"):
+        (source / name).write_text("{}")
+
+    def commit(version: int) -> str:
+        ref = VersionRef("model-a", version)
+        SnapshotBulletin(committed).publish(ref, source)
+        return ref.identity
+
+    async def stage(run: dict, identity: str) -> None:
+        shutil.copytree(committed / identity, staged / identity)
+
+    async def read_file(path: str) -> AsyncIterator[bytes]:
+        yield (committed / path).read_bytes()
+
+    def sglang(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/load_lora_adapter":
+            return httpx.Response(200, json={"success": True})
+        served.append(json.loads(request.content)["lora_path"])
+        return httpx.Response(
+            200, json={"meta_info": {"output_token_logprobs": [[-0.1, 5]]}}
+        )
+
+    served: list[str] = []
+    replica = create_app(staged, transport=httpx.MockTransport(sglang))
+    pool = modal_app.SamplerPool(
+        asyncio.run(modal_app.module_for(LORA_DEFINITION)),
+        "http://replica",
+        False,
+        AsyncMock(),
+        on_missing_adapter=lambda identity: modal_app._stage_adapter(spec, identity),
+    )
+    volume = SimpleNamespace(read_file=SimpleNamespace(aio=read_file))
+    monkeypatch.setattr(modal_app, "shared_kv", lambda: RoutedTestStore(registry))
+    monkeypatch.setattr(modal_app, "sampler_storage", ModalSamplerStorage(volume))
+    monkeypatch.setattr(modal_app, "publish_snapshot_async", stage)
+    monkeypatch.setattr(modal_app, "_sampler_pool", AsyncMock(return_value=pool))
+    monkeypatch.setattr(modal_app, "proxy_auth_headers", dict)
+    task = {
+        **base_task(LORA_DEFINITION),
+        "model_id": "model-a",
+        "publish_version": 1,
+        "latest": True,
+        "request_id": "r",
+        "session_id": "s",
+        "base_model": "base",
+    }
+
+    async def run() -> None:
+        async with (
+            replica.router.lifespan_context(replica),
+            httpx.AsyncClient(transport=httpx.ASGITransport(replica)) as client,
+        ):
+            monkeypatch.setattr(modal_app, "_pool_http_client", lambda: client)
+            await stage({}, commit(1))
+            commit(2)  # The trainer saved it, but its call to the pool failed.
+            if api == "sample":
+                prompt = {"chunks": [{"type": "encoded_text", "tokens": [1]}]}
+                await modal_app.execute_sample.local(
+                    {**task, "payload": {"prompt": prompt}}
+                )
+            else:
+                body = {"model": "m", "prompt": [1], "max_tokens": 1}
+                payload = {"route": "completions", "body": body}
+                async for _ in modal_app.execute_openai.local(
+                    {**task, "payload": payload}
+                ):
+                    pass
+
+    asyncio.run(run())
+    assert served == ["model-a/weight_v000002"]
 
 
 def test_checkpoint_metadata_reader_reloads_existing_volume(

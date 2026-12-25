@@ -16,7 +16,7 @@ from spindle.weight_sync.types import VersionRef, decide_pointer_move
 
 PEFT_FILES = ("adapter_model.safetensors", "adapter_config.json")
 _MANIFEST = "snapshot.json"
-_POINTER = "latest"
+POINTER = "latest"
 
 
 class SnapshotNotFound(FileNotFoundError):
@@ -39,7 +39,7 @@ class SnapshotBulletin:
         self._lock = threading.RLock()
 
     def read_latest(self, run_id: str) -> VersionRef | None:
-        path = self._run_dir(run_id) / _POINTER
+        path = self._run_dir(run_id) / POINTER
         if not path.exists():
             return None
         text = path.read_text(encoding="utf-8").strip()
@@ -81,7 +81,7 @@ class SnapshotBulletin:
             decide_pointer_move(current, ref)
             run_dir = self._run_dir(ref.run_id)
             run_dir.mkdir(parents=True, exist_ok=True)
-            _atomic_write(run_dir / _POINTER, ref.identity)
+            _atomic_write(run_dir / POINTER, ref.identity)
             return True
 
     def publish(self, ref: VersionRef, source_dir: str | Path) -> bool:
