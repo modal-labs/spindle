@@ -209,7 +209,7 @@ def test_resolve_requires_shards_on_disk_to_match_the_manifest(tmp_path: Path) -
 
 
 @pytest.mark.parametrize("sync_bytes", [4, 10, 16])
-def test_publish_bytes_syncs_every_batch(
+def test_publish_files_bounds_unsynced_bytes_across_writers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sync_bytes: int
 ) -> None:
     synced = defaultdict[int, list[int]](lambda: [0])
@@ -218,36 +218,40 @@ def test_publish_bytes_syncs_every_batch(
         status = os.fstat(fd)
         synced[status.st_ino].append(status.st_size)
 
-    monkeypatch.setattr(bulletin, "WRITEBACK_BYTES", sync_bytes)
+    monkeypatch.setattr(bulletin, "WRITEBACK_BYTES", 2 * sync_bytes)
     monkeypatch.setattr(os, "fsync", fsync)
     board = SnapshotBulletin(tmp_path)
     ref = VersionRef("run-a", 1)
-    files = {"adapter_model.safetensors": b"payload-v1", "adapter_config.json": b"{}"}
-    assert board.publish_bytes(ref, files)
-    assert not board.publish_bytes(ref, files)
+    files = {
+        "adapter_model.safetensors": [b"pay", b"", b"load-v1"],
+        "adapter_config.json": [b"{}"],
+    }
+    assert board.publish_files(ref, files)
+    assert not board.publish_files(ref, files)
     path = board.resolve(ref)
-    for name, data in files.items():
+    for name, parts in files.items():
+        data = b"".join(parts)
         assert (path / name).read_bytes() == data
         sizes = synced[(path / name).stat().st_ino]
         assert sizes[-1] == len(data)
         assert all(after - before <= sync_bytes for before, after in pairwise(sizes))
     with pytest.raises(ImmutableSnapshotError):
-        board.publish_bytes(ref, {**files, "adapter_model.safetensors": b"tampered"})
+        board.publish_files(ref, {**files, "adapter_model.safetensors": [b"tampered"]})
 
 
 def test_failed_writeback_leaves_no_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def fail_writeback(fd: int) -> None:
-        assert os.fstat(fd).st_size == 4
-        raise OSError("writeback failed")
+        if os.fstat(fd).st_size == 4:
+            raise OSError("writeback failed")
 
-    monkeypatch.setattr(bulletin, "WRITEBACK_BYTES", 4)
+    monkeypatch.setattr(bulletin, "WRITEBACK_BYTES", 8)
     monkeypatch.setattr(os, "fsync", fail_writeback)
     board = SnapshotBulletin(tmp_path)
-    files = {"adapter_model.safetensors": b"payload", "adapter_config.json": b"{}"}
+    files = {"adapter_model.safetensors": [b"payload"], "adapter_config.json": [b"{}"]}
     with pytest.raises(OSError, match="writeback failed"):
-        board.publish_bytes(VersionRef("run-a", 1), files)
+        board.publish_files(VersionRef("run-a", 1), files)
     assert board.read_latest("run-a") is None
     assert not list((tmp_path / "run-a").iterdir())
 

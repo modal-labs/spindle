@@ -125,6 +125,8 @@ class LoomBackendConfig(BaseModel):
     ep: PositiveInt = 1
     fsdp: PositiveInt = 1
     activation_checkpointing: LoomActivationCheckpointing = "preact_mxfp8"
+    # Omitting the default keeps the trainer revision of existing deployments.
+    sharded_sampler_export: bool = Field(default=False, exclude_if=lambda on: not on)
 
     @classmethod
     def from_recipe(cls, recipe: BaseConfig, asset_path: str) -> Self:

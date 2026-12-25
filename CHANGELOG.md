@@ -18,6 +18,8 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 - Each Loom recipe now lists its parallelism and microbatch size in a typed `LoomConfig`. In custom recipes, remove `dp` and set `cp`, `ep` and `fsdp` only when greater than 1. Each GPU processes whole documents independently by default. To keep splitting documents across GPUs, set `cp` to the GPU count. Set `ep` explicitly to keep sharding experts.
 - For [custom Qwen3.5 text checkpoints](docs/deployment-configs.md#text-only-qwen35-checkpoints), remove `loom_cfg.preset` and keep the full commit SHA in `weights_revision`.
 - On B300, Loom now uses W4A4 kernels for GPT-OSS routed experts. This changes training numerics. Sampler settings are unchanged.
+- Loom can write sampler exports over 256 MiB faster, as parallel `adapter_model-0000N-of-0000M.safetensors` shards. Set `sharded_sampler_export=True` in `loom_cfg` to turn it on, after you upgrade the frontend and sampler. Older versions cannot read shards. The option needs `weight_loader_disable_mmap=True`, which is the default. Downloads from `save_weights_external` are still one `adapter_model.safetensors`. See [Configure a trainer](docs/loom.md#configure-a-trainer).
+- The Loom trainer logs the time of each sampler publish step.
 - Loom skips optimizer updates for adapters with no active targets. A fully masked batch leaves the weights, Adam moments and step counter unchanged.
 - Loom training checkpoints now save Adam state for each adapter parameter. Load weights from `hf_peft_lora_v1` checkpoints with `create_training_client_from_state` to start with a fresh optimizer. The earlier `loom.native.v1` format is no longer supported.
 
@@ -28,6 +30,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 - Training usage now counts image positions for an `ImageChunk` sent without `expected_tokens`.
 - Retrying a LoRA sampler export after a failed storage commit now commits again before reporting success. Before, the retry could skip the commit if a newer version had been written locally. The retry also fails if the stored files are missing or damaged.
 - Loom sampler exports now flush to storage at least every 512 MiB, which limits the unsaved data a volume mount has to hold.
+- If a Loom sampler export process is killed, the trainer now starts a new one and retries the export. Before, every later export failed until the trainer restarted.
 - Loom now exports the correct sampler target names when an Inkling recipe uses a model alias.
 
 ## 0.2.0 - 2026-12-18

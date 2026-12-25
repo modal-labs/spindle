@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+from typing import NamedTuple
 
 import modal
 from stitch.types import VersionRef
@@ -23,7 +24,13 @@ from stitch.types import VersionRef
 from spindle.control_plane.records import SamplerArtifactRecord
 from spindle.control_plane.service import path_component
 from spindle.errors import RecordNotFound, SequenceConflict
-from spindle.inference.bulletin import PEFT_FILES, SnapshotBulletin
+from spindle.inference.bulletin import (
+    PEFT_FILES,
+    PEFT_INDEX,
+    SnapshotBulletin,
+    weight_files,
+)
+from spindle.inference.safetensors_header import merge_headers
 
 BULLETIN_ROOT = "/bulletin"
 
@@ -73,6 +80,34 @@ def _install(directory: Path, artifact: SamplerArtifactRecord) -> None:
         shutil.rmtree(temporary, ignore_errors=True)
 
 
+class _ExternalWeights(NamedTuple):
+    sizes: dict[str, int]
+    header: bytes
+    # Weight files in order, with the offset of the first byte to send from each.
+    parts: dict[str, int]
+
+
+def _external_weights(directory: Path, ref: VersionRef) -> _ExternalWeights:
+    """Describe a snapshot as the two files that PEFT and the Tinker CLI can read."""
+    try:
+        manifest = json.loads((directory / "snapshot.json").read_text())
+        stored = {name: entry["size"] for name, entry in manifest["files"].items()}
+        names = weight_files(directory, stored)
+        if manifest["ref"] != ref.identity or any(
+            (directory / name).stat().st_size != size for name, size in stored.items()
+        ):
+            raise ValueError(f"snapshot files do not match {ref.identity}")
+    except (FileNotFoundError, ValueError) as exc:
+        raise RecordNotFound("external weights snapshot", ref.identity) from exc
+    weights, config = PEFT_FILES
+    header, parts = b"", {weights: 0}
+    if PEFT_INDEX in stored:
+        header, starts = merge_headers(directory / name for name in names)
+        parts = dict(zip(names, starts, strict=True))
+    size = len(header) + sum(stored[name] - start for name, start in parts.items())
+    return _ExternalWeights({weights: size, config: stored[config]}, header, parts)
+
+
 class ModalSamplerStorage:
     def __init__(
         self,
@@ -101,20 +136,19 @@ class ModalSamplerStorage:
             await asyncio.to_thread(_install, directory, artifact)
             await asyncio.to_thread(self.volume.commit)
 
+    async def _describe_external_weights(
+        self, artifact: SamplerArtifactRecord
+    ) -> _ExternalWeights:
+        ref = VersionRef(artifact.model_id, artifact.publish_version)
+        directory = SnapshotBulletin(self.root).snapshot_dir(ref)
+        async with self.lock:
+            await asyncio.to_thread(self.volume.reload)
+            return await asyncio.to_thread(_external_weights, directory, ref)
+
     async def external_weights_files(
         self, artifact: SamplerArtifactRecord
     ) -> dict[str, int]:
-        ref = VersionRef(artifact.model_id, artifact.publish_version)
-        manifest = SnapshotBulletin(self.root).snapshot_dir(ref) / "snapshot.json"
-        async with self.lock:
-            await asyncio.to_thread(self.volume.reload)
-            try:
-                listed = json.loads(await asyncio.to_thread(manifest.read_text))
-            except FileNotFoundError:
-                listed = {}
-        if listed.get("ref") != ref.identity:
-            raise RecordNotFound("external weights snapshot", ref.identity)
-        return {name: listed["files"][name]["size"] for name in PEFT_FILES}
+        return (await self._describe_external_weights(artifact)).sizes
 
     async def read_external_weights(
         self, artifact: SamplerArtifactRecord, name: str
@@ -123,9 +157,18 @@ class ModalSamplerStorage:
             raise FileNotFoundError(name)
         ref = VersionRef(artifact.model_id, artifact.publish_version)
         directory = SnapshotBulletin(self.root).snapshot_dir(ref)
+        parts = {name: 0}
+        if name == PEFT_FILES[0]:
+            weights = await self._describe_external_weights(artifact)
+            parts = weights.parts
+            if weights.header:
+                yield weights.header
         # The Volume API keeps no file open on the mount; an open file would
         # fail every concurrent volume.reload() in this container.
-        async for chunk in self.volume.read_file.aio(
-            str(directory.relative_to(self.root) / name)
-        ):
-            yield chunk
+        for part, skip in parts.items():
+            async for chunk in self.volume.read_file.aio(
+                str(directory.relative_to(self.root) / part)
+            ):
+                if skip < len(chunk):
+                    yield chunk[skip:]
+                skip = max(0, skip - len(chunk))

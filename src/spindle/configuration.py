@@ -16,6 +16,7 @@ class LoomConfig(TypedDict, total=False):
     independently unless you set `cp` to the number of trainer GPUs.
     Each group packs up to `microbatch_tokens` tokens, including padding.
     Activation checkpointing defaults to `preact_mxfp8`.
+    `sharded_sampler_export` writes large sampler exports as parallel shards.
     """
 
     cp: int
@@ -25,6 +26,7 @@ class LoomConfig(TypedDict, total=False):
     activation_checkpointing: LoomActivationCheckpointing
     max_lora_rank: int
     head_chunk_size: int
+    sharded_sampler_export: bool
 
 
 def _apply_overrides(values, overrides):

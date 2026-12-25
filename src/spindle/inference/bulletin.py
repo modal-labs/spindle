@@ -8,7 +8,7 @@ import shutil
 import tempfile
 import threading
 import uuid
-from collections.abc import Buffer, Callable, Iterable, Mapping
+from collections.abc import Buffer, Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import IO, Any
@@ -18,8 +18,10 @@ from stitch.types import VersionRef, decide_pointer_move
 PEFT_FILES = ("adapter_model.safetensors", "adapter_config.json")
 PEFT_INDEX = "adapter_model.safetensors.index.json"
 WRITEBACK_BYTES = 512 * 1024**2
+MAX_WRITERS = 8
 _MANIFEST = "snapshot.json"
 _POINTER = "latest"
+_POINTER_STAGING = ".latest."
 
 
 class SnapshotNotFound(FileNotFoundError):
@@ -116,15 +118,30 @@ class SnapshotBulletin:
 
             return self._publish(ref, write)
 
-    def publish_bytes(self, ref: VersionRef, files: Mapping[str, Buffer]) -> bool:
-        """Write PEFT payloads once directly into the bulletin without staging copies."""
-        return self._publish(
-            ref,
-            lambda staging: {
-                name: _write_file(staging and staging / name, (data,), WRITEBACK_BYTES)
-                for name, data in files.items()
-            },
-        )
+    def publish_files(
+        self, ref: VersionRef, files: Mapping[str, Sequence[Buffer]]
+    ) -> bool:
+        """Write and hash files directly in the bulletin, each from its parts in order."""
+        writers = min(MAX_WRITERS, len(files))
+        # Every writer can have one batch waiting to sync, so they split the limit.
+        sync_bytes = WRITEBACK_BYTES // writers
+
+        def write(staging: Path | None) -> dict[str, Any]:
+            def write_one(name: str) -> dict[str, Any]:
+                return _write_file(staging and staging / name, files[name], sync_bytes)
+
+            with ThreadPoolExecutor(writers) as pool:
+                return dict(zip(files, pool.map(write_one, files), strict=True))
+
+        return self._publish(ref, write)
+
+    def discard_staging(self, run_id: str) -> None:
+        """Remove what a killed publisher left. Nothing may be publishing this run."""
+        run_dir = self._run_dir(run_id)
+        for path in run_dir.glob(".*.tmp"):
+            shutil.rmtree(path)
+        for path in run_dir.glob(f"{_POINTER_STAGING}*"):
+            path.unlink()
 
     def _publish(
         self, ref: VersionRef, write: Callable[[Path | None], dict[str, Any]]
@@ -286,7 +303,7 @@ def _read_manifest(target: Path) -> dict[str, Any]:
 
 
 def _atomic_write(path: Path, text: str) -> None:
-    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".latest.")
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=_POINTER_STAGING)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(text)

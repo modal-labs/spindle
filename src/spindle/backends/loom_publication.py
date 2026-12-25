@@ -9,6 +9,7 @@ import os
 import shutil
 import tempfile
 import threading
+import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import suppress
@@ -217,6 +218,7 @@ class LoomSnapshots:
         hf_checkpoint: str | None = None,
         uses_shared_outer_expert_loras: bool | None = None,
         sampler_persistence_concurrency: int = 1,
+        sharded_sampler_export: bool = False,
     ) -> None:
         self.trainer = trainer
         # The control plane expects the mount path even when the volume is a symlink.
@@ -233,6 +235,7 @@ class LoomSnapshots:
         self.loom_revision = os.environ.get("SPINDLE_SOURCE_LOOM") or None
         self.base_weights_digest = base_weights_digest(hf_checkpoint)
         self.uses_shared_outer_expert_loras = uses_shared_outer_expert_loras
+        self.sharded_sampler_export = sharded_sampler_export
         self._capture_lock = threading.Lock()
         self.checkpoints: dict[str, tuple[Callable[[Path], None], Path]] = {}
         self.samplers: dict[str, CapturedLoomSamplerSnapshot] = {}
@@ -429,6 +432,7 @@ class LoomSnapshots:
         requested_version: int,
         adapter: Adapter,
     ) -> SamplerPublication:
+        started = time.perf_counter()
         snapshot = self.trainer.capture_adapter(slot=adapter.slot)
         if snapshot is not None:
             capture = CapturedLoomSamplerSnapshot(
@@ -439,6 +443,8 @@ class LoomSnapshots:
                 publish_version=requested_version,
                 bulletin_root=os.environ["SPINDLE_BULLETIN_ROOT"],
                 weights=snapshot.weights,
+                shard=self.sharded_sampler_export,
+                capture_s=time.perf_counter() - started,
             )
             self._store(self.samplers, capture_id, capture)
         return SamplerPublication(requested_version, self.base_model, adapter.step)
