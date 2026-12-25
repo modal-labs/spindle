@@ -4,6 +4,7 @@ import socket
 import subprocess
 import sys
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,7 +16,11 @@ from stitch.sglang import SGLang
 
 from spindle.deployments import DeploymentConfig, config_path, load
 from spindle.inference import sglang_plugin
-from spindle.providers.modal.deployment_configs import PLATFORM_ENV, POOL_CONFIG_ENV
+from spindle.providers.modal.deployment_configs import (
+    FRONTEND_SETTINGS_ENV,
+    PLATFORM_ENV,
+    POOL_CONFIG_ENV,
+)
 from spindle.providers.modal.lora_pool import LoraPoolSpec
 from spindle.providers.modal.sampler_storage import BULLETIN_ROOT
 from spindle.providers.modal.stitch_pool import WARMUP_REQUESTS, run_config
@@ -79,14 +84,37 @@ def test_sampler_queue_holds_stitchs_warmup_batch(
     assert raised is (configured == 8)
 
 
-def test_pool_app_builds_stitchs_app_from_the_deployed_config() -> None:
+@pytest.mark.parametrize("shared", [False, True])
+def test_pool_app_builds_stitchs_app_from_the_deployed_config(shared: bool) -> None:
     config = DeploymentConfig.create(load(config_path("qwen35-9b-lora-16k")))
+    platform = deepcopy(config.recipe.platform)
+    if shared:
+        platform["storage"].update(assets_environment="weights", assets_read_only=True)
     code = """
 import modal
+from collections.abc import Callable
+from typing import Any
 from types import SimpleNamespace
+from spindle.providers.modal import deployment_apps
+from spindle.providers.modal.deployment_configs import platform_from_env
+
 modal.App.lookup = lambda name, **_: name
 modal.Image.build = lambda self, app: SimpleNamespace(object_id="im-1")
+platform = platform_from_env()
+server = modal.App.server
+mounts = {}
+def capture(self: modal.App, **options: Any) -> Callable[..., modal.Server]:
+    mounts.update(options["volumes"])
+    return server(self, **options)
+modal.App.server = capture
+if platform["storage"].get("assets_environment"):
+    expected = deployment_apps.assets_volume(platform)
+    deployment_apps.assets_volume = lambda platform: expected
 from spindle.providers.modal.stitch_pool_app import app
+assert modal.App.server is capture
+if platform["storage"].get("assets_environment"):
+    assert mounts["/assets"] is expected
+    assert mounts["/checkpoints"] is not expected
 print(app.name, sorted(app.registered_functions), app.registered_classes.keys())
 """
     result = subprocess.run(
@@ -94,7 +122,8 @@ print(app.name, sorted(app.registered_functions), app.registered_classes.keys())
         env={
             **os.environ,
             POOL_CONFIG_ENV: config.model_dump_json(),
-            PLATFORM_ENV: json.dumps(config.recipe.platform),
+            FRONTEND_SETTINGS_ENV: "",
+            PLATFORM_ENV: json.dumps(platform),
         },
         capture_output=True,
         text=True,
