@@ -34,8 +34,7 @@ FRONTEND_ENV = "SPINDLE_FRONTEND"
 POOL_APP_ENV = "SPINDLE_POOL_APP"
 BASE_MODEL_ENV = "SPINDLE_BASE_MODEL"
 OPTIONS_ENV = "SPINDLE_SGLANG_OPTIONS"
-# Only the plugin defines this flag, so SGLang exits at startup when the plugin did
-# not load. It would otherwise serve base weights.
+# Only the plugin defines this flag, so SGLang exits if the plugin did not load.
 REQUIRED_FLAG = "--spindle-lora-server"
 SERVER_URL = "http://127.0.0.1:8000"
 

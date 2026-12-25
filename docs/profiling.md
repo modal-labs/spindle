@@ -232,12 +232,16 @@ class Config(Parent):
 Deploy it and keep it busy with the [rollout benchmark](#rollout-benchmark).
 While a round runs, find the replica's container in `modal container list`
 (app `stitch-<frontend>-lora-<config name>`) and ask SGLang to record 20 forward
-passes:
+passes. SGLang accepts this request only with the replica's admin key. Stitch makes
+a new key for each replica, so the command reads it from SGLang's command line:
 
 ```bash
-uv run modal container exec <container id> -- curl -s -X POST http://127.0.0.1:8000/start_profile \
-  -H 'Content-Type: application/json' \
-  -d '{"num_steps": 20, "activities": ["CPU", "GPU"], "with_stack": false, "record_shapes": false}'
+uv run modal container exec <container id> -- sh -c '
+key=$(cat /proc/[0-9]*/cmdline | tr "\0" "\n" | grep -x -A1 -e "--admin-api-ke[y]" | sed -n 2p)
+curl -s -X POST http://127.0.0.1:8000/start_profile \
+  -H "Authorization: Bearer $key" \
+  -H "Content-Type: application/json" \
+  -d "{\"num_steps\": 20, \"activities\": [\"CPU\", \"GPU\"], \"with_stack\": false, \"record_shapes\": false}"'
 ```
 
 A forward pass is one SGLang batch: a prefill, or one decoded token for every
