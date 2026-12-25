@@ -118,7 +118,8 @@ def test_prompt_logprobs_preserve_undefined_first_token(first) -> None:
     assert result["prompt_logprobs"] == [None, -0.25]
 
 
-def test_grouped_sampling_shares_session_and_dp_rank() -> None:
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_grouped_sampling_shares_session_and_dp_rank(deterministic: bool) -> None:
     request = task()
     request["payload"]["num_samples"] = 4
     sessions = []
@@ -134,6 +135,7 @@ def test_grouped_sampling_shares_session_and_dp_rank() -> None:
             request,
             "http://rollout",
             data_parallel_size=4,
+            deterministic_inference=deterministic,
             transport=httpx.MockTransport(handle),
         )
     )
@@ -149,6 +151,35 @@ def test_grouped_sampling_shares_session_and_dp_rank() -> None:
         12,
         13,
     }
+
+
+def test_unseeded_draws_are_independent_on_deterministic_samplers() -> None:
+    request = task()
+    request["payload"]["num_samples"] = 8
+    del request["payload"]["sampling_params"]["seed"]
+
+    def draw(request_id: str, deterministic: bool) -> list[int | None]:
+        seeds = []
+
+        def handle(http_request: httpx.Request) -> httpx.Response:
+            params = json.loads(http_request.content)["sampling_params"]
+            seeds.append(params.get("sampling_seed"))
+            return response(7)
+
+        asyncio.run(
+            sample_task(
+                {**request, "request_id": request_id},
+                "http://rollout",
+                deterministic_inference=deterministic,
+                transport=httpx.MockTransport(handle),
+            )
+        )
+        return seeds
+
+    first = draw("session:1", True)
+    assert draw("session:1", True) == first
+    assert len(set(first + draw("session:2", True))) == 16
+    assert draw("session:1", False) == [None] * 8
 
 
 def test_sample_stats_count_prompt_tokens_once_per_sample() -> None:

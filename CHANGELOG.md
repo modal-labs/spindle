@@ -10,7 +10,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 - Add `qwen38-27b-vision-lora-16k`, the same image support on Qwen3.8-27B.
 - Add `qwen4-35b-a3b-vision-lora-16k`, the same image support on Qwen4-35B-A3B.
 - `ergo-lora-256k`: experimental Amazon Ergo LoRA with 256K context on B300. Adapters train attention and the shared expert, and routed experts stay frozen. The BF16 trainer runs on four 8xB300 nodes, and each sampler replica runs on 8xB300 with routed experts quantized to MXFP8 at load. The recipe allows sampling mask and probability capture for [score centering](docs/sampler-replay.md).
-- Add `glm54-lora-256k-loom` for text LoRA on `zai-org/GLM-5.4`. It uses eight B300s for Loom and eight for SGLang. Adapters train attention and feed-forward layers. The output head stays frozen.
+- Add `glm54-lora-256k-loom` for text LoRA on `zai-org/GLM-5.4`. It uses eight B300s for Loom and eight for SGLang. Adapters train attention and feed-forward layers. The output head stays frozen. Sampling without a seed gives each draw its own seed even with deterministic inference enabled.
 
 ### Changed
 

@@ -507,6 +507,7 @@ async def execute_sample(task: dict) -> dict:
     try:
         with sample_trace(task, stats):
             pool = await _sampler_pool(task, stats)
+            settings = pool.definition.inference_settings
             result = await sample_task(
                 task,
                 pool.gateway,
@@ -515,6 +516,9 @@ async def execute_sample(task: dict) -> dict:
                 client=_pool_http_client(),
                 context_length=pool.definition.max_context_length,
                 stop_token_ids_only=pool.stop_token_ids_only,
+                deterministic_inference=bool(
+                    settings.get("enable_deterministic_inference")
+                ),
                 image_token_id=pool.definition.image_token_id,
                 router=pool.router,
                 on_wait=pool.on_wait,
