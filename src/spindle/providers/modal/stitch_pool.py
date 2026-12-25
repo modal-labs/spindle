@@ -51,10 +51,6 @@ def run_config(
     region = platform["modal"]["region"]
     if pool.definition_id != deployment.definition_id:
         raise ValueError("pool does not match deployment")
-    if recipe.inference_rdma:
-        raise ValueError("inference_rdma is not supported for LoRA samplers")
-    if options.get("tokenizer_worker_num", 1) > 1:
-        raise ValueError("LoRA samplers support one SGLang tokenizer worker")
     return RunConfig(
         run_id=pool.run_id,
         image=image_id,

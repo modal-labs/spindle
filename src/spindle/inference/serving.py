@@ -17,6 +17,7 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 SGLANG_ENV = {"SGLANG_RETURN_ORIGINAL_LOGPROB": "1"}
+LORA_PLUGIN = "spindle"
 
 
 def server_arguments(

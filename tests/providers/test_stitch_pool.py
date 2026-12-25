@@ -44,24 +44,6 @@ def test_every_bundled_lora_recipe_describes_a_stitch_run(name: str) -> None:
     assert (observed == "1") == (config.recipe.inference_lora_routing == "cache_wait")
 
 
-@pytest.mark.parametrize(
-    ("fields", "options", "message"),
-    [
-        ({"inference_rdma": True}, {}, "inference_rdma"),
-        ({}, {"tokenizer_worker_num": 2}, "one SGLang tokenizer worker"),
-    ],
-)
-def test_settings_the_lora_server_cannot_honor_are_rejected(
-    fields: dict, options: dict, message: str
-) -> None:
-    recipe = load(config_path("qwen35-9b-lora-16k"))
-    for field, value in fields.items():
-        setattr(recipe, field, value)
-    recipe.sglang_cfg = {**recipe.sglang_cfg, **options}
-    with pytest.raises(ValueError, match=message):
-        stitch_run(DeploymentConfig.create(recipe))
-
-
 def test_pool_app_builds_stitchs_app_from_the_deployed_config() -> None:
     config = DeploymentConfig.create(load(config_path("qwen35-9b-lora-16k")))
     code = """

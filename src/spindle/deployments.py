@@ -21,6 +21,7 @@ from spindle.backends.deployment import (
 from spindle.backends.loom_config import resolve_loom_checkpoint
 from spindle.configuration import BaseConfig
 from spindle.inference.parallelism import SGLangParallelism
+from spindle.inference.serving import LORA_PLUGIN
 from spindle.stability import RecipeStabilityConfig
 
 # Modal's smallest ephemeral disk request.
@@ -168,6 +169,8 @@ class DeploymentConfig(BaseModel):
         )
         deployment.sampler_handles_affinity = deployment.sampler_ranks > 1
         deployment.stitch_lora_pool = pinned.parameterization == "lora"
+        if deployment.stitch_lora_pool:
+            _validate_lora_sampler(deployment)
         recipe = deployment.recipe
         if routing is None:
             routing = "cache_wait" if recipe.parameterization == "lora" else "affinity"
@@ -314,6 +317,25 @@ class DeploymentConfig(BaseModel):
             self.spindle_version,
             self.sampler_handles_affinity,
             self.stitch_lora_pool,
+        )
+
+
+def _validate_lora_sampler(deployment: DeploymentConfig) -> None:
+    """Reject settings that the LoRA server inside SGLang cannot honor."""
+    recipe = deployment.recipe
+    if recipe.inference_rdma:
+        raise ValueError("inference_rdma is not supported for LoRA samplers")
+    if deployment.inference_settings.get("tokenizer_worker_num", 1) > 1:
+        raise ValueError(
+            "LoRA samplers support one SGLang tokenizer worker, so leave "
+            "sglang_cfg.tokenizer_worker_num unset"
+        )
+    # SGLang loads every plugin when the variable is empty.
+    allowed = recipe.inference_env.get("SGLANG_PLUGINS")
+    if allowed and LORA_PLUGIN not in {name.strip() for name in allowed.split(",")}:
+        raise ValueError(
+            f"inference_env sets SGLANG_PLUGINS={allowed!r}, which turns off "
+            f"Spindle's LoRA server. Add {LORA_PLUGIN!r} to the list or unset it."
         )
 
 
