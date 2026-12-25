@@ -11,6 +11,8 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 - Add `qwen38-27b-vision-lora-16k`, the same image support on Qwen3.8-27B.
 - Add `qwen4-35b-a3b-vision-lora-16k`, the same image support on Qwen4-35B-A3B.
 - `ergo-lora-256k`: experimental Amazon Ergo LoRA with 256K context on B300. Adapters train attention and the shared expert, and routed experts stay frozen. The BF16 trainer runs on four 8xB300 nodes, and each sampler replica runs on 8xB300 with routed experts quantized to MXFP8 at load. The recipe allows sampling mask and probability capture for [score centering](docs/sampler-replay.md).
+- Model weights can come from a read-only volume, including one in another Modal environment. Set `platform.storage.assets_read_only` to `True`, and `platform.storage.assets_environment` if the volume is in another environment. Spindle then checks that every weight file is present instead of downloading them. A volume in another environment must be read-only.
+- Experimental: Loom recipes can train on several GB200 hosts that share one NVLink fabric, up to 18. Set `trainer_gpu` to `GB200`, `trainer_gpus_per_node` to 4, `trainer_nodes` to the host count and `trainer_image` to `loom-v0.3.0-arm64`. `cp`, `ep` and `fsdp` count GPUs across all hosts. See [Train on several GB200 hosts](docs/loom.md#train-on-several-gb200-hosts).
 
 ### Changed
 

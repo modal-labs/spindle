@@ -6,6 +6,7 @@ created on demand with the existing LoRA/FFT pool lifecycle.
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import json
 import logging
@@ -21,8 +22,10 @@ from typing import Any, TypedDict, cast
 
 import httpx
 import modal
+import modal.config
 import modal.experimental
 
+from spindle.config_validation import runs_on_gb200
 from spindle.deployments import DeploymentConfig
 from spindle.inference.serving import (
     SGLANG_ENV,
@@ -86,13 +89,19 @@ from .lora_pool import deploy_pool as deploy_lora
 from .megatron_image import fla_image as megatron_fla_image
 from .megatron_image import image as megatron_image
 from .ray_cluster import start_trainer_cluster
-from .serve import run_engine_with_backend
+from .serve import (
+    TorchrunCluster,
+    discover_torchrun_cluster,
+    run_backend_follower_host,
+    run_engine_with_backend,
+)
 from .usage import USAGE_ROOT, sample_meter, start_usage_meter, usage_volume
 
 # Named images are frozen: add a new name instead of editing one. See docs/deployment-configs.md#images.
 # Each entry notes the fork PR that last changed its commit.
 TRAINER_IMAGES = {
     "loom-v0.3.0": loom_image.image,
+    "loom-v0.3.0-arm64": loom_image.arm64_image,
     # https://github.com/modal-projects/miles/pull/69 Add Amazon Ergo LoRA support
     "miles-v0.2.0-fef0326-ergo": ergo_image.trainer_image,
     # https://github.com/modal-projects/miles/pull/61 Qwen4 text LoRA and matched K/V quantization.
@@ -133,6 +142,7 @@ TRAINER_IMAGES = {
     "megatron-2d1fa8d": megatron_image,
     "megatron-2d1fa8d-fla06": megatron_fla_image,
 }
+ARM64_TRAINER_IMAGES = frozenset({"loom-v0.3.0-arm64"})
 SAMPLER_IMAGES = {
     # https://github.com/modal-projects/sglang/pull/133 Serve LoRA adapters on text-only Qwen3.5 checkpoints
     "sglang-v0.5.23-6ce41f3": rollout_image.image_10_6ce41f3,
@@ -173,6 +183,7 @@ DEFAULT_IMAGES = {
     "megatron": "megatron-2d1fa8d",
     "sglang": "sglang-v0.5.23-c4182b2",
 }
+DEFAULT_ARM64_IMAGES = {"loom": "loom-v0.3.0-arm64"}
 
 
 def image_for(backend: str, name: str = "") -> modal.Image:
@@ -203,11 +214,37 @@ def build_sampler_image(
         image_for("sglang", name).build(app)
 
 
+def assets_are_read_only(platform: Mapping[str, Any]) -> bool:
+    return bool(platform["storage"].get("assets_read_only", False))
+
+
+def assets_volume(platform: Mapping[str, Any]) -> modal.Volume:
+    storage = platform["storage"]
+    environment = storage.get("assets_environment") or None
+    read_only = assets_are_read_only(platform)
+    modal_env = platform.get("modal", {}).get("environment") or None
+    if environment is not None and environment != modal_env and not read_only:
+        raise ValueError(
+            "cross-environment assets volume requires platform.storage.assets_read_only=True"
+        )
+    if read_only:
+        return modal.Volume.from_name(
+            storage["assets"],
+            environment_name=environment,
+            create_if_missing=False,
+        ).read_only()
+    return modal.Volume.from_name(
+        storage["assets"],
+        environment_name=environment,
+        create_if_missing=True,
+    )
+
+
 def volumes_for(platform: dict[str, Any]) -> dict[str, modal.Volume]:
     storage = platform["storage"]
     return {
         KERNEL_CACHE_ROOT: kernel_cache_volume,
-        "/assets": modal.Volume.from_name(storage["assets"], create_if_missing=True),
+        "/assets": assets_volume(platform),
         "/checkpoints": modal.Volume.from_name(
             storage["checkpoints"], create_if_missing=True, version=2
         ),
@@ -235,14 +272,43 @@ def secrets_for(
     return result
 
 
+def _resolve_trainer_image_name(backend: str, configured: str, *, gb200: bool) -> str:
+    if ":" in configured:
+        return configured
+    name = configured or (
+        DEFAULT_ARM64_IMAGES[backend]
+        if gb200 and backend in DEFAULT_ARM64_IMAGES
+        else DEFAULT_IMAGES[backend]
+    )
+    if name in TRAINER_IMAGES:
+        is_arm64 = name in ARM64_TRAINER_IMAGES
+        if gb200 and not is_arm64:
+            arm64 = DEFAULT_ARM64_IMAGES.get(backend)
+            hint = f". Set trainer_image to {arm64!r}" if arm64 else ""
+            raise ValueError(
+                f"GB200 trainers require an arm64 image, got amd64 image {name!r}{hint}"
+            )
+        if not gb200 and is_arm64:
+            raise ValueError(f"arm64 trainer image {name!r} can only run on GB200 GPUs")
+    return name
+
+
 def trainer_experimental_options(
-    rdma: bool, platform: dict[str, Any]
-) -> dict[str, bool]:
-    if not rdma:
+    rdma: bool,
+    platform: dict[str, Any],
+    *,
+    fabric_size: int | None = None,
+    gb200: bool = False,
+) -> dict[str, bool | int]:
+    if not rdma and fabric_size is None:
         return {}
-    options = {"efa_enabled": True}
+    options: dict[str, bool | int] = {}
+    if fabric_size is not None:
+        options["fabric_size"] = fabric_size
+    elif rdma and not gb200:
+        options["efa_enabled"] = True
     # Modal accepts this option only on clustered functions.
-    if platform["modal"].get("exclude_reserved_capacity"):
+    if rdma and platform["modal"].get("exclude_reserved_capacity"):
         options["exclude_reserved_capacity"] = True
     return options
 
@@ -369,17 +435,31 @@ def build_trainer_app(
     }
 
     trainer = _trainer
+    gb200 = runs_on_gb200(recipe.trainer_gpu)
+    if (
+        gb200
+        and modal.is_local()
+        and modal.config.config.get("function_runtime") != "runc"
+    ):
+        raise ValueError("deploy GB200 trainers with MODAL_FUNCTION_RUNTIME=runc")
     rdma = recipe.trainer_nodes > 1 or recipe.trainer_rdma
     if rdma:
         trainer = modal.clustered(size=recipe.trainer_nodes, rdma=True)(trainer)
+    resolved_image = (
+        image
+        if image is not None
+        else image_for(
+            recipe.backend,
+            _resolve_trainer_image_name(
+                recipe.backend, recipe.trainer_image, gb200=gb200
+            ),
+        )
+    )
+    fabric_size = recipe.trainer_nodes if gb200 and recipe.trainer_nodes > 1 else None
     trainer = app.function(
         name="trainer",
         include_source=False,
-        image=(
-            image
-            if image is not None
-            else image_for(recipe.backend, recipe.trainer_image)
-        ),
+        image=resolved_image,
         gpu=gpu_request(recipe.trainer_gpu, recipe.trainer_gpus_per_node),
         region=platform["modal"]["region"],
         cpu=recipe.trainer_cpu,
@@ -392,7 +472,9 @@ def build_trainer_app(
         volumes={**volumes_for(platform)},
         secrets=secrets_for(platform, training=True),
         env=env,
-        experimental_options=trainer_experimental_options(rdma, platform),
+        experimental_options=trainer_experimental_options(
+            rdma, platform, fabric_size=fabric_size, gb200=gb200
+        ),
     )(trainer)
 
     return app, trainer
@@ -409,7 +491,32 @@ def run_trainer(
     settings = deployment.trainer_settings
     assets = volumes_for(platform)["/assets"]
     startup = timeline(TRAINER_COMPONENT, instance_id=instance_id)
-    if recipe.trainer_nodes > 1:
+
+    async def failed(error: Exception) -> None:
+        await shared_kv().put(
+            f"deployment_failure:{deployment.definition_id}",
+            {"error": str(error), "instance_id": instance_id, "failed_at": time.time()},
+        )
+
+    gb200 = runs_on_gb200(recipe.trainer_gpu)
+    cluster: TorchrunCluster | None = None
+    ray_address: str | None = None
+    if recipe.backend == "loom" and recipe.trainer_nodes > 1:
+        try:
+            cluster = discover_torchrun_cluster(
+                recipe.trainer_nodes, nvlink_fabric=gb200
+            )
+            assets.reload()
+        except Exception as exc:
+            try:
+                is_head = int(modal.experimental.get_cluster_info().rank) == 0
+            except Exception:
+                is_head = False
+            if is_head:
+                asyncio.run(failed(exc))
+            raise
+        startup.mark("cluster_discovered")
+    elif recipe.trainer_nodes > 1:
         ray_address = start_trainer_cluster(
             recipe.trainer_nodes,
             before_head=assets.reload,
@@ -420,10 +527,9 @@ def run_trainer(
         startup.mark("ray_cluster_joined")
     else:
         assets.reload()
-        ray_address = None
         startup.mark("assets_reloaded")
     trainer_ready = threading.Event()
-    if recipe.parameterization == "lora":
+    if recipe.parameterization == "lora" and (cluster is None or cluster.is_head):
         _warm_lora_pool(platform["frontend"], deployment, trainer_ready)
         startup.mark("lora_pool_warm_requested")
     env = {
@@ -449,11 +555,14 @@ def run_trainer(
         "megatron": ("spindle.backends.megatron_fft:build_executor", MEGATRON_CAPTURES),
     }[recipe.backend]
 
-    async def failed(error: Exception) -> None:
-        await shared_kv().put(
-            f"deployment_failure:{deployment.definition_id}",
-            {"error": str(error), "instance_id": instance_id, "failed_at": time.time()},
+    if cluster is not None and not cluster.is_head:
+        run_backend_follower_host(
+            executor,
+            cluster=cluster,
+            backend_env=env,
+            nproc=recipe.trainer_gpus_per_node,
         )
+        return
 
     stability_cfg = RecipeStabilityConfig.model_validate(recipe.stability_info)
     frontend_app_id = os.environ.get("SPINDLE_FRONTEND_APP_ID")
@@ -475,6 +584,7 @@ def run_trainer(
         instance_id=instance_id,
         backend_env=env,
         nproc=1 if recipe.backend == "miles" else recipe.trainer_gpus_per_node,
+        cluster=cluster,
         max_models=recipe.trainer_max_clients_per_instance,
         checkpoint_persistence_concurrency=recipe.checkpoint_persistence_concurrency,
         sampler_persistence_concurrency=recipe.sampler_persistence_concurrency,

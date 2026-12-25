@@ -13,7 +13,7 @@ class LoomConfig(TypedDict, total=False):
     """Configure a Loom trainer in a Spindle recipe.
 
     `cp`, `ep` and `fsdp` default to 1. Each GPU processes whole documents
-    independently unless you set `cp` to the number of trainer GPUs.
+    independently unless you set `cp` to the number of GPUs on all trainer nodes.
     Each group packs up to `microbatch_tokens` tokens, including padding.
     Activation checkpointing defaults to `preact_mxfp8`.
     """

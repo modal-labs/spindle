@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import shutil
 from collections.abc import Iterator
 from contextlib import closing
 from dataclasses import replace
@@ -224,6 +226,59 @@ def _restore_worker(rank: int, root: Path) -> None:
 
 def test_shared_mount_refresh_and_retry_after_invalid_expert(tmp_path: Path) -> None:
     pytest.importorskip("loom._testing").run_cpu_workers(_restore_worker, tmp_path)
+
+
+def _follower_host_worker(rank: int, root: Path) -> None:
+    testing = pytest.importorskip("loom._testing")
+    # One rank per host, each with its own mount of the volume.
+    os.environ["LOCAL_RANK"] = "0"
+    mount, volume = root / f"host{rank}", root / "volume"
+    torch.distributed.init_process_group(
+        "gloo", init_method=(root / "store").as_uri(), rank=rank, world_size=2
+    )
+    try:
+        with closing(
+            LoomBackend(
+                testing.build_test_gpt_oss(max_lora_rank=4, num_adapters=2),
+                loom.TrainingConfig(
+                    parallelism=loom.Parallelism(num_gpus=2, cp=2),
+                    microbatch_tokens=8,
+                    head_chunk_size=2,
+                ),
+                base_model="tiny",
+                checkpoint_dir=mount,
+                command_group=torch.distributed.group.WORLD,
+            )
+        ) as backend:
+            backend.accept_model("a", SPEC)
+            snapshot = backend.trainer.capture_adapter(slot=0)
+            if snapshot is not None:
+                saved = volume / "step" / "a"
+                saved.mkdir(parents=True)
+                save_file(
+                    peft_tensors(snapshot.weights), saved / "adapter_model.safetensors"
+                )
+
+            def reload() -> None:
+                shutil.copytree(volume, mount, dirs_exist_ok=True)
+
+            unavailable = OSError("volume unavailable")
+            backend.snapshots.volume = Mock(reload=Mock(side_effect=unavailable))
+            if rank == 0:
+                backend.snapshots.volume = Mock(reload=reload)
+            message = "volume unavailable" if rank else "Another trainer host"
+            with pytest.raises((OSError, RuntimeError), match=message):
+                backend.load_checkpoint("a", str(mount / "step" / "a"))
+            backend.snapshots.volume = Mock(reload=reload)
+            backend.load_checkpoint("a", str(mount / "step" / "a"))
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+def test_every_trainer_host_reloads_its_mount_before_restoring(tmp_path: Path) -> None:
+    pytest.importorskip("loom._testing").run_cpu_workers(
+        _follower_host_worker, tmp_path
+    )
 
 
 def test_multi_target_loss_and_masked_step(backend: LoomBackend) -> None:

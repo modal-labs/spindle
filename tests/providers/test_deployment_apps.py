@@ -32,6 +32,7 @@ from spindle.providers.modal import (
     inkling2_image,
     inkling2_mini_context_image,
     inkling2_mini_image,
+    loom_image,
     lora_pool,
     miles_v011_image,
     miles_v012_image,
@@ -789,6 +790,8 @@ UNUSED_IMAGE_WHITELIST = {
     "sglang-v0.5.23-3db151a",
     # Text-only Qwen3.5 checkpoints, configured by users (docs/deployment-configs.md).
     "miles-v0.2.0-9231c96",
+    # GB200 Loom trainers, configured by users (docs/loom.md).
+    "loom-v0.3.0-arm64",
 }
 
 
@@ -1229,3 +1232,177 @@ def test_launchers_do_not_reparse_backend_config(builders, monkeypatch):
     deployment_apps.build_rollout_app(
         row, LoraPoolSpec(row.definition_id), image="test"
     )
+
+
+def test_assets_volume_supports_read_only_and_rejects_writable_cross_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, dict[str, object]]] = []
+
+    class FakeVolume:
+        def __init__(self, name: str, kwargs: dict[str, object]) -> None:
+            self.name = name
+            self.kwargs = kwargs
+            self.is_read_only = False
+
+        def read_only(self) -> "FakeVolume":
+            self.is_read_only = True
+            return self
+
+    def fake_from_name(name: str, **kwargs: object) -> FakeVolume:
+        calls.append((name, kwargs))
+        return FakeVolume(name, kwargs)
+
+    monkeypatch.setattr(modal.Volume, "from_name", staticmethod(fake_from_name))
+
+    platform = deepcopy(deployment().recipe.platform)
+    platform["modal"]["environment"] = "train-env"
+    platform["storage"]["assets"] = "shared-weights"
+    platform["storage"]["assets_environment"] = "inference-env"
+
+    with pytest.raises(ValueError, match="assets_read_only=True"):
+        deployment_apps.assets_volume(platform)
+
+    platform["storage"]["assets_read_only"] = True
+    volume = deployment_apps.assets_volume(platform)
+    assert isinstance(volume, FakeVolume)
+    assert volume.is_read_only is True
+    assert calls == [
+        (
+            "shared-weights",
+            {"environment_name": "inference-env", "create_if_missing": False},
+        )
+    ]
+
+
+def gb200_loom_deployment(
+    trainer_image: str = "loom-v0.3.0-arm64",
+) -> DeploymentConfig:
+    recipe = load(config_path("gpt-oss-20b-lora-32k-loom"))
+    recipe.trainer_gpu = "GB200"
+    recipe.trainer_gpus_per_node = 4
+    recipe.trainer_nodes = 4
+    recipe.trainer_image = trainer_image
+    recipe.loom_cfg = {"cp": 16, "ep": 16}
+    return DeploymentConfig.create(recipe)
+
+
+def test_gb200_placement_runtime_and_image_validation(
+    builders: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    row = gb200_loom_deployment(trainer_image="loom-v0.3.0")
+
+    clusters: list[tuple[int, bool]] = []
+    monkeypatch.setattr(
+        modal,
+        "clustered",
+        lambda *, size, rdma: lambda fn: (clusters.append((size, rdma)), fn)[1],
+    )
+    monkeypatch.setattr(modal, "is_local", lambda: True)
+
+    monkeypatch.setattr(modal.config, "config", {"function_runtime": "gvisor"})
+    with pytest.raises(ValueError, match="MODAL_FUNCTION_RUNTIME=runc"):
+        deployment_apps.build_trainer_app(row)
+
+    monkeypatch.setattr(modal.config, "config", {"function_runtime": "runc"})
+    with pytest.raises(ValueError, match="Set trainer_image to 'loom"):
+        deployment_apps.build_trainer_app(row)
+    clusters.clear()
+
+    for trainer_image in ("", "loom-v0.3.0-arm64"):
+        row = gb200_loom_deployment(trainer_image=trainer_image)
+        app, _ = deployment_apps.build_trainer_app(row)
+        settings, _ = app.functions["trainer"]
+        assert clusters.pop() == (4, True)
+        assert settings["gpu"] == "GB200:4"
+        assert settings["experimental_options"] == {"fabric_size": 4}
+        assert settings["image"] is loom_image.arm64_image
+
+    # Single-host GB200 with trainer_rdma=True must never request AWS EFA.
+    assert (
+        deployment_apps.trainer_experimental_options(
+            True, row.recipe.platform, fabric_size=None, gb200=True
+        )
+        == {}
+    )
+
+    with pytest.raises(ValueError, match="only run on GB200"):
+        deployment_apps._resolve_trainer_image_name(
+            "loom", "loom-v0.3.0-arm64", gb200=False
+        )
+    assert (
+        deployment_apps._resolve_trainer_image_name("miles", "pkg.mod:img", gb200=True)
+        == "pkg.mod:img"
+    )
+
+
+def test_multihost_torchrun_trainer_skips_ray_and_separates_head_and_follower(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    row = gb200_loom_deployment()
+
+    reloads: list[bool] = []
+    warmed: list[str] = []
+    head_calls: list[dict[str, object]] = []
+    follower_calls: list[dict[str, object]] = []
+
+    monkeypatch.setattr(deployment_apps, "shared_kv", lambda: "store")
+    monkeypatch.setattr(
+        deployment_apps,
+        "volumes_for",
+        lambda _: {"/assets": SimpleNamespace(reload=lambda: reloads.append(True))},
+    )
+    monkeypatch.setattr(
+        deployment_apps,
+        "start_trainer_cluster",
+        lambda *a, **kw: pytest.fail("multi-host torchrun trainer must not start Ray"),
+    )
+    monkeypatch.setattr(
+        deployment_apps,
+        "_warm_lora_pool",
+        lambda _f, d, _ready: warmed.append(d.definition_id),
+    )
+    monkeypatch.setattr(
+        deployment_apps,
+        "run_engine_with_backend",
+        lambda *a, **kw: head_calls.append(kw),
+    )
+    monkeypatch.setattr(
+        deployment_apps,
+        "run_backend_follower_host",
+        lambda *a, **kw: follower_calls.append(kw),
+    )
+
+    head_cluster = deployment_apps.TorchrunCluster(
+        nodes=4,
+        node_rank=0,
+        master_addr="2001:db8::1",
+        host_addresses=("2001:db8::1",),
+        fabric_peers=(0, 1, 2, 3),
+    )
+    monkeypatch.setattr(
+        deployment_apps, "discover_torchrun_cluster", lambda *a, **kw: head_cluster
+    )
+    deployment_apps.run_trainer(row, "inst-head")
+    assert len(head_calls) == 1
+    assert head_calls[0]["cluster"] == head_cluster
+    assert head_calls[0]["nproc"] == 4
+    assert warmed == [row.definition_id]
+    assert not follower_calls
+
+    follower_cluster = deployment_apps.TorchrunCluster(
+        nodes=4,
+        node_rank=2,
+        master_addr="2001:db8::1",
+        host_addresses=("2001:db8::3",),
+        fabric_peers=(0, 1, 2, 3),
+    )
+    monkeypatch.setattr(
+        deployment_apps, "discover_torchrun_cluster", lambda *a, **kw: follower_cluster
+    )
+    deployment_apps.run_trainer(row, "inst-follower")
+    assert len(follower_calls) == 1
+    assert follower_calls[0]["cluster"] == follower_cluster
+    assert follower_calls[0]["nproc"] == 4
+    assert len(warmed) == 1
+    assert len(reloads) == 2

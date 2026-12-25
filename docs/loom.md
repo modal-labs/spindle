@@ -105,7 +105,7 @@ trainer_gpus_per_node = 2
 loom_cfg = LoomConfig(cp=2, ep=2, fsdp=2, microbatch_tokens=65536)
 ```
 
-- `cp`, `ep` and `fsdp` each default to 1, so each GPU processes whole documents independently. To split each document across all trainer GPUs, set `cp` to `trainer_gpus_per_node`.
+- `cp`, `ep` and `fsdp` each default to 1, so each GPU processes whole documents independently. To split each document across all trainer GPUs, set `cp` to `trainer_nodes * trainer_gpus_per_node`.
 - With context parallelism, you can also shard experts with `ep` and parameters with `fsdp`. Both must divide the GPU count.
 - `microbatch_tokens` is the token budget per group, including padding. It must fit the longest document. With context parallelism it must be a multiple of twice the group size. Increase it above `max_context_length` to pack more documents together.
 - `activation_checkpointing` saves preactivations in MXFP8 by default (`preact_mxfp8`). Use `preact_bf16` to store them in BF16. To save GPU memory, `layer` recomputes whole layers and `layer_offload` also moves layer inputs to host memory.
@@ -113,4 +113,21 @@ loom_cfg = LoomConfig(cp=2, ep=2, fsdp=2, microbatch_tokens=65536)
 - `trainer_max_clients_per_instance` sets the number of adapter slots. `loom_cfg.max_lora_rank` sets the rank limit for both trainer and sampler and defaults to 32. Each Tinker client must enable at least one supported training target.
 - Keep checkpoint persistence concurrency at one. A separate process serializes and writes training checkpoints. Increase `sampler_persistence_concurrency` to publish multiple adapters in parallel. After all ranks capture a snapshot, rank zero sends the CPU copy to background workers and batches storage commits. Training can resume after capture. Wait for the save future before consuming the result or stopping the trainer.
 
-Loom accepts cross-entropy, importance sampling, PPO, CISPO, DRO and DPPO. It also supports [score centering and replay](sampler-replay.md) (`mis`, `score_centered`, `score_centered_tis`, `score_centered_mis`) with `sampling_mask` and `sampling_probabilities` stability capture. [Multiple targets per position](multi-lora.md#multiple-target-tokens-per-position) are supported. `routed_experts` capture, multi-node training and full fine-tuning are unavailable on this backend.
+Loom accepts cross-entropy, importance sampling, PPO, CISPO, DRO and DPPO. It also supports [score centering and replay](sampler-replay.md) (`mis`, `score_centered`, `score_centered_tis`, `score_centered_mis`) with `sampling_mask` and `sampling_probabilities` stability capture. [Multiple targets per position](multi-lora.md#multiple-target-tokens-per-position) are supported. `routed_experts` capture and full fine-tuning are unavailable on this backend.
+
+### Train on several GB200 hosts
+
+This layout is experimental. Set `trainer_nodes` to train on up to 18 GB200 hosts that share one NVLink fabric. Each host has four GPUs. This example uses 16 GPUs:
+
+```python
+trainer_gpu = "GB200"
+trainer_gpus_per_node = 4
+trainer_nodes = 4
+trainer_image = "loom-v0.3.0-arm64"
+loom_cfg = LoomConfig(cp=16, ep=16, microbatch_tokens=131072)
+```
+
+- GB200 hosts are arm64, so bundled recipes also need the `trainer_image` change.
+- `cp`, `ep` and `fsdp` count GPUs across all hosts. `ep` must divide four or be a multiple of four.
+- The trainer stops at startup if its hosts do not share one NVLink fabric.
+- Other GPU types support one trainer node.
