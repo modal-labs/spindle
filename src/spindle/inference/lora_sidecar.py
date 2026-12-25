@@ -509,11 +509,13 @@ def _relay(
 
     async def cleanup() -> None:
         try:
-            await upstream.aclose()
             if not finished:
                 await _abort(client, rid)
         finally:
-            forget(rid)
+            try:
+                await upstream.aclose()
+            finally:
+                forget(rid)
 
     return ClosingStreamingResponse(
         body(),

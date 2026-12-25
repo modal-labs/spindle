@@ -1,5 +1,6 @@
 import asyncio
 import json
+from collections.abc import AsyncIterator
 
 import httpx
 import pytest
@@ -788,20 +789,30 @@ def test_openai_routes_resolve_the_adapter_and_stream_through(tmp_path) -> None:
         assert "weight_version" not in payload
 
 
-def test_openai_stream_left_before_it_starts_aborts_the_generation(tmp_path) -> None:
+@pytest.mark.parametrize("disconnect_at", ["http.response.start", "http.response.body"])
+@pytest.mark.parametrize("close_fails", [False, True])
+def test_openai_stream_disconnect_aborts_the_generation(
+    tmp_path, disconnect_at: str, close_fails: bool
+) -> None:
     async def scenario():
+        generated = []
         aborted = []
 
-        async def events():
-            yield b"data: {}\n\n"
-            await asyncio.Event().wait()
+        class Events(httpx.AsyncByteStream):
+            async def __aiter__(self) -> AsyncIterator[bytes]:
+                yield b"data: {}\n\n"
+
+            async def aclose(self) -> None:
+                if close_fails:
+                    raise httpx.CloseError("upstream close failed")
 
         def upstream(request):
             if request.url.path == "/abort_request":
                 aborted.append(json.loads(request.content)["rid"])
                 return httpx.Response(200, json={})
+            generated.append(json.loads(request.content)["rid"])
             return httpx.Response(
-                200, content=events(), headers={"content-type": "text/event-stream"}
+                200, stream=Events(), headers={"content-type": "text/event-stream"}
             )
 
         app = create_app(
@@ -818,7 +829,7 @@ def test_openai_stream_left_before_it_starts_aborts_the_generation(tmp_path) -> 
             await asyncio.Event().wait()
 
         async def send(message):
-            if message["type"] == "http.response.start":
+            if message["type"] == disconnect_at:
                 raise OSError("client disconnected")
 
         scope = {
@@ -836,10 +847,11 @@ def test_openai_stream_left_before_it_starts_aborts_the_generation(tmp_path) -> 
             "server": ("sidecar", 8000),
         }
         async with app.router.lifespan_context(app):
-            with pytest.raises(ClientDisconnect):
+            with pytest.raises(httpx.CloseError if close_fails else ClientDisconnect):
                 await app(scope, receive, send)
             assert app.state.routing_requests == {}
-        assert len(aborted) == 1 and aborted[0].startswith("spindle-")
+        assert len(generated) == 1
+        assert aborted == generated
 
     asyncio.run(scenario())
 
