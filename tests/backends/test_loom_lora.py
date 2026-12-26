@@ -13,7 +13,6 @@ from unittest.mock import Mock
 import pytest
 import torch
 from safetensors.torch import load_file, save_file
-from stitch.types import VersionRef
 from tinker import AdamParams, Datum, LoraConfig, ModelInput, TensorData
 
 from spindle.backends.contract import ForwardBatch, ForwardItem, ModelSpec
@@ -21,7 +20,6 @@ from spindle.backends.loom_config import LoomBackendConfig
 from spindle.backends.loom_hf_checkpoint import peft_tensors
 from spindle.deployments import DeploymentConfig, config_path, load
 from spindle.errors import BackendFailed, EngineSaturated
-from spindle.inference.bulletin import SnapshotBulletin
 
 loom = pytest.importorskip("loom")
 
@@ -306,8 +304,12 @@ def test_sampler_export_survives_unload(backend: LoomBackend, tmp_path: Path) ->
     backend.capture_sampler_snapshot("a", "capture", 7)
     backend.unload_model("a")
     backend.publish_sampler_snapshot("capture")
-    path = SnapshotBulletin(tmp_path / "bulletin").resolve(VersionRef("a", 7))
-    weights = load_file(path / "adapter_model.safetensors")
+    sw_dir = tmp_path / "bulletin" / "a" / "sampler_weights"
+    version_dirs = [
+        p for p in sw_dir.iterdir() if p.is_dir() and p.name.startswith(".v000007-")
+    ]
+    assert len(version_dirs) == 1
+    weights = load_file(version_dirs[0] / "adapter_model.safetensors")
     prefix = "base_model.model.model.layers.0.mlp.experts.gate_proj"
     assert weights[f"{prefix}.lora_A.weight"].shape == (1, 4, 64)
     assert weights[f"{prefix}.lora_B.weight"].shape == (4, 64, 4)

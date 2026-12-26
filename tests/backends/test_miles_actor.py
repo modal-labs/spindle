@@ -112,6 +112,8 @@ def _load_actor(monkeypatch):
     importlib.import_module("spindle.backends.score_centering")
     importlib.import_module("spindle.backends.miles_runtime.moe_permute")
     importlib.import_module("spindle.backends.miles_runtime.out_of_memory")
+    importlib.import_module("spindle.backends.miles_runtime.native_checkpoint")
+    importlib.import_module("spindle.backends.stitch_adapters")
     monkeypatch.delitem(
         sys.modules, "spindle.backends.miles_runtime.actor_shared", raising=False
     )

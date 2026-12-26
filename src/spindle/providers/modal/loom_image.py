@@ -25,3 +25,19 @@ base_image = (
 image = base_image.pip_install(LOOM_PACKAGE).add_local_python_source(
     "spindle", ignore=ignore_config_source
 )
+
+# Loom v0.4.0 + PR #166 (rank-local streaming weight and LoRA iterators)
+LOOM_V040_EXPORT_COMMIT = "48fe0169fcfc438ded5f271643d7ddee70e48091"
+LOOM_V040_EXPORT_PACKAGE = (
+    f"loom @ git+https://github.com/modal-labs/loom.git@{LOOM_V040_EXPORT_COMMIT}"
+)
+MILES_GPU_DELTA_COMMIT = "d1d88712d0d4390d58357aa516b36006e2e0f352"
+MILES_GPU_DELTA_PACKAGE = (
+    "miles-gpu-delta @ git+https://github.com/modal-projects/miles.git"
+    f"@{MILES_GPU_DELTA_COMMIT}#subdirectory=packages/miles-gpu-delta"
+)
+image_v040_export = (
+    base_image.env({"SPINDLE_SOURCE_LOOM": LOOM_V040_EXPORT_COMMIT})
+    .pip_install(LOOM_V040_EXPORT_PACKAGE, MILES_GPU_DELTA_PACKAGE)
+    .add_local_python_source("spindle", ignore=ignore_config_source)
+)

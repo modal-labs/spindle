@@ -34,10 +34,15 @@ from miles.ray.specs import train as train_specs
 from miles.utils import distributed_utils
 from miles.utils.replay_base import routing_replay_manager
 from miles.utils.workers.rpc.common.metadata import rpc
-from stitch.types import VersionRef
 
 from spindle.backends.score_centering import REPLAY_LOSSES
-from spindle.inference.bulletin import SnapshotBulletin
+from spindle.backends.stitch_adapters import (
+    CoalescedCommitter,
+    StitchAdapterPublisher,
+    adapters_root_from_env,
+    lora_sync_mode_from_env,
+    resolve_stitch_control_from_env,
+)
 
 from .actor_shared import (
     ProfiledActor,
@@ -185,19 +190,39 @@ class SpindleMilesTrainRayActor(ProfiledActor, MultiLoRATrainRayActor):
         bulletin_root: str,
         bulletin_volume: str | None = None,
     ) -> None:
-        """Publish rank-0 tmpfs sampler export to the bulletin volume and remove tmpfs."""
+        """Publish rank-0 tmpfs sampler export via Stitch MultiLoraSync and remove tmpfs."""
         if not _valid_capture_id(capture_id):
             raise ValueError(f"invalid sampler capture id: {capture_id!r}")
         directory = _SAMPLER_CAPTURE_ROOT / capture_id
         try:
             validate_adapter(directory, checkpoint=False)
-            commit = (
-                (lambda: modal.Volume.from_name(bulletin_volume).commit())
-                if bulletin_volume is not None
-                else None
+            publisher = getattr(self, "_stitch_publisher", None)
+            if publisher is None:
+                mode = lora_sync_mode_from_env()
+                adapters_root = adapters_root_from_env(bulletin_root)
+                committer = (
+                    CoalescedCommitter(
+                        lambda: modal.Volume.from_name(
+                            bulletin_volume, version=2
+                        ).commit()
+                    )
+                    if bulletin_volume is not None
+                    else None
+                )
+                publisher = StitchAdapterPublisher(
+                    adapters_root,
+                    mode=mode,
+                    commit=committer.commit if committer is not None else None,
+                    resolve_control=lambda: resolve_stitch_control_from_env(mode),
+                    codec="auto",
+                )
+                self._stitch_publisher = publisher
+            publisher.publish_dir(
+                model_id,
+                int(publish_version),
+                directory,
+                capture_id=capture_id,
             )
-            bulletin = SnapshotBulletin(bulletin_root, commit=commit)
-            bulletin.publish(VersionRef(model_id, int(publish_version)), directory)
         finally:
             shutil.rmtree(directory, ignore_errors=True)
 

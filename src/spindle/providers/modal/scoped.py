@@ -1,41 +1,42 @@
-"""Factories for a scoped app and its zero-minimum pinned sampler apps."""
+"""Factories for a scoped app and its Stitch v0.2.1 FFT sampler pools."""
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
-import threading
 import time
 import uuid
 from dataclasses import asdict, replace
 from types import SimpleNamespace
+from typing import Any
 
 import modal
 from fastapi import HTTPException
 from huggingface_hub import snapshot_download
 from modal.config import config
+from stitch import (
+    PoolConfig,
+    RunConfig,
+    SGLangConfig,
+    StitchClient,
+    create_run,
+    stop_run,
+)
 
 from spindle.control_plane import create_control_plane_app
 from spindle.engines import Engine, gpu_count
+from spindle.inference.fft_bulletin import FFTSnapshotBulletin, VersionRef
 from spindle.inference.sampling import sample_task
-from spindle.inference.serving import (
-    SGLANG_ENV,
-    retire_container,
-    start_fft_sidecar,
-    start_sglang,
-    supervise_children,
-    terminate,
-    wait_http,
-)
-from spindle.providers.modal.scoped_pool import set_minimum
+from spindle.inference.serving import SGLANG_ENV
 from spindle.telemetry.otlp import sample_trace
 
 from .app_tags import app_tags
 from .checkpoint_storage import ModalCheckpointStorage
 from .engines import ModalEnginePlatform
-from .fft_pool import proxy_auth_headers
+from .fft_pool import fft_versions_root, proxy_auth_headers
 from .image_dependencies import CORE_PACKAGES, STITCH_PACKAGE, TINKER_PACKAGE
 from .kernel_cache import KERNEL_CACHE_ENV, KERNEL_CACHE_ROOT, kernel_cache_volume
 from .kv import ModalSessionKeyValueStores, shared_kv
@@ -46,8 +47,10 @@ from .sampler_storage import ModalSamplerStorage
 from .scoped_assignment import claim_model
 from .scoped_control import ScopedControlPlane
 from .scoped_pins import forget_pin_route, pin_demand, publish_pin, touch_pin
-from .scoped_pool import ScopedFlashPool
 from .serve import run_engine_with_backend
+
+ASSETS_VOLUME_NAME = "spindle-model-assets"
+BULLETIN_VOLUME_NAME = "spindle-snapshot-bulletin"
 
 
 def control_image(*extra_packages):
@@ -65,105 +68,115 @@ def control_image(*extra_packages):
     )
 
 
-class _ScopedSampler:
-    sidecar = None
-    sglang = None
-    shutdown = None
-
-    @modal.enter()
-    def start(self) -> None:
-        self.shutdown = threading.Event()
-        settings = json.loads(os.environ["SPINDLE_SCOPED_SAMPLER"])
-        registry_name = settings["registry_name"]
-        slot = settings["slot"]
-        run_id = settings["model_id"]
-        if slot is not None:
-            run_id = modal.Dict.from_name(registry_name)[f"slot:{slot}"]
-        self.sglang = start_sglang(
-            settings["model_path"],
-            port=8001,
-            context_length=settings["context_length"],
-            max_loras_per_batch=1,
-            max_loaded_loras=1,
-            max_lora_rank=1,
-            parallel_world_size=settings["parallel_world_size"],
-            enable_lora=False,
-            weight_update_staging="cpu",
-            **settings["sampling"],
-        )
-        wait_http("http://127.0.0.1:8001/health", self.sglang, 1800)
-        self.sidecar = start_fft_sidecar(
-            port=8000,
-            sglang_port=8001,
-            bulletin_root="/bulletin",
-            bulletin_volume=settings["bulletin_volume"],
-            run_id=run_id,
-            pinned_version=settings["version"],
-            scoped_registry=registry_name if slot is not None else None,
-        )
-        self.supervisor = supervise_children(
-            self.sglang,
-            self.sidecar,
-            stop=self.shutdown,
-            on_exit=retire_container,
-        )
-        wait_http("http://127.0.0.1:8000/health", self.sidecar, 1800)
-
-    @modal.exit()
-    def stop(self) -> None:
-        if self.shutdown is not None:
-            self.shutdown.set()
-        terminate(self.sidecar)
-        terminate(self.sglang)
+def _scalar_resource(value):
+    return value[0] if isinstance(value, tuple) else value
 
 
-def register_sampler(
-    app,
-    *,
-    engine,
-    image,
-    assets,
-    bulletin,
-    registry_name,
-    slot,
-    model_id,
-    version,
-    pool,
-    proxy_secret,
-    name,
-):
-    sampling = asdict(engine.sampling)
-    sampling.pop("target_concurrency")
-    settings = {
-        "model_path": engine.training.hf_checkpoint,
-        "context_length": engine.training.seq_length,
-        "parallel_world_size": gpu_count(engine.sampler_gpu),
-        "sampling": sampling,
-        "bulletin_volume": bulletin.name,
-        "registry_name": registry_name,
-        "slot": slot,
-        "model_id": model_id,
-        "version": version,
+def _scoped_server_args(engine: Engine) -> dict[str, str]:
+    world = gpu_count(engine.sampler_gpu)
+    sampling = engine.sampling
+    args: dict[str, str] = {
+        "--tp-size": str(world),
+        "--context-length": str(engine.training.seq_length),
+        "--mem-fraction-static": str(sampling.memory_fraction),
+        "--max-running-requests": str(sampling.max_running_requests),
+        "--schedule-policy": sampling.schedule_policy,
     }
+    dp_size = world // sampling.tensor_parallel_size
+    if dp_size > 1:
+        args["--dp-size"] = str(dp_size)
+        args["--enable-dp-attention"] = ""
+    if sampling.expert_parallel_size > 1:
+        args["--ep-size"] = str(sampling.expert_parallel_size)
+        moe_dp = world // (
+            sampling.expert_parallel_size * sampling.expert_tensor_parallel_size
+        )
+        if moe_dp > 1:
+            args["--moe-dp-size"] = str(moe_dp)
+    if sampling.max_queued_requests is not None:
+        args["--max-queued-requests"] = str(sampling.max_queued_requests)
+    return args
 
-    # Latest min is activated only after its model has been assigned.
-    return app.server(
-        name=name,
-        include_source=False,
+
+def build_scoped_stitch_run_config(
+    engine: Engine,
+    *,
+    run_id: str,
+    model_id: str,
+    pool,
+    image: str,
+) -> RunConfig:
+    model_path = engine.training.hf_checkpoint or (
+        "/assets/" + engine.model.rsplit("/", 1)[-1]
+    )
+    return RunConfig(
+        run_id=run_id,
         image=image,
-        gpu=engine.sampler_gpu,
-        cpu=engine.sampler_cpu,
-        memory=engine.sampler_memory,
-        env={**SGLANG_ENV, "SPINDLE_SCOPED_SAMPLER": json.dumps(settings)},
-        volumes={"/assets": assets, "/bulletin": bulletin},
-        min_containers=0,
-        max_containers=pool.max_containers,
-        scaledown_window=pool.scaledown_window,
-        target_concurrency=engine.sampling.target_concurrency,
-        startup_timeout=1800,
-        exit_grace_period=120,
-        port=8000,
-    )(_ScopedSampler)
+        volumes={
+            "/assets": ASSETS_VOLUME_NAME,
+            "/bulletin": BULLETIN_VOLUME_NAME,
+        },
+        checkpoint=model_path,
+        versions=fft_versions_root(model_id),
+        engine=SGLangConfig(
+            server_args=_scoped_server_args(engine),
+            env=dict(SGLANG_ENV),
+            pause_mode="in_place",
+        ),
+        pool=PoolConfig(
+            gpu=engine.sampler_gpu,
+            cpu=_scalar_resource(engine.sampler_cpu),
+            memory=_scalar_resource(engine.sampler_memory),
+            min_containers=int(pool.min_containers),
+            max_containers=int(pool.max_containers),
+            scaledown_window=int(pool.scaledown_window),
+            target_concurrency=float(engine.sampling.target_concurrency),
+            startup_timeout=1800,
+            exit_grace_period=120,
+            autoscale=False,
+        ),
+    )
+
+
+def deploy_scoped_stitch_pool(
+    engine: Engine,
+    *,
+    run_id: str,
+    model_id: str,
+    version: int | None,
+    latest: bool,
+    pool,
+    image: str,
+) -> dict[str, Any]:
+    run_config = build_scoped_stitch_run_config(
+        engine, run_id=run_id, model_id=model_id, pool=pool, image=image
+    )
+    run = create_run(run_config)
+    client = StitchClient(run.url, timeout=60.0)
+    if latest or not version:
+        start_version = -1
+        reply = client.start(-1)
+    else:
+        start_version = int(version)
+        ref = VersionRef(model_id, start_version)
+        try:
+            pub = FFTSnapshotBulletin("/bulletin").publication_payload(ref)
+        except FileNotFoundError:
+            pub = {
+                "manifest": f"updates/{ref.identity}/model.safetensors.index.json",
+                "path": f"updates/{ref.identity}",
+                "version": start_version,
+                "base_version": start_version - 1,
+            }
+        reply = client.start(start_version, publication=pub)
+    return {
+        "url": str(reply["inference_url"]).rstrip("/"),
+        "control_url": run.url.rstrip("/"),
+        "run_id": run_id,
+        "app_name": run.app_name,
+        "start_id": str(reply["start_id"]),
+        "start_version": start_version,
+    }
 
 
 def _run_trainer(instance_id: str) -> None:
@@ -189,7 +202,7 @@ def _run_trainer(instance_id: str) -> None:
             "SPINDLE_DEFINITION_REVISION": revision,
             "SPINDLE_CHECKPOINT_VOLUME": settings["checkpoint_volume"],
             "SPINDLE_BULLETIN_ROOT": "/bulletin",
-            "SPINDLE_BULLETIN_VOLUME": "spindle-snapshot-bulletin",
+            "SPINDLE_BULLETIN_VOLUME": BULLETIN_VOLUME_NAME,
             "SPINDLE_SCOPED_REGISTRY": os.environ["SPINDLE_SCOPED_REGISTRY"],
         },
     )
@@ -220,9 +233,9 @@ def build_app(
     image = control_image()
     trainer_image = engine.trainer_image or default_trainer_image
     sampler_image = engine.sampler_image or default_sampler_image
-    assets = modal.Volume.from_name("spindle-model-assets", create_if_missing=True)
+    assets = modal.Volume.from_name(ASSETS_VOLUME_NAME, create_if_missing=True)
     bulletin = modal.Volume.from_name(
-        "spindle-snapshot-bulletin", create_if_missing=True, version=2
+        BULLETIN_VOLUME_NAME, create_if_missing=True, version=2
     )
     checkpoints = modal.Volume.from_name(
         checkpoint_volume_name, create_if_missing=True, version=2
@@ -283,40 +296,6 @@ def build_app(
         secrets=[*telemetry_secrets, api_secret, proxy_secret],
     )(_run_trainer)
 
-    servers = [
-        register_sampler(
-            app,
-            engine=engine,
-            image=sampler_image,
-            assets=assets,
-            bulletin=bulletin,
-            registry_name=registry_name,
-            slot=None,
-            model_id="base",
-            version=0,
-            pool=pinned,
-            proxy_secret=proxy_secret,
-            name="base_sampler",
-        )
-    ]
-    servers.extend(
-        register_sampler(
-            app,
-            engine=engine,
-            image=sampler_image,
-            assets=assets,
-            bulletin=bulletin,
-            registry_name=registry_name,
-            slot=i,
-            model_id=None,
-            version=None,
-            pool=latest,
-            proxy_secret=proxy_secret,
-            name="latest_sampler" if max_trainers == 1 else f"latest_sampler_{i}",
-        )
-        for i in range(max_trainers)
-    )
-
     async def spawn_engine(definition_id, instance_id):
         call = await trainer.spawn.aio(instance_id)
         return call.object_id
@@ -334,6 +313,8 @@ def build_app(
         registry = modal.Dict.from_name(registry_name)
         if action == "close":
             await registry.put.aio("closing", True)
+            for run_id in await registry.get.aio("stitch_runs") or []:
+                await asyncio.to_thread(stop_run, run_id, clear_state=True)
             return
         if action == "forget_pin_route":
             return await forget_pin_route(registry, model_id, route)
@@ -351,13 +332,60 @@ def build_app(
                     raise RuntimeError("trainer failed during warmup")
                 await asyncio.sleep(2)
             raise TimeoutError("trainer warmup exceeded deadline")
-        if action == "claim":
-            route = await claim_model(
-                registry, shared_kv(), engines, engine.name, model_id
+        if action == "base":
+            existing = await registry.get.aio("base_route")
+            if existing:
+                return existing
+            run_id = f"{name}-base"
+            image_id = await registry.get.aio("sampler_image_id")
+            deployed = await asyncio.to_thread(
+                deploy_scoped_stitch_pool,
+                engine,
+                run_id=run_id,
+                model_id="base",
+                version=0,
+                latest=False,
+                pool=pinned,
+                image=image_id,
             )
-            if latest.min_containers:
-                await set_minimum.aio(route["function_id"], latest.min_containers)
-            return route
+            runs = list(await registry.get.aio("stitch_runs") or [])
+            if run_id not in runs:
+                runs.append(run_id)
+                await registry.put.aio("stitch_runs", runs)
+            await registry.put.aio("base_route", deployed)
+            return deployed
+        if action == "claim":
+            previous = await registry.get.aio("slot:0")
+            if not await registry.get.aio("routes"):
+                await registry.put.aio("routes", [{}, {}])
+            await claim_model(registry, shared_kv(), engines, engine.name, model_id)
+            if previous and previous != model_id:
+                old_route = await registry.get.aio("model:" + previous)
+                if isinstance(old_route, dict) and old_route.get("run_id"):
+                    await asyncio.to_thread(
+                        stop_run, old_route["run_id"], clear_state=True
+                    )
+            current_route = await registry.get.aio("model:" + model_id)
+            if not (isinstance(current_route, dict) and current_route.get("url")):
+                digest = hashlib.sha256(str(model_id).encode()).hexdigest()[:10]
+                run_id = f"{name}-{digest}-latest"
+                image_id = await registry.get.aio("sampler_image_id")
+                current_route = await asyncio.to_thread(
+                    deploy_scoped_stitch_pool,
+                    engine,
+                    run_id=run_id,
+                    model_id=str(model_id),
+                    version=0,
+                    latest=True,
+                    pool=latest,
+                    image=image_id,
+                )
+                runs = list(await registry.get.aio("stitch_runs") or [])
+                if run_id not in runs:
+                    runs.append(run_id)
+                    await registry.put.aio("stitch_runs", runs)
+                await registry.put.aio("model:" + model_id, current_route)
+            return current_route
 
         if action == "pin_demand":
             return await pin_demand(registry, now=time.time(), routes=route)
@@ -383,7 +411,7 @@ def build_app(
         if await registry.get.aio("closing"):
             raise RuntimeError("deployment is closing")
         if model_id is None:
-            return (await registry.get.aio("routes"))[0]
+            return await manage.remote.aio("base")
         if is_latest:
             if await registry.get.aio("slot:0") != model_id:
                 raise HTTPException(
@@ -420,7 +448,7 @@ def build_app(
             route = await route_for(
                 task["model_id"], task.get("publish_version"), task.get("latest")
             )
-            gateway = ScopedFlashPool(route).gateway_url()
+            gateway = route["url"].rstrip("/")
         try:
             stats = {}
             with sample_trace(task, stats):
@@ -445,7 +473,6 @@ def build_app(
                 except Exception:
                     # A cleanup outage must not discard a completed sample.
                     # The bounded lease still permits eventual reclamation.
-
                     logging.getLogger(__name__).exception(
                         "pinned lease release failed; lease will expire"
                     )
@@ -508,4 +535,4 @@ def build_app(
             checkpoint_volume=checkpoint_volume_name,
         )
 
-    return app, api, manage, servers, prepare_assets, sampler_image
+    return app, api, manage, [], prepare_assets, sampler_image

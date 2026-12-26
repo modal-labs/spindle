@@ -35,7 +35,6 @@ from spindle.deployments import (
 )
 from spindle.providers.modal.deployment_apps import (
     build_inference_app,
-    build_rollout_app,
     build_sampler_image,
     build_trainer_app,
 )
@@ -50,8 +49,14 @@ from spindle.providers.modal.deployment_configs import (
     start_weights_download,
     write_registry,
 )
-from spindle.providers.modal.fft_pool import FFTPoolSpec
-from spindle.providers.modal.lora_pool import LoraPoolSpec
+from spindle.providers.modal.fft_pool import (
+    FFTPoolSpec,
+    stop_pool as stop_fft_pool,
+)
+from spindle.providers.modal.lora_pool import (
+    LoraPoolSpec,
+    stop_pool as stop_lora_pool,
+)
 from spindle.usage import attribute_cost, row_from, usage_window
 from spindle.version import __version__, deployment_tag, source_commit
 
@@ -215,10 +220,12 @@ def deploy(configs, *, refresh_trainers=(), refresh_inference=(), run_steps=None
             if pool.frontend == platform["frontend"] and not app_is_missing(
                 pool.app_name, environment
             ):
-                app_id = frontend_app_id(platform["frontend"], environment)
-                build_rollout_app(deployment, pool, platform, frontend_app_id=app_id)[
-                    0
-                ].deploy(environment_name=environment, tag=deployment_tag())
+                # Stitch RunConfigs are immutable per run_id; stop the old
+                # pool so the next trainer/request provisions the new config.
+                if isinstance(pool, LoraPoolSpec):
+                    stop_lora_pool(pool)
+                else:
+                    stop_fft_pool(pool)
 
     def register():
         # An older frontend serves recipes without a registry; carry them over.
@@ -320,12 +327,19 @@ def deployment_apps(frontend, environment):
             command, check=True, capture_output=True, text=True, env=environment_vars
         ).stdout
     )
-    prefixes = [f"{frontend}-{role}-" for role in APP_ROLES]
+    role_prefixes = [
+        (f"{frontend}-{role}-", index) for index, role in enumerate(APP_ROLES, 1)
+    ]
+    role_prefixes.append((f"stitch-{frontend}-fft-", APP_ROLES.index("fft") + 1))
+    role_prefixes.append((f"stitch-{frontend}-lora-", APP_ROLES.index("lora") + 1))
 
     def rank(name):
         if name == frontend:
             return 0
-        return next((i for i, p in enumerate(prefixes, 1) if name.startswith(p)), None)
+        return next(
+            (order for prefix, order in role_prefixes if name.startswith(prefix)),
+            None,
+        )
 
     names = {
         row["description"] or ""
@@ -628,7 +642,8 @@ def billed_app_costs(
     for item in report:
         name = item.description
         created = any(
-            name == frontend or name.startswith(f"{frontend}-{role}-")
+            name == frontend
+            or name.startswith((f"{frontend}-{role}-", f"stitch-{frontend}-{role}-"))
             for frontend in frontends
             for role in APP_ROLES
         )

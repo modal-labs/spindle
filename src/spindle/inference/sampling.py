@@ -7,11 +7,11 @@ import random
 import socket
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
-from stitch.publish import constrain_request
-from stitch.types import VersionRef
+
+from spindle.deployments import LORA_SYNC_MODES
 
 if TYPE_CHECKING:
     from .native_router import NativeRouter as Router
@@ -21,7 +21,9 @@ from spindle.telemetry.sample_stats import SampleAttempt, event_sink, timing_met
 from spindle.telemetry.http_trace import HTTPTrace
 from spindle.stability import (
     CapturePlan,
+    CaptureStore,
     StabilityInfo,
+    extract_captured_sequence,
     parse_stability_request,
 )
 from spindle.stability.config import sampling_filter_state
@@ -76,7 +78,16 @@ async def sample_task(
     session_id: str | None = None,
     on_event: Callable[[dict], None] | None = None,
     router: Router | None = None,
+    lora_sync_mode: Literal["in_place", "snapshot"] | None = None,
+    lora_adapters_root: str | None = None,
+    capture_store: CaptureStore | None = None,
+    capture_num_layers: int | None = None,
+    capture_experts_per_token: int | None = None,
 ) -> dict[str, Any]:
+    if lora_sync_mode is not None and lora_sync_mode not in LORA_SYNC_MODES:
+        raise ValueError(
+            f"lora_sync_mode must be one of {LORA_SYNC_MODES}, got {lora_sync_mode!r}"
+        )
     request = task["payload"]
     try:
         prompt, images = _prompt_tokens(request["prompt"], image_token_id)
@@ -228,6 +239,11 @@ async def sample_task(
                     base_headers=headers,
                     request_timeout=timeout,
                     router=router,
+                    lora_sync_mode=lora_sync_mode,
+                    lora_adapters_root=lora_adapters_root,
+                    capture_store=capture_store,
+                    capture_num_layers=capture_num_layers,
+                    capture_experts_per_token=capture_experts_per_token,
                 )
                 for index in range(num_samples)
             )
@@ -243,6 +259,14 @@ async def sample_task(
     sequences = [_sequence(output) for output in outputs]
     if stats is not None:
         meta = outputs[0].get("meta_info") or {}
+        version_start, version_end = _parse_weight_version_range(meta)
+        if (
+            lora_sync_mode == "snapshot"
+            and model_id is not None
+            and version is not None
+            and (version_start is None or version_start < 0)
+        ):
+            version_start = version_end = int(version)
         stats.update(sequence_stats[0])
         stats["sequence_stats"] = sequence_stats
         stats["wait_s"] = sum(row.get("wait_s", 0.0) for row in sequence_stats)
@@ -255,9 +279,13 @@ async def sample_task(
                 for output in outputs
             ),
             generated_tokens=sum(len(sequence["tokens"]) for sequence in sequences),
-            version_served_start=meta.get("weight_version_start"),
-            version_served_end=meta.get("weight_version_end"),
+            version_served_start=version_start,
+            version_served_end=version_end,
         )
+        if "weight_version" in meta:
+            stats["weight_version"] = meta["weight_version"]
+        if "weight_versions" in meta:
+            stats["weight_versions"] = meta["weight_versions"]
     response: dict[str, Any] = {"type": "sample", "sequences": sequences}
     unscored = [None] * logprob_start_len
     if prompt_logprobs:
@@ -304,6 +332,11 @@ async def _sample_one(
     base_headers: dict | None = None,
     request_timeout: float = 3000.0,
     router: Router | None = None,
+    lora_sync_mode: Literal["in_place", "snapshot"] | None = None,
+    lora_adapters_root: str | None = None,
+    capture_store: CaptureStore | None = None,
+    capture_num_layers: int | None = None,
+    capture_experts_per_token: int | None = None,
 ) -> dict[str, Any]:
     body: dict[str, Any] = {
         "input_ids": prompt,
@@ -324,8 +357,16 @@ async def _sample_one(
         body["sampling_logprobs_mode"] = sampling_logprobs_mode or "support"
     if replay_flags["return_routed_experts"]:
         body["routed_experts_start_len"] = routed_experts_start_len
-    if capture_spec is not None:
+    if capture_spec is not None and capture_store is None:
         body["_spindle_capture"] = capture_spec
+    elif capture_spec is not None and capture_spec.get("plan", {}).get(
+        "use_output_top_logprobs"
+    ):
+        # SGLang can return the top 32 without filtering the sampling distribution.
+        body.pop("sampling_logprobs_mode", None)
+        body.pop("return_sampling_mask", None)
+        prompt_top = int(body.get("top_logprobs_num", 0))
+        body["top_logprobs_num"] = max(32, prompt_top)
     if cache_affinity_id is not None:
         body["session_id"] = cache_affinity_id
     if prompt_logprobs or topk_prompt_logprobs:
@@ -338,7 +379,16 @@ async def _sample_one(
     if model_id is not None:
         if version is None:
             raise ValueError("trained-model sampling requires a publish version")
-        body["weight_run_id"] = model_id
+        if lora_sync_mode == "in_place":
+            body["lora_path"] = model_id
+        elif lora_sync_mode == "snapshot":
+            if not lora_adapters_root:
+                raise ValueError("snapshot LoRA sampling requires lora_adapters_root")
+            lora_name = f"{model_id}/sampler_weights/{int(version)}"
+            body["lora_path"] = lora_name
+            body["lora_backfill_paths"] = {
+                lora_name: f"{lora_adapters_root.rstrip('/')}/{lora_name}"
+            }
     loop = asyncio.get_running_loop()
     started_at = loop.time()
     deadline = started_at + retry_timeout
@@ -385,13 +435,6 @@ async def _sample_one(
             "Modal-Session-ID": modal_session_id,
             ACCEPT_VERSION_HEADERS_HEADER: "1",
         }
-        if model_id is not None:
-            constrain_request(
-                body,
-                headers,
-                latest=int(version) if latest else None,  # ty: ignore[invalid-argument-type]
-                exact=None if latest else int(version),  # ty: ignore[invalid-argument-type]
-            )
         physical_attempt += 1
         observation = SampleAttempt(
             on_event,
@@ -409,7 +452,7 @@ async def _sample_one(
         try:
             if router is not None:
                 dispatched = await router.dispatch(
-                    VersionRef(str(model_id), int(version)).identity,  # ty: ignore[invalid-argument-type]
+                    f"{model_id}-v{int(version)}",  # ty: ignore[invalid-argument-type]
                     routing_session_id,
                     request_id=observation.id,
                     body=body,
@@ -456,6 +499,7 @@ async def _sample_one(
                     response.status_code == 404
                     and (router is not None or not isinstance(gateway, str))
                 )
+                or (lora_sync_mode is not None and _is_missing_adapter_error(response))
             )
             if not retryable:
                 if response.status_code == 400:
@@ -473,7 +517,12 @@ async def _sample_one(
                     **timing_metadata(result.get("meta_info") or {}),
                 )
                 version_error = (
-                    _response_version_error(result, int(version), minimum=latest)
+                    _response_version_error(
+                        result,
+                        int(version),
+                        minimum=latest,
+                        lora_sync_mode=lora_sync_mode,
+                    )
                     if model_id is not None and version is not None
                     else None
                 )
@@ -492,6 +541,15 @@ async def _sample_one(
                             flush=True,
                         )
                     attempt_result["ok"] = True
+                    if capture_store is not None and capture_spec is not None:
+                        await _store_stability_capture(
+                            capture_store,
+                            result,
+                            prompt,
+                            capture_spec,
+                            num_layers=capture_num_layers,
+                            experts_per_token=capture_experts_per_token,
+                        )
                     if stats is not None:
                         stats["reroutes"] = stats.get("reroutes", 0) + reroute_attempt
                         stats["upstream"] = gateway_url
@@ -541,8 +599,14 @@ async def openai_task(
     retry_timeout: float = OPENAI_RETRY_TIMEOUT_SECONDS,
     on_wait: Callable[[], Awaitable[None]] | None = None,
     stats: dict[str, Any] | None = None,
+    lora_sync_mode: Literal["in_place", "snapshot"] | None = None,
+    lora_adapters_root: str | None = None,
 ) -> AsyncIterator[dict[str, Any] | bytes]:
     """Forward one OpenAI-compatible request. Yields the status, then the body."""
+    if lora_sync_mode is not None and lora_sync_mode not in LORA_SYNC_MODES:
+        raise ValueError(
+            f"lora_sync_mode must be one of {LORA_SYNC_MODES}, got {lora_sync_mode!r}"
+        )
     route = task["payload"]["route"]
     body = dict(task["payload"]["body"])
     _check_chat_media(body.get("messages"), accepts_images)
@@ -566,14 +630,16 @@ async def openai_task(
     model_id = task.get("model_id")
     if model_id is not None:
         version = int(task["publish_version"])
-        latest = bool(task.get("latest"))
-        body["weight_run_id"] = model_id
-        constrain_request(
-            body,
-            headers,
-            latest=version if latest else None,
-            exact=None if latest else version,
-        )
+        if lora_sync_mode == "in_place":
+            body["model"] = f"default:{model_id}"
+        elif lora_sync_mode == "snapshot":
+            if not lora_adapters_root:
+                raise ValueError("snapshot LoRA sampling requires lora_adapters_root")
+            lora_name = f"{model_id}/sampler_weights/{version}"
+            body["model"] = f"default:{lora_name}"
+            body["lora_backfill_paths"] = {
+                lora_name: f"{lora_adapters_root.rstrip('/')}/{lora_name}"
+            }
     loop = asyncio.get_running_loop()
     deadline = loop.time() + retry_timeout
     delay = RETRY_INITIAL_DELAY_SECONDS
@@ -772,6 +838,48 @@ def _conversation_affinity_id(task: dict[str, Any], prompt: list[int]) -> str | 
     return f"conversation-{digest.hexdigest()[:32]}"
 
 
+async def _store_stability_capture(
+    store: CaptureStore,
+    body: dict[str, Any],
+    input_ids: list[int],
+    spec: dict[str, Any],
+    *,
+    num_layers: int | None = None,
+    experts_per_token: int | None = None,
+) -> None:
+    meta = body.setdefault("meta_info", {})
+    plan = CapturePlan.model_validate(spec["plan"])
+    if plan.use_output_top_logprobs:
+        top = meta.pop("output_top_logprobs", None)
+        selected = meta.get("output_token_logprobs")
+        if top is None or selected is None or any(not row for row in top):
+            raise ValueError("sampler did not return output top logprobs")
+        meta["output_token_sampling_mask"] = [
+            [item[1] for item in row[:32]] for row in top
+        ]
+        meta["output_token_sampling_logprobs"] = [
+            [item[0] for item in row[:32]] for row in top
+        ]
+        meta["output_token_sampling_selected_logprobs"] = [item[0] for item in selected]
+    response_tokens = [
+        _token(item) for item in (meta.get("output_token_logprobs") or ())
+    ]
+    captured = await asyncio.to_thread(
+        extract_captured_sequence,
+        meta,
+        [int(t) for t in input_ids],
+        response_tokens,
+        session_id=str(spec["session_id"]),
+        sequence_id=str(spec["sequence_id"]),
+        temperature=float(spec.get("temperature", 1.0)),
+        plan=plan,
+        num_layers=num_layers,
+        experts_per_token=experts_per_token,
+        strip_meta=True,
+    )
+    await store.write_sequence(captured)
+
+
 def _capture_plan(task: dict[str, Any]) -> CapturePlan | None:
     raw = task.get("capture_plan")
     if raw is None:
@@ -962,16 +1070,64 @@ def _apply_weight_version_headers(
     meta["weight_version_end"] = end_version
 
 
+def _is_missing_adapter_error(response: httpx.Response) -> bool:
+    if response.status_code != 400:
+        return False
+    text = response.text.lower()
+    return ("lora" in text or "adapter" in text) and any(
+        phrase in text
+        for phrase in ("not found", "not loaded", "does not exist", "no such file")
+    )
+
+
+def _parse_int_version(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if text and (text.isdigit() or (text.startswith("-") and text[1:].isdigit())):
+            return int(text)
+    return None
+
+
+def _parse_weight_version_range(
+    source: dict[str, Any],
+) -> tuple[int | None, int | None]:
+    """Read served version range from sidecar metadata or SGLang native meta_info."""
+    start = _parse_int_version(source.get("weight_version_start"))
+    end = _parse_int_version(source.get("weight_version_end"))
+    if start is not None and end is not None:
+        return start, end
+    versions = source.get("weight_versions")
+    if isinstance(versions, list) and versions:
+        parsed = [v for item in versions if (v := _parse_int_version(item)) is not None]
+        if parsed:
+            return parsed[0], parsed[-1]
+    scalar = _parse_int_version(source.get("weight_version"))
+    if scalar is not None:
+        return scalar, scalar
+    return None, None
+
+
 def _response_version_error(
     response: dict[str, Any],
     expected: int,
     *,
     minimum: bool = False,
+    lora_sync_mode: Literal["in_place", "snapshot"] | None = None,
 ) -> str | None:
     meta = response.get("meta_info")
     source = meta if isinstance(meta, dict) else response
-    start = source.get("weight_version_start")
-    end = source.get("weight_version_end")
+    start, end = _parse_weight_version_range(source)
+    if lora_sync_mode == "snapshot":
+        # Immutable snapshot directories pin the version by path; SGLang's native
+        # weight_version stays at the base engine sentinel (-1) or may be omitted.
+        if start is None or end is None or start < 0 or end < 0:
+            return None
+        if start == end == expected:
+            return None
     if isinstance(start, int) and isinstance(end, int):
         if minimum and start >= expected and end >= start:
             return None

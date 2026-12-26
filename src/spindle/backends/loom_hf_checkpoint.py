@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -12,6 +12,8 @@ import torch.distributed.checkpoint as dcp
 from safetensors.torch import load_file, save_file
 from torch import Tensor
 from torch.distributed.checkpoint.metadata import TensorStorageMetadata
+
+from .loom_config import INKLING, inkling_sampler_target
 
 if TYPE_CHECKING:
     from loom import LoRASnapshot
@@ -22,6 +24,117 @@ HF_CONFIG_FILENAME = "adapter_config.json"
 HF_OPTIMIZER_FILENAME = "optimizer.safetensors"
 
 _PREFIX = "base_model.model."
+_SHARED_OUTER_EXPERT_PROJS = frozenset(
+    {"gate_proj", "up_proj", "down_proj", "gate_up_proj"}
+)
+
+
+def _is_shared_outer_expert_lora(name: str) -> bool:
+    """True for shared-outer `*.experts.{proj}.lora_{A,B}.weight`, False for per-expert `*.experts.{e}.{proj}...`."""
+    if ".experts." not in name:
+        return False
+    after = name.split(".experts.", 1)[1]
+    head = after.split(".", 1)[0]
+    return head in _SHARED_OUTER_EXPERT_PROJS
+
+
+def _sglang_target_name(module_path: str, *, preset: str | None = None) -> str:
+    leaf = module_path.rsplit(".", 1)[-1]
+    if preset == INKLING:
+        return inkling_sampler_target(leaf)
+    if module_path.endswith(".self_attn.gate_proj"):
+        return "self_attn.gate_proj"
+    if module_path.endswith(".mlp.gate_proj"):
+        return "mlp.gate_proj"
+    return leaf
+
+
+def sglang_peft_bucket(
+    bucket: Iterable[tuple[str, Tensor]],
+) -> list[tuple[str, Tensor]]:
+    """Map one bucket of Loom-native LoRA tensors to SGLang's fast PEFT layout.
+
+    - Adds the `base_model.model.` prefix.
+    - Unsqueezes 2D shared-outer ExpertLoRA tensors (`*.experts.{proj}.lora_{A,B}.weight`)
+      to `[1, ...]` for SGLang shared-outer LoRA pools.
+    - Passes 2D per-expert inner factors (`*.experts.{e}.{proj}.{factor}.weight`)
+      straight through with zero EP all_gather.
+    - Keeps GDN `in_proj_qkv` and `in_proj_z` directly without 3x `lora_A` cloning.
+    """
+    out: list[tuple[str, Tensor]] = []
+    for name, value in bucket:
+        key = _PREFIX + name.removeprefix(_PREFIX)
+        if _is_shared_outer_expert_lora(key) and value.ndim == 2:
+            value = value.unsqueeze(0)
+        if not value.is_contiguous():
+            value = value.contiguous()
+        out.append((key, value))
+    return out
+
+
+def sglang_peft_tensors(raw: Mapping[str, Tensor]) -> dict[str, Tensor]:
+    """Map Loom-native LoRA tensors to SGLang's fast PEFT layout."""
+    return dict(sorted(sglang_peft_bucket(raw.items())))
+
+
+def sglang_peft_config(
+    meta: Mapping[str, Any],
+    *,
+    base_model: str,
+    preset: str | None = None,
+    inference_mode: bool = True,
+) -> dict[str, Any]:
+    """Build PEFT adapter_config.json for SGLang from `loom.export.lora_slot_metadata`."""
+    targets: set[str] = {
+        _sglang_target_name(path, preset=preset)
+        for path in meta.get("dense_paths") or ()
+    }
+    if meta.get("expert_bank_paths"):
+        if meta.get("expert_gated", True):
+            targets.add("gate_proj")
+        targets.add("up_proj")
+        targets.add("down_proj")
+    rank = int(meta["rank"])
+    alpha = meta.get("alpha", rank)
+    return {
+        "base_model_name_or_path": base_model,
+        "bias": "none",
+        "fan_in_fan_out": False,
+        "inference_mode": inference_mode,
+        "lora_alpha": int(alpha) if float(alpha).is_integer() else float(alpha),
+        "lora_dropout": 0.0,
+        "peft_type": "LORA",
+        "r": rank,
+        "target_modules": sorted(targets),
+        "task_type": "CAUSAL_LM",
+    }
+
+
+def sglang_peft_config_from_weights(
+    weights: Mapping[str, Tensor],
+    *,
+    base_model: str,
+    rank: int,
+    preset: str | None = None,
+    inference_mode: bool = True,
+) -> dict[str, Any]:
+    """Build SGLang PEFT adapter_config.json when only weight keys are available (legacy Loom)."""
+    targets: set[str] = set()
+    for key in weights:
+        module_path = key.rsplit(".", 2)[0]
+        targets.add(_sglang_target_name(module_path, preset=preset))
+    return {
+        "base_model_name_or_path": base_model,
+        "bias": "none",
+        "fan_in_fan_out": False,
+        "inference_mode": inference_mode,
+        "lora_alpha": rank,
+        "lora_dropout": 0.0,
+        "peft_type": "LORA",
+        "r": rank,
+        "target_modules": sorted(targets),
+        "task_type": "CAUSAL_LM",
+    }
 
 
 def peft_tensors(raw: Mapping[str, Tensor]) -> dict[str, Tensor]:

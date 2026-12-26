@@ -29,17 +29,65 @@ from .loom_hf_checkpoint import (
     HF_CHECKPOINT_FORMAT,
     HF_WEIGHTS_FILENAME,
     read_checkpoint,
+    sglang_peft_bucket,
+    sglang_peft_config,
+    sglang_peft_config_from_weights,
+    sglang_peft_tensors,
     write_checkpoint,
 )
 from .loom_sampler_publisher import (
     CapturedLoomSamplerSnapshot,
-    SubprocessSamplerPublisher,
+    StitchLoomSamplerPublisher,
+)
+from .stitch_adapters import (
+    StitchControlTarget,
+    adapters_root_from_env,
+    adapters_volume_from_env,
 )
 
 if TYPE_CHECKING:
     from loom import Trainer
 
     from .loom_lora import Adapter
+
+
+def has_loom_local_lora_export() -> bool:
+    """True when Loom PR #166 rank-local LoRA iterators are available."""
+    try:
+        from loom.export import iter_local_lora_weights, lora_slot_metadata  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def _stage_local_lora_weights(
+    model: torch.nn.Module,
+    *,
+    slot: int,
+    process_group: dist.ProcessGroup | None,
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """Stream rank-owned LoRA tensors from GPU to CPU with zero EP all_gather."""
+    from loom.export import iter_local_lora_weights, lora_slot_metadata
+
+    meta = lora_slot_metadata(model, slot=slot)
+    staged: dict[str, torch.Tensor] = {}
+    needs_sync = False
+    for bucket in iter_local_lora_weights(
+        model,
+        slot=slot,
+        dtype=torch.bfloat16,
+        preserve_live_scale=True,
+        process_group=process_group,
+    ):
+        for name, tensor in sglang_peft_bucket(bucket):
+            if tensor.is_cuda:
+                staged[name] = tensor.detach().to("cpu", non_blocking=True)
+                needs_sync = True
+            else:
+                staged[name] = tensor.detach().clone()
+    if needs_sync:
+        torch.cuda.current_stream().synchronize()
+    return staged, meta
 
 
 SUPPORTED_CHECKPOINT_FORMATS = frozenset(
@@ -213,11 +261,15 @@ class LoomSnapshots:
         base_model: str,
         revision: str | None,
         command_group: dist.ProcessGroup | None = None,
+        sampler_group: dist.ProcessGroup | None = None,
         preset: str | None = None,
         hf_checkpoint: str | None = None,
         uses_shared_outer_expert_loras: bool | None = None,
         sampler_persistence_concurrency: int = 1,
+        resolve_control: Callable[[], StitchControlTarget | None] | None = None,
+        sync_factory: Callable[..., Any] | None = None,
     ) -> None:
+        del sampler_persistence_concurrency
         self.trainer = trainer
         # The control plane expects the mount path even when the volume is a symlink.
         self.checkpoint_dir = Path(checkpoint_dir).absolute()
@@ -225,24 +277,44 @@ class LoomSnapshots:
         self.revision = revision
         self.preset = preset
         self.group = command_group
+        self.sampler_group = sampler_group
         self.writer = self.group is None or dist.get_rank(self.group) == 0
-        if not self.writer:
-            return
-        self.volume = _volume("SPINDLE_CHECKPOINT_VOLUME")
-        bulletin_volume = _volume("SPINDLE_BULLETIN_VOLUME")
-        self.loom_revision = os.environ.get("SPINDLE_SOURCE_LOOM") or None
-        self.base_weights_digest = base_weights_digest(hf_checkpoint)
-        self.uses_shared_outer_expert_loras = uses_shared_outer_expert_loras
+        self._local_lora_export = has_loom_local_lora_export()
         self._capture_lock = threading.Lock()
         self.checkpoints: dict[str, tuple[Callable[[Path], None], Path]] = {}
         self.samplers: dict[str, CapturedLoomSamplerSnapshot] = {}
+        self._resolve_control = resolve_control
+        self._sync_factory = sync_factory
+        self._sampler_publisher: StitchLoomSamplerPublisher | None = None
+        if not self.writer:
+            return
+        self.volume = _volume("SPINDLE_CHECKPOINT_VOLUME")
+        self.loom_revision = os.environ.get("SPINDLE_SOURCE_LOOM") or None
+        self.base_weights_digest = base_weights_digest(hf_checkpoint)
+        self.uses_shared_outer_expert_loras = uses_shared_outer_expert_loras
         self._checkpoint_pool = ProcessPoolExecutor(
             max_workers=1, mp_context=mp.get_context("spawn")
         )
-        self._sampler_publisher = SubprocessSamplerPublisher(
-            max_workers=sampler_persistence_concurrency,
-            commit_fn=bulletin_volume.commit if bulletin_volume is not None else None,
-        )
+
+    def _get_sampler_publisher(self, adapters_root: str) -> StitchLoomSamplerPublisher:
+        if self._sampler_publisher is None:
+            adapters_vol_name = adapters_volume_from_env()
+            adapters_volume = (
+                modal.Volume.from_name(adapters_vol_name, version=2)
+                if adapters_vol_name
+                else None
+            )
+            pub_group = self.sampler_group if self._local_lora_export else None
+            self._sampler_publisher = StitchLoomSamplerPublisher(
+                adapters_root,
+                commit_fn=(
+                    adapters_volume.commit if adapters_volume is not None else None
+                ),
+                resolve_control=self._resolve_control,
+                sync_factory=self._sync_factory,
+                process_group=pub_group,
+            )
+        return self._sampler_publisher
 
     def _on_writer[T](self, prepare: Callable[[], T]) -> T:
         """Agree on the path or failure before any rank enters a Loom collective."""
@@ -429,32 +501,68 @@ class LoomSnapshots:
         requested_version: int,
         adapter: Adapter,
     ) -> SamplerPublication:
-        snapshot = self.trainer.capture_adapter(slot=adapter.slot)
-        if snapshot is not None:
+        adapters_root = str(adapters_root_from_env())
+        if self._local_lora_export:
+            weights, meta = _stage_local_lora_weights(
+                self.trainer.model,
+                slot=adapter.slot,
+                process_group=self.group,
+            )
+            adapter_config = sglang_peft_config(
+                meta,
+                base_model=self.base_model,
+                preset=self.preset,
+                inference_mode=True,
+            )
             capture = CapturedLoomSamplerSnapshot(
                 model_id=model_id,
                 base_model=self.base_model,
                 preset=self.preset,
-                rank=snapshot.config["r"],
+                rank=int(meta["rank"]),
                 publish_version=requested_version,
-                bulletin_root=os.environ["SPINDLE_BULLETIN_ROOT"],
-                weights=snapshot.weights,
+                adapters_root=adapters_root,
+                adapter_config=adapter_config,
+                weights=weights,
+            )
+            self._store(self.samplers, capture_id, capture)
+            return SamplerPublication(requested_version, self.base_model, adapter.step)
+
+        snapshot = self.trainer.capture_adapter(slot=adapter.slot)
+        if snapshot is not None:
+            weights = sglang_peft_tensors(snapshot.weights)
+            rank = int(snapshot.config["r"])
+            adapter_config = sglang_peft_config_from_weights(
+                weights,
+                base_model=self.base_model,
+                rank=rank,
+                preset=self.preset,
+                inference_mode=True,
+            )
+            capture = CapturedLoomSamplerSnapshot(
+                model_id=model_id,
+                base_model=self.base_model,
+                preset=self.preset,
+                rank=rank,
+                publish_version=requested_version,
+                adapters_root=adapters_root,
+                adapter_config=adapter_config,
+                weights=weights,
             )
             self._store(self.samplers, capture_id, capture)
         return SamplerPublication(requested_version, self.base_model, adapter.step)
 
     def publish_sampler_snapshot(self, capture_id: str) -> None:
-        if not self.writer:
+        if not self._local_lora_export and not self.writer:
             return
         with self._capture_lock:
             snapshot = self.samplers.pop(capture_id)
-        self._sampler_publisher.publish(snapshot)
+        self._get_sampler_publisher(snapshot.adapters_root).publish(snapshot)
 
     def close(self) -> None:
-        if not self.writer:
-            return
-        self._sampler_publisher.close()
-        self._checkpoint_pool.shutdown(wait=True, cancel_futures=True)
+        if self._sampler_publisher is not None:
+            self._sampler_publisher.close()
+        if self.writer:
+            self._checkpoint_pool.shutdown(wait=True, cancel_futures=True)
         with self._capture_lock:
             self.checkpoints.clear()
             self.samplers.clear()

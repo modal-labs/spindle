@@ -3,13 +3,13 @@ from __future__ import annotations
 from .full_bulletin import (
     FFTSnapshotBulletin,
     FFTSnapshotNotFound,
-    FFTSnapshotStore,
-    PinnedFFTSnapshotStore,
+    PointerRewind,
+    VersionRef,
 )
 
 __all__ = [
     "FFTSnapshotBulletin",
     "FFTSnapshotNotFound",
-    "FFTSnapshotStore",
-    "PinnedFFTSnapshotStore",
+    "PointerRewind",
+    "VersionRef",
 ]

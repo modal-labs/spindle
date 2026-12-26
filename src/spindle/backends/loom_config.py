@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import NamedTuple, Self
+from typing import Literal, NamedTuple, Self
 
 from huggingface_hub.utils import validate_repo_id
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, model_validator
@@ -117,7 +117,10 @@ class LoomBackendConfig(BaseModel):
     weights_revision: str
     max_context_length: PositiveInt
     num_adapters: PositiveInt
-    max_lora_rank: PositiveInt = 32
+    parameterization: Literal["lora", "full"] = Field(
+        default="lora", exclude_if=lambda value: value == "lora"
+    )
+    max_lora_rank: PositiveInt | None = 32
     microbatch_tokens: PositiveInt
     head_chunk_size: PositiveInt = 4096
     cp: PositiveInt = 1
@@ -128,14 +131,21 @@ class LoomBackendConfig(BaseModel):
 
     @classmethod
     def from_recipe(cls, recipe: BaseConfig, asset_path: str) -> Self:
-        if recipe.parameterization != "lora":
-            raise ValueError("Loom requires lora parameterization")
+        if recipe.parameterization not in {"lora", "full"}:
+            raise ValueError("Loom requires lora or full parameterization")
         if recipe.trainer_nodes != 1:
             raise ValueError("Loom supports only single-node trainers")
         if recipe.checkpoint_persistence_concurrency != 1:
             raise ValueError(
                 "Loom requires checkpoint_persistence_concurrency set to 1"
             )
+        if recipe.parameterization == "full":
+            if recipe.trainer_max_clients_per_instance != 1:
+                raise ValueError("FFT trainers admit one client per instance")
+            if recipe.sampler_persistence_concurrency != 1:
+                raise ValueError(
+                    "Loom FFT requires sampler_persistence_concurrency set to 1"
+                )
         if recipe.stability_info.get("routed_experts", "off") != "off":
             raise ValueError(
                 "Loom does not support routed_experts stability capture or replay"
@@ -154,24 +164,39 @@ class LoomBackendConfig(BaseModel):
                 "weights_revision",
                 "max_context_length",
                 "num_adapters",
+                "parameterization",
                 "dp",
             },
         )
+        defaults: dict[str, object] = {
+            "microbatch_tokens": max(2, recipe.max_context_length),
+        }
+        if recipe.parameterization == "full":
+            defaults["max_lora_rank"] = None
         return cls.model_validate(
             {
-                "microbatch_tokens": max(2, recipe.max_context_length),
+                **defaults,
                 **settings,
                 "preset": preset,
                 "hf_checkpoint": asset_path,
                 "weights_revision": revision,
                 "max_context_length": recipe.max_context_length,
                 "num_adapters": recipe.trainer_max_clients_per_instance,
+                "parameterization": recipe.parameterization,
                 "dp": gpus if cp == 1 else 1,
             }
         )
 
     @model_validator(mode="after")
     def validate_layout(self) -> Self:
+        if self.parameterization == "lora":
+            if self.max_lora_rank is None:
+                raise ValueError("Loom LoRA requires max_lora_rank")
+        else:
+            if self.num_adapters != 1:
+                raise ValueError("Loom FFT supports only num_adapters=1")
+            if self.max_lora_rank is not None:
+                raise ValueError("Loom FFT does not accept max_lora_rank")
         model = _PRESETS.get(self.preset)
         if self.preset == QWEN_TEXT and re.fullmatch(
             r"[0-9a-f]{40}", self.weights_revision

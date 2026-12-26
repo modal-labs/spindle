@@ -142,3 +142,34 @@ image_10_6ce41f3 = runtime_image_for(
     revision="6ce41f3248f053ae64bc066eeeca30a87ea56dc6",
     core_packages=CORE_SAMPLER_PACKAGES,
 ).add_local_python_source("spindle", ignore=ignore_config_source)
+
+# Stitch v0.2.1 SGLang image (BPXZ0002 delta LoRA + miles-gpu-delta FFT receiver).
+STITCH_SGLANG_BASE_IMAGE = "radixark/miles:dev-202612232026"
+STITCH_SGLANG_BRANCH = "stitch"
+STITCH_SGLANG_REVISION = "47eee0fb83b5edfdc90cde152f218750f07f06b3"
+image_11_stitch_v101 = (
+    modal.Image.from_registry(STITCH_SGLANG_BASE_IMAGE)
+    .entrypoint([])
+    .apt_install("git")
+    .run_commands(
+        "rm -rf /tmp/stitch-sglang-overlay"
+        f" && git clone --filter=blob:none --single-branch --branch {STITCH_SGLANG_BRANCH}"
+        f" {SGLANG_REPOSITORY} /tmp/stitch-sglang-overlay"
+        f" && git -C /tmp/stitch-sglang-overlay checkout {STITCH_SGLANG_REVISION}"
+        " && cp -a /tmp/stitch-sglang-overlay/python/sglang/. /sgl-workspace/sglang/python/sglang/"
+        " && rm -rf /tmp/stitch-sglang-overlay",
+    )
+    .pip_install(*CORE_SAMPLER_PACKAGES, STITCH_PACKAGE, TINKER_PACKAGE)
+    .pip_install("huggingface-hub")
+    .env(
+        {
+            "HF_XET_HIGH_PERFORMANCE": "1",
+            "HF_HUB_ENABLE_HF_TRANSFER": "1",
+            "HF_MODULES_CACHE": "/tmp/huggingface/modules",
+            "SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN": "1",
+            "SGLANG_DISABLE_CUDNN_CHECK": "1",
+            "SGLANG_ENABLE_LORA_CSGMV_SPLIT_K": "1",
+        }
+    )
+    .add_local_python_source("spindle", ignore=ignore_config_source)
+)

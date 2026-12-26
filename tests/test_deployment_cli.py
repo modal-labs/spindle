@@ -117,11 +117,15 @@ def deployed(monkeypatch):
 
     monkeypatch.setattr(cli, "frontend_app_id", lookup_frontend_app_id)
 
-    def build_rollout(row, pool, platform, *, frontend_app_id=None):
-        state.rollout_builds.append((pool.app_name, frontend_app_id))
-        return FakeApp(pool.app_name, "pool"), None
+    def fake_stop_pool(pool):
+        state.calls.append("pool")
+        if state.fail == "pool":
+            raise RuntimeError("pool deploy failed")
+        state.apps.discard(pool.app_name)
+        state.rollout_builds.append(pool.app_name)
 
-    monkeypatch.setattr(cli, "build_rollout_app", build_rollout)
+    monkeypatch.setattr(cli, "stop_lora_pool", fake_stop_pool)
+    monkeypatch.setattr(cli, "stop_fft_pool", fake_stop_pool)
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(
         cli,
@@ -381,10 +385,7 @@ def test_inference_changes_refresh_existing_pools_and_retry_before_frontend(
     deployed.frontend_lookups.clear()
     cli.deploy([changed])
     assert deployed.calls == ["inference", "pool", "frontend"]
-    assert deployed.frontend_lookups == [
-        (row.recipe.platform["frontend"], row.recipe.platform["modal"]["environment"])
-    ]
-    assert deployed.rollout_builds == [(pool.app_name, "ap-spindle")]
+    assert deployed.rollout_builds == [pool.app_name]
 
 
 @pytest.mark.parametrize(
