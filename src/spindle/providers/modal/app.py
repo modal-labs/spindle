@@ -9,7 +9,7 @@ import sys
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import modal
@@ -73,6 +73,7 @@ from .lora_pool import (
     LoraPoolSpec,
     LoraPoolState,
     keepalive_stitch_pool,
+    validate_lora_sync_mode,
 )
 from .lora_pool import (
     deploy_pool as deploy_lora_pool,
@@ -651,7 +652,7 @@ class SamplerPool:
     stop_token_ids_only: bool
     on_wait: Callable[[], Awaitable[None]]
     router: Any = None
-    lora_sync_mode: str | None = None
+    lora_sync_mode: Literal["in_place", "snapshot"] | None = None
     lora_adapters_root: str | None = None
 
 
@@ -686,7 +687,9 @@ async def _sampler_pool(task: dict, stats: dict) -> SamplerPool:
             stop_token_ids_only,
             keep_pool_ready,
             router=None,
-            lora_sync_mode=definition.recipe.inference_lora_sync_mode,
+            lora_sync_mode=validate_lora_sync_mode(
+                definition.recipe.inference_lora_sync_mode
+            ),
             lora_adapters_root=spec.adapters_root,
         )
     spec = (

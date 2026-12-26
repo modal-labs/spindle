@@ -446,10 +446,20 @@ def run_trainer(
     if ray_address is not None:
         env["SPINDLE_RAY_ADDRESS"] = ray_address
     executor, supported_captures = {
-        "loom": ("spindle.backends.loom_lora:build_executor", MEGATRON_CAPTURES),
-        "miles": ("spindle.backends.miles_lora:build_executor", ALL_CAPTURES),
-        "megatron": ("spindle.backends.megatron_fft:build_executor", MEGATRON_CAPTURES),
-    }[recipe.backend]
+        ("loom", "lora"): (
+            "spindle.backends.loom_lora:build_executor",
+            MEGATRON_CAPTURES,
+        ),
+        ("loom", "full"): (
+            "spindle.backends.loom_fft:build_executor",
+            MEGATRON_CAPTURES,
+        ),
+        ("miles", "lora"): ("spindle.backends.miles_lora:build_executor", ALL_CAPTURES),
+        ("megatron", "full"): (
+            "spindle.backends.megatron_fft:build_executor",
+            MEGATRON_CAPTURES,
+        ),
+    }[(recipe.backend, recipe.parameterization)]
 
     async def failed(error: Exception) -> None:
         await shared_kv().put(
