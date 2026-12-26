@@ -45,10 +45,7 @@ def decode_forward_backward(
         return model_id, seq_id, kind, payload
 
     request = json.loads(body)
-    nested = request.pop("forward_backward_input", None)
-    if not isinstance(nested, Mapping):
-        raise ValueError("forward_backward_input must be an object")
-    request.update(nested)
+    request = _merge_nested_input(request, "forward_backward_input")
     model_id, seq_id = _identity(request, OperationKind.FORWARD_BACKWARD)
     payload = parse_operation_payload(
         OperationKind.FORWARD_BACKWARD,
@@ -79,12 +76,26 @@ def decode_json_operation(
 ) -> tuple[str, int, OperationPayload]:
     raw = dict(request)
     if kind == OperationKind.FORWARD:
-        nested = raw.pop("forward_input", None)
-        if not isinstance(nested, Mapping):
-            raise ValueError("forward_input must be an object")
-        raw.update(nested)
+        raw = _merge_nested_input(raw, "forward_input")
     model_id, seq_id = _identity(raw, kind)
     return model_id, seq_id, parse_operation_payload(kind, _payload(raw))
+
+
+def _merge_nested_input(
+    request: Mapping[str, object],
+    field: str,
+) -> dict[str, object]:
+    merged = dict(request)
+    nested = merged.pop(field, None)
+    if not isinstance(nested, Mapping):
+        raise ValueError(f"{field} must be an object")
+    envelope = sorted(_ENVELOPE_FIELDS & nested.keys())
+    if envelope:
+        raise ValueError(
+            f"{field} must not contain envelope fields: {', '.join(envelope)}"
+        )
+    merged.update(nested)
+    return merged
 
 
 def _identity(

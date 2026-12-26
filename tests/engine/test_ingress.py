@@ -7,7 +7,7 @@ from tinker.types.forward_backward_input import ForwardBackwardInput
 from tinker.types.forward_backward_request import ForwardBackwardRequest
 
 from spindle.engine import OperationKind
-from spindle.engine.ingress import decode_forward_backward
+from spindle.engine.ingress import decode_forward_backward, decode_json_operation
 from spindle.engine.operations import (
     parse_operation_payload,
     serialize_operation_payload,
@@ -121,3 +121,67 @@ def test_unknown_payload_fields_are_preserved_as_extensions() -> None:
 
     assert payload.extensions == {"future_option": {"enabled": True}}
     assert serialize_operation_payload(payload)["extensions"] == payload.extensions
+
+
+@pytest.mark.parametrize(
+    "override",
+    (
+        {"model_id": "model-b"},
+        {"seq_id": 99},
+        {"model_id": "model-b", "seq_id": 99},
+        {"type": "forward"},
+    ),
+)
+def test_forward_backward_rejects_nested_envelope_fields(override: dict) -> None:
+    body = json.dumps(
+        {
+            "model_id": "model-a",
+            "seq_id": 1,
+            "forward_backward_input": {
+                **override,
+                "data": [
+                    {
+                        "model_input": {"chunks": [{"tokens": [1, 2]}]},
+                        "loss_fn_inputs": {"target_tokens": [2, 3]},
+                    }
+                ],
+                "loss_fn": "cross_entropy",
+            },
+        }
+    ).encode()
+
+    with pytest.raises(
+        ValueError, match="forward_backward_input must not contain envelope fields"
+    ):
+        decode_forward_backward(body, "application/json")
+
+
+@pytest.mark.parametrize(
+    "override",
+    (
+        {"model_id": "model-b"},
+        {"seq_id": 99},
+        {"model_id": "model-b", "seq_id": 99},
+        {"type": "forward_backward"},
+    ),
+)
+def test_forward_rejects_nested_envelope_fields(override: dict) -> None:
+    request = {
+        "model_id": "model-a",
+        "seq_id": 1,
+        "forward_input": {
+            **override,
+            "data": [
+                {
+                    "model_input": {"chunks": [{"tokens": [1, 2]}]},
+                    "loss_fn_inputs": {"target_tokens": [2, 3]},
+                }
+            ],
+            "loss_fn": "cross_entropy",
+        },
+    }
+
+    with pytest.raises(
+        ValueError, match="forward_input must not contain envelope fields"
+    ):
+        decode_json_operation(OperationKind.FORWARD, request)
