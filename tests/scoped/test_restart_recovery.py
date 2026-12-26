@@ -99,3 +99,47 @@ def test_pending_and_healthy_models_keep_the_only_slot(placed):
         assert await kv.get("trainer_demand:a") == {}
 
     asyncio.run(run())
+
+
+def test_replacement_deletes_hashed_demand_key_for_colon_model_id():
+    from spindle.control_plane.keys import placement_key, trainer_demand_key
+
+    async def run():
+        old_id = "session:train:1"
+        new_id = "session:train:2"
+        kv = InMemoryKeyValueStore()
+        await kv.put(trainer_demand_key(old_id), {"model_id": old_id})
+        await kv.put(trainer_demand_key(new_id), {"model_id": new_id})
+        await kv.put(
+            placement_key(old_id),
+            PlacementRecord(
+                model_id=old_id,
+                engine_definition_id="definition",
+                engine_instance_id="old-instance",
+                engine_boot_id="old-boot",
+                placed_at=0,
+            ).model_dump(),
+        )
+        restarted = SimpleNamespace(
+            instance_id="old-instance",
+            boot_id="new-boot",
+            terminal=False,
+        )
+
+        async def active(_):
+            return [restarted]
+
+        async def get(_):
+            return restarted
+
+        engines = SimpleNamespace(active_instances=active, get_instance=get)
+        registry = Registry({"slot:0": old_id, "routes": [{}, {"url": "latest"}]})
+
+        await claim_model(registry, kv, engines, "definition", new_id)
+
+        assert registry.values["slot:0"] == new_id
+        assert registry.values["retired:" + old_id] is True
+        assert await kv.get(trainer_demand_key(old_id)) is None
+        assert await kv.get(trainer_demand_key(new_id)) == {"model_id": new_id}
+
+    asyncio.run(run())
