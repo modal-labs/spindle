@@ -195,6 +195,71 @@ def test_rejected_operation_does_not_stall_model(path: str, body: dict) -> None:
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    ("path", "input_field"),
+    (
+        ("/api/v1/forward_backward", "forward_backward_input"),
+        ("/api/v1/forward", "forward_input"),
+    ),
+)
+def test_nested_envelope_override_does_not_route_to_other_model(
+    path: str, input_field: str
+) -> None:
+    async def run() -> None:
+        client = http_client()
+        _, model_a = await created_model(client)
+        _, model_b = await created_model(client)
+
+        rejected = await client.post(
+            path,
+            json={
+                "model_id": model_a,
+                "seq_id": 1,
+                input_field: {
+                    "model_id": model_b,
+                    "seq_id": 1,
+                    "data": [
+                        {
+                            "model_input": {"chunks": [{"tokens": [1, 2]}]},
+                            "loss_fn_inputs": {},
+                        }
+                    ],
+                    "loss_fn": "cross_entropy",
+                },
+            },
+        )
+        assert rejected.status_code == 400
+
+        # model_a's rejected seq_id=1 was skipped, so seq_id=2 proceeds.
+        next_a = await client.post(
+            "/api/v1/optim_step",
+            json={"model_id": model_a, "seq_id": 2, "adam_params": {}},
+        )
+        assert next_a.status_code == 200
+        resolved_a = await client.post(
+            "/api/v1/retrieve_future",
+            json={"request_id": next_a.json()["request_id"]},
+        )
+        assert resolved_a.status_code == 200
+        assert resolved_a.json()["kind"] == "optim_step"
+
+        # model_b was untouched, so its seq_id=1 is still free and executes.
+        first_b = await client.post(
+            "/api/v1/optim_step",
+            json={"model_id": model_b, "seq_id": 1, "adam_params": {}},
+        )
+        assert first_b.status_code == 200
+        resolved_b = await client.post(
+            "/api/v1/retrieve_future",
+            json={"request_id": first_b.json()["request_id"]},
+        )
+        assert resolved_b.status_code == 200
+        assert resolved_b.json()["kind"] == "optim_step"
+        await client.aclose()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("compressed", [False, True])
 def test_rejected_protobuf_operation_does_not_stall_model(compressed) -> None:
     async def run() -> None:
