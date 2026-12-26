@@ -35,7 +35,7 @@ async def claim_model(registry, kv, engines, definition_id, model_id):
             raise ValueError("a training model is already active in this deployment")
         if current:
             # Fence unplaced operations as well as the old, dead placement.
-            await kv.delete("trainer_demand:" + current)
+            await kv.delete(trainer_demand_key(current))
             await registry.put.aio("retired:" + current, True)
         route = (await registry.get.aio("routes"))[1]
         await registry.put.aio("model:" + model_id, route)
