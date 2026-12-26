@@ -2,7 +2,6 @@ import asyncio
 import contextlib
 import importlib
 import json
-import subprocess
 import time
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -19,7 +18,6 @@ from spindle.deployments import DeploymentConfig, config_path, load
 from spindle.errors import RecordNotFound, RequestRejected
 from spindle.providers.local import InMemoryKeyValueStore
 from tests.support import RoutedTestStore
-from spindle.providers.modal import fft_pool
 from spindle.providers.modal.capacity import gpu_label, gpu_wait
 from spindle.providers.modal.engines import EngineInstanceRecord
 from spindle.providers.modal.fft_pool import FFTPoolSpec
@@ -1066,12 +1064,8 @@ def test_cleanup_redeploys_pool_touched_while_stopping(monkeypatch) -> None:
     registry = InMemoryKeyValueStore()
     events = []
 
-    class Pool:
-        def __init__(self, *args):
-            pass
-
-        async def discover_replicas_async(self):
-            return []
+    async def exists(name):
+        return True
 
     def stop(stopping):
         events.append(f"stop:{stopping.app_name}")
@@ -1085,7 +1079,7 @@ def test_cleanup_redeploys_pool_touched_while_stopping(monkeypatch) -> None:
     monkeypatch.setattr(
         modal_app, "shared_kv", lambda: RoutedTestStore(InMemoryKeyValueStore())
     )
-    monkeypatch.setattr(modal_app, "ModalFlashPool", Pool)
+    monkeypatch.setattr(modal_app, "_app_exists", exists)
     monkeypatch.setattr(modal_app, "stop_pool", stop)
     monkeypatch.setattr(
         modal_app, "ensure_fft_pool", SimpleNamespace(spawn=SimpleNamespace(aio=spawn))
@@ -1300,6 +1294,8 @@ def test_pool_cleanup_continues_after_failure_and_retries_entry(monkeypatch, cap
 
 def test_cleanup_removes_already_stopped_pool_from_registry(monkeypatch):
     modal_app = importlib.import_module("spindle.providers.modal.app")
+    from spindle.providers.modal import stitch_pool
+
     registry = InMemoryKeyValueStore()
     spec = FFTPoolSpec("definition", "stopped", True, 0)
     key = f"fft_pool:{spec.app_name}"
@@ -1307,14 +1303,7 @@ def test_cleanup_removes_already_stopped_pool_from_registry(monkeypatch):
     monkeypatch.setattr(
         modal_app, "shared_kv", lambda: RoutedTestStore(InMemoryKeyValueStore())
     )
-    monkeypatch.setattr(fft_pool.shutil, "which", lambda _: "/bin/modal")
-    monkeypatch.setattr(
-        fft_pool.subprocess,
-        "run",
-        lambda *args, **kwargs: subprocess.CompletedProcess(
-            args[0], 1, "", "App is already stopped. (Stopped yesterday).\n"
-        ),
-    )
+    monkeypatch.setattr(stitch_pool, "stop_run", lambda *args, **kwargs: None)
 
     async def run():
         await registry.put(key, spec.as_dict())
@@ -1687,6 +1676,12 @@ def test_stop_apps_stops_only_deployed_apps_and_forgets_the_deploy(monkeypatch):
     asyncio.run(store.put(key, {"call_id": "fc-1", "error": "boom"}))
     stopped = []
     monkeypatch.setattr(modal_app, "_stop_app", stopped.append)
+    monkeypatch.setattr(
+        modal_app, "stop_lora_pool", lambda spec: stopped.append(spec.app_name)
+    )
+    monkeypatch.setattr(
+        modal_app, "stop_pool", lambda spec: stopped.append(spec.app_name)
+    )
     asyncio.run(modal_app._stop_apps(recipe))
     assert stopped == [recipe.trainer_app_name]
     assert asyncio.run(store.get(key)) is None
@@ -1701,6 +1696,12 @@ def test_stop_apps_stops_and_forgets_the_configs_sampler_pools(monkeypatch):
     modal_app, store = app_deploy_fakes(monkeypatch, {lora.app_name})
     stopped = []
     monkeypatch.setattr(modal_app, "_stop_app", stopped.append)
+    monkeypatch.setattr(
+        modal_app, "stop_lora_pool", lambda spec: stopped.append(spec.app_name)
+    )
+    monkeypatch.setattr(
+        modal_app, "stop_pool", lambda spec: stopped.append(spec.app_name)
+    )
 
     async def run():
         await store.put(f"lora_pool:{lora.app_name}", lora.as_dict())
@@ -1816,6 +1817,12 @@ def test_deploy_apps_stops_what_it_deployed_for_a_config_removed_meanwhile(monke
     )
     stopped = []
     monkeypatch.setattr(modal_app, "_stop_app", stopped.append)
+    monkeypatch.setattr(
+        modal_app, "stop_lora_pool", lambda spec: stopped.append(spec.app_name)
+    )
+    monkeypatch.setattr(
+        modal_app, "stop_pool", lambda spec: stopped.append(spec.app_name)
+    )
     monkeypatch.setattr(modal_app, "_start_weights_download", AsyncMock())
     asyncio.run(modal_app.deploy_apps.local(recipe.name))
     assert stopped == [recipe.trainer_app_name]

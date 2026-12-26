@@ -1,21 +1,29 @@
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import time
+import types
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
 import torch
 import torch.distributed.checkpoint as dcp
 from safetensors.torch import load_file, save_file
-from stitch.types import VersionRef
+from stitch import MultiLoraSync
 from tinker import LoraConfig
 
-from spindle.backends.loom_hf_checkpoint import peft_tensors, read_checkpoint
+from spindle.backends.loom_hf_checkpoint import (
+    peft_tensors,
+    read_checkpoint,
+    sglang_peft_config,
+    sglang_peft_tensors,
+)
 from spindle.backends.loom_publication import (
     LoomSnapshots,
     _install_checkpoint,
@@ -26,9 +34,9 @@ from spindle.backends.loom_publication import (
 from spindle.backends.loom_sampler_publisher import (
     CapturedLoomSamplerSnapshot,
     CoalescedCommitter,
-    SubprocessSamplerPublisher,
+    StitchLoomSamplerPublisher,
 )
-from spindle.inference.bulletin import SnapshotBulletin
+from spindle.backends.stitch_adapters import StitchControlTarget
 from spindle.providers.modal.checkpoint_storage import RETIRING_PREFIX
 
 
@@ -158,23 +166,73 @@ def test_coalesced_committer_batches_and_propagates_errors() -> None:
                 fut.result()
 
 
-def test_subprocess_sampler_publisher_splits_gdn_and_unsqueezes_experts(
+def test_sglang_peft_tensors_and_config_handle_experts_gdn_and_gate_proj() -> None:
+    qkv_a = torch.randn(4, 16, dtype=torch.bfloat16)
+    qkv_b = torch.randn(20, 4, dtype=torch.bfloat16)
+    z_b = torch.randn(8, 4, dtype=torch.bfloat16)
+    shared_outer = torch.randn(4, 16, dtype=torch.bfloat16)
+    per_expert_inner = torch.randn(32, 4, dtype=torch.bfloat16)
+
+    mapped = sglang_peft_tensors(
+        {
+            "model.layers.0.linear_attn.in_proj_qkv.lora_A.weight": qkv_a,
+            "model.layers.0.linear_attn.in_proj_qkv.lora_B.weight": qkv_b,
+            "model.layers.0.linear_attn.in_proj_z.lora_B.weight": z_b,
+            "model.layers.0.mlp.experts.gate_proj.lora_A.weight": shared_outer,
+            "model.layers.0.mlp.experts.5.gate_proj.lora_B.weight": per_expert_inner,
+        }
+    )
+    prefix = "base_model.model.model.layers.0"
+    # GDN stays fused as in_proj_qkv + in_proj_z (no 3x lora_A clone).
+    assert f"{prefix}.linear_attn.in_proj_qkv.lora_A.weight" in mapped
+    assert f"{prefix}.linear_attn.in_proj_q.lora_A.weight" not in mapped
+    # Shared outer 2D ExpertLoRA unsqueezed to [1, ...].
+    assert mapped[f"{prefix}.mlp.experts.gate_proj.lora_A.weight"].shape == (1, 4, 16)
+    # Per-expert 2D inner factor passed straight through without unsqueeze.
+    assert mapped[f"{prefix}.mlp.experts.5.gate_proj.lora_B.weight"].shape == (32, 4)
+
+    cfg = sglang_peft_config(
+        {
+            "rank": 4,
+            "alpha": 4,
+            "dense_paths": [
+                "model.layers.0.self_attn.q_proj",
+                "model.layers.0.self_attn.gate_proj",
+                "model.layers.0.mlp.gate_proj",
+                "model.layers.0.linear_attn.in_proj_qkv",
+                "model.layers.0.linear_attn.in_proj_z",
+            ],
+            "expert_bank_paths": ["model.layers.0.mlp.experts"],
+            "expert_gated": True,
+        },
+        base_model="Qwen/Qwen4-35B-A3B",
+    )
+    assert cfg["r"] == 4
+    assert cfg["lora_alpha"] == 4
+    assert "self_attn.gate_proj" in cfg["target_modules"]
+    assert "mlp.gate_proj" in cfg["target_modules"]
+    assert "in_proj_qkv" in cfg["target_modules"]
+    assert "in_proj_z" in cfg["target_modules"]
+    assert {"gate_proj", "up_proj", "down_proj"} <= set(cfg["target_modules"])
+
+
+def test_stitch_loom_sampler_publisher_retries_commit_and_writes_adapter(
     tmp_path: Path,
 ) -> None:
-    qkv_b = torch.randn(20, 4)
-    expert = torch.randn(4, 16)
+    expert = torch.randn(4, 16, dtype=torch.bfloat16)
+    weights = sglang_peft_tensors(
+        {
+            "model.layers.0.mlp.experts.gate_proj.lora_A.weight": expert,
+        }
+    )
     snapshot = CapturedLoomSamplerSnapshot(
         model_id="run-1",
         base_model="Qwen/Qwen3.5-35B-A3B",
         rank=4,
         publish_version=3,
-        bulletin_root=str(tmp_path),
-        weights={
-            "model.layers.0.linear_attn.in_proj_qkv.lora_A.weight": torch.randn(4, 16),
-            "model.layers.0.linear_attn.in_proj_qkv.lora_B.weight": qkv_b,
-            "model.layers.0.linear_attn.in_proj_z.lora_B.weight": torch.randn(8, 4),
-            "model.layers.0.mlp.experts.gate_proj.lora_A.weight": expert,
-        },
+        adapters_root=str(tmp_path),
+        adapter_config={"r": 4, "target_modules": ["gate_proj"]},
+        weights=weights,
     )
     commits = 0
 
@@ -184,33 +242,145 @@ def test_subprocess_sampler_publisher_splits_gdn_and_unsqueezes_experts(
         if commits == 1:
             raise RuntimeError("volume commit failed")
 
-    publisher = SubprocessSamplerPublisher(max_workers=1, commit_fn=on_commit)
-    try:
-        with pytest.raises(RuntimeError, match="volume commit failed"):
-            publisher.publish(snapshot)
-        assert publisher.publish(snapshot) is False
-    finally:
-        publisher.close()
-
-    assert commits == 2
-    path = SnapshotBulletin(tmp_path).resolve(VersionRef("run-1", 3))
-    weights = load_file(path / "adapter_model.safetensors")
-    prefix = "base_model.model.model.layers.0"
-    assert torch.equal(
-        weights[f"{prefix}.mlp.experts.gate_proj.lora_A.weight"],
-        expert.bfloat16().unsqueeze(0),
+    publisher = StitchLoomSamplerPublisher(
+        str(tmp_path),
+        mode="in_place",
+        commit_fn=on_commit,
+        resolve_control=lambda: None,
     )
-    for proj, expected in zip("qkv", qkv_b.split((6, 6, 8)), strict=True):
-        key = f"{prefix}.linear_attn.in_proj_{proj}.lora_B.weight"
-        assert weights[key].dtype == torch.bfloat16
-        assert torch.equal(weights[key], expected.bfloat16())
+    with pytest.raises(RuntimeError, match="volume commit failed"):
+        publisher.publish(snapshot)
+    reply = publisher.publish(snapshot)
+    assert commits == 2
+    target_dir = tmp_path / reply["path"]
+    loaded = load_file(target_dir / "adapter_model.safetensors")
+    key = "base_model.model.model.layers.0.mlp.experts.gate_proj.lora_A.weight"
+    assert torch.equal(loaded[key], expert.unsqueeze(0))
+    assert json.loads((target_dir / "version.json").read_text()) == {
+        "adapter": "run-1",
+        "version": 3,
+    }
 
 
-def test_inkling_sampler_preserves_model_alias_and_rewrites_targets(
+def test_loom_rank_local_export_streams_into_multi_lora_sync(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("SPINDLE_BULLETIN_ROOT", str(tmp_path))
+    monkeypatch.setenv("SPINDLE_STITCH_ADAPTERS_ROOT", str(tmp_path))
+    monkeypatch.delenv("SPINDLE_STITCH_ADAPTERS_VOLUME", raising=False)
     monkeypatch.delenv("SPINDLE_BULLETIN_VOLUME", raising=False)
+
+    fake_export = types.ModuleType("loom.export")
+
+    def fake_meta(model: object, *, slot: int = 0) -> dict[str, Any]:
+        assert slot == 0
+        return {
+            "slot": 0,
+            "rank": 4,
+            "alpha": 4,
+            "dense_paths": [
+                "model.layers.0.self_attn.gate_proj",
+                "model.layers.0.linear_attn.in_proj_qkv",
+            ],
+            "expert_bank_paths": ["model.layers.0.mlp.experts"],
+            "expert_gated": True,
+        }
+
+    def fake_iter(
+        model: object, *, slot: int = 0, **_: object
+    ) -> list[list[tuple[str, torch.Tensor]]]:
+        assert slot == 0
+        return [
+            [
+                (
+                    "model.layers.0.self_attn.gate_proj.lora_A.weight",
+                    torch.ones(4, 8, dtype=torch.bfloat16),
+                ),
+                (
+                    "model.layers.0.mlp.experts.gate_proj.lora_A.weight",
+                    torch.ones(4, 8, dtype=torch.bfloat16),
+                ),
+                (
+                    "model.layers.0.mlp.experts.3.gate_proj.lora_B.weight",
+                    torch.ones(16, 4, dtype=torch.bfloat16),
+                ),
+            ]
+        ]
+
+    fake_export.lora_slot_metadata = fake_meta  # type: ignore[attr-defined]
+    fake_export.iter_local_lora_weights = fake_iter  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "loom", types.ModuleType("loom"))
+    monkeypatch.setitem(sys.modules, "loom.export", fake_export)
+
+    published: list[dict[str, Any]] = []
+
+    def make_sync(
+        control_url: str, adapters_dir: Path, **kwargs: object
+    ) -> MultiLoraSync:
+        sync_kwargs: dict[str, Any] = {
+            k: v for k, v in kwargs.items() if k in ("commit", "keep", "process_group")
+        }
+        sync = MultiLoraSync(
+            control_url,
+            adapters_dir,
+            upload_mode="none",
+            codec="auto",
+            bpxz_min_bytes=0,
+            **sync_kwargs,
+        )
+        sync.client.info = lambda: {  # type: ignore[method-assign]
+            "inference_url": "https://engines",
+            "capabilities": {"lora_codecs": ["safetensors", "bpxz0002"]},
+        }
+        sync.client.publish_adapter = lambda **kw: (  # type: ignore[method-assign]
+            published.append(kw) or {"synced": 1}
+        )
+        return sync
+
+    trainer = Mock(model=torch.nn.Linear(4, 4))
+    with closing(
+        LoomSnapshots(
+            trainer,
+            base_model="Qwen/Qwen4-35B-A3B",
+            revision="rev-1",
+            checkpoint_dir=tmp_path / "ckpt",
+            resolve_control=lambda: StitchControlTarget(
+                "https://control", "sid-1", "in_place"
+            ),
+            sync_factory=make_sync,
+        )
+    ) as snapshots:
+        receipt = snapshots.capture_sampler_snapshot(
+            "run-1", "cap-1", 1, Mock(slot=0, step=1)
+        )
+        assert receipt.publish_version == 1
+        # Must NOT have fallen back to trainer.capture_adapter!
+        trainer.capture_adapter.assert_not_called()
+        snapshots.publish_sampler_snapshot("cap-1")
+
+    assert len(published) == 1
+    assert published[0]["lora_name"] == "run-1"
+    assert published[0]["weight_version"] == "1"
+    assert published[0]["start_id"] == "sid-1"
+    out_dir = tmp_path / published[0]["path"]
+    cfg = json.loads((out_dir / "adapter_config.json").read_text())
+    assert "self_attn.gate_proj" in cfg["target_modules"]
+    assert "in_proj_qkv" in cfg["target_modules"]
+    assert json.loads((out_dir / "version.json").read_text()) == {
+        "adapter": "run-1",
+        "version": 1,
+    }
+
+
+def test_inkling_sampler_legacy_fallback_preserves_model_alias_and_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SPINDLE_STITCH_ADAPTERS_ROOT", str(tmp_path))
+    monkeypatch.delenv("SPINDLE_STITCH_ADAPTERS_VOLUME", raising=False)
+    monkeypatch.delenv("SPINDLE_BULLETIN_VOLUME", raising=False)
+    monkeypatch.setattr(
+        "spindle.backends.loom_publication.has_loom_local_lora_export",
+        lambda: False,
+    )
     prefix = "base_model.model.model.llm"
     weights = {
         f"{prefix}.layers.0.attn.gate_attn.lora_A.weight": torch.ones(1, 1),
@@ -225,17 +395,21 @@ def test_inkling_sampler_preserves_model_alias_and_rewrites_targets(
             preset="inkling-2-small",
             revision=None,
             checkpoint_dir=tmp_path,
+            resolve_control=lambda: None,
         )
     ) as snapshots:
         snapshots.capture_sampler_snapshot("inkling", "id", 1, Mock(slot=0, step=0))
         with pytest.raises(ValueError, match="already exists"):
             snapshots.capture_sampler_snapshot("inkling", "id", 2, Mock(slot=0, step=0))
         snapshots.publish_sampler_snapshot("id")
-    path = SnapshotBulletin(tmp_path).resolve(VersionRef("inkling", 1))
-    assert load_file(path / "adapter_model.safetensors").keys() == weights.keys()
-    config = json.loads((path / "adapter_config.json").read_text())
+    sw_dir = tmp_path / "inkling" / "sampler_weights"
+    (out_dir,) = [
+        p for p in sw_dir.iterdir() if p.is_dir() and p.name.startswith(".v000001-")
+    ]
+    assert load_file(out_dir / "adapter_model.safetensors").keys() == weights.keys()
+    config = json.loads((out_dir / "adapter_config.json").read_text())
     assert config["base_model_name_or_path"] == "my-inkling"
-    assert config["target_modules"] == ["model.llm.layers.*.attn.gate_attn", "lm_head"]
+    assert config["target_modules"] == ["lm_head", "model.llm.layers.*.attn.gate_attn"]
 
 
 def test_miles_dcp_restores_adam_and_resets_missing_linear_attention(

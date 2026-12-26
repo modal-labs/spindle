@@ -8,7 +8,19 @@ from spindle.control_plane.records import PlacementRecord
 from spindle.errors import ModelLost
 from spindle.providers.local import InMemoryKeyValueStore
 from spindle.providers.modal.scoped_assignment import claim_model
-from tests.scoped.test_replacement import Registry
+
+
+class Registry:
+    def __init__(self, values=None):
+        self.values = dict(values or {})
+        self.get = SimpleNamespace(aio=self._get)
+        self.put = SimpleNamespace(aio=self._put)
+
+    async def _get(self, key):
+        return self.values.get(key)
+
+    async def _put(self, key, value):
+        self.values[key] = value
 
 
 @pytest.mark.parametrize("loss_reported", [False, True])

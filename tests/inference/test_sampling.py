@@ -93,11 +93,13 @@ def test_exact_sampling_pins_version() -> None:
             task(),
             "http://rollout",
             transport=httpx.MockTransport(handle),
+            lora_sync_mode="in_place",
         )
     )
 
-    assert body["weight_run_id"] == "model-a"
-    assert body["weight_version"] == {"min_version": None, "exact_version": 7}
+    assert body["lora_path"] == "model-a"
+    assert "weight_run_id" not in body
+    assert "weight_version" not in body
     assert result["sequences"][0]["tokens"] == [5]
 
 
@@ -635,15 +637,17 @@ def test_latest_sampling_sets_version_floor() -> None:
         body.update(json.loads(request.content))
         return response(8)
 
-    asyncio.run(
+    result = asyncio.run(
         sample_task(
             task(latest=True),
             "http://rollout",
             transport=httpx.MockTransport(handle),
+            lora_sync_mode="in_place",
         )
     )
 
-    assert body["weight_version"] == {"min_version": 7, "exact_version": None}
+    assert body["lora_path"] == "model-a"
+    assert result["sequences"][0]["tokens"] == [5]
 
 
 def test_latest_sampling_accepts_in_place_version_advance() -> None:
@@ -972,15 +976,17 @@ def test_versioned_sessions_route_by_their_session_version(latest) -> None:
             return RoutedResponse(response(7), "replica", dict(wait_s=0.0))
 
     router = Router()
-    asyncio.run(sample_task(task(latest=latest), "http://rollout", router=router))
-
-    assert router.keys == [sampling.VersionRef("model-a", 7).identity]
-    expected = (
-        {"min_version": 7, "exact_version": None}
-        if latest
-        else {"min_version": None, "exact_version": 7}
+    asyncio.run(
+        sample_task(
+            task(latest=latest),
+            "http://rollout",
+            router=router,
+            lora_sync_mode="in_place",
+        )
     )
-    assert router.bodies[0]["weight_version"] == expected
+
+    assert router.keys == ["model-a-v7"]
+    assert router.bodies[0]["lora_path"] == "model-a"
 
 
 def openai_run(route: str, body: dict, handle, **kwargs) -> tuple[list, dict]:
@@ -1025,17 +1031,21 @@ def test_openai_request_pins_the_checkpoint_and_retries_until_it_loads() -> None
         return httpx.Response(200, json={"model": "default", "usage": usage})
 
     chunks, stats = openai_run(
-        "completions", {"model": model, "prompt": "Hi"}, handle, context_length=16
+        "completions",
+        {"model": model, "prompt": "Hi"},
+        handle,
+        context_length=16,
+        lora_sync_mode="in_place",
     )
 
     assert chunks[0]["status"] == 200
     assert json.loads(chunks[1])["model"] == model
     assert stats["prefill_tokens"] == 3 and stats["generated_tokens"] == 1
     assert len(sent) == 2
-    assert sent[1]["model"] == "default"
+    assert sent[1]["model"] == "default:model-a"
     assert sent[1]["max_tokens"] == 12
-    assert sent[1]["weight_run_id"] == "model-a"
-    assert sent[1]["weight_version"] == {"min_version": None, "exact_version": 7}
+    assert "weight_run_id" not in sent[1]
+    assert "weight_version" not in sent[1]
 
 
 INLINE_IMAGE = {

@@ -11,7 +11,7 @@ import modal
 import pytest
 import torch
 import torch.distributed.checkpoint as dcp
-from stitch.types import VersionRef
+from safetensors.torch import load_file, save_file
 from tinker import AdamParams, Datum, LoraConfig, ModelInput, TensorData
 
 from spindle.backends import ForwardBatch, ForwardItem, ModelSpec, miles_lora
@@ -31,7 +31,6 @@ from spindle.configuration import BaseConfig
 from spindle.control_plane.service import ControlPlane
 from spindle.deployments import DeploymentConfig
 from spindle.errors import BackendFailed, RequestRejected
-from spindle.inference.bulletin import SnapshotBulletin
 from spindle.providers.modal.checkpoint_storage import ModalCheckpointStorage
 
 
@@ -116,8 +115,15 @@ class FakeMilesRuntime:
         self.calls.append(("export_slot_peft", kwargs))
         destination = Path(kwargs["path"])
         destination.mkdir(parents=True)
-        (destination / "adapter_model.safetensors").write_bytes(b"adapter")
-        (destination / "adapter_config.json").write_text("{}", encoding="utf-8")
+        save_file(
+            {
+                "base_model.model.q_proj.lora_A.weight": torch.ones(
+                    2, 4, dtype=torch.bfloat16
+                )
+            },
+            str(destination / "adapter_model.safetensors"),
+        )
+        (destination / "adapter_config.json").write_text('{"r": 2}', encoding="utf-8")
 
     def torch_profile_start(self):
         self.calls.append(("torch_profile_start",))
@@ -768,17 +774,29 @@ def test_sampler_capture_publishes_existing_spindle_format(
 ) -> None:
     runtime = FakeMilesRuntime()
     backend = _backend(tmp_path, runtime)
-    bulletin_root = tmp_path / "bulletin"
-    monkeypatch.setenv("SPINDLE_BULLETIN_ROOT", str(bulletin_root))
+    adapters_root = tmp_path / "stitch_adapters"
+    monkeypatch.setenv("SPINDLE_STITCH_ADAPTERS_ROOT", str(adapters_root))
+    monkeypatch.delenv("SPINDLE_STITCH_ADAPTERS_VOLUME", raising=False)
     monkeypatch.delenv("SPINDLE_BULLETIN_VOLUME", raising=False)
+    monkeypatch.delenv("SPINDLE_LORA_POOL_APP_NAME", raising=False)
+    monkeypatch.delenv("SPINDLE_STITCH_CONTROL_URL", raising=False)
     backend.accept_model("model-a", _spec())
 
     publication = backend.capture_sampler_snapshot("model-a", "capture-a", 7)
     backend.publish_sampler_snapshot("capture-a")
 
     assert publication.publish_version == 7
-    resolved = SnapshotBulletin(bulletin_root).resolve(VersionRef("model-a", 7))
-    assert (resolved / "adapter_model.safetensors").read_bytes() == b"adapter"
+    sw_dir = adapters_root / "model-a" / "sampler_weights"
+    version_dirs = [
+        p for p in sw_dir.iterdir() if p.is_dir() and p.name.startswith(".v000007-")
+    ]
+    assert len(version_dirs) == 1
+    weights = load_file(version_dirs[0] / "adapter_model.safetensors")
+    assert "base_model.model.q_proj.lora_A.weight" in weights
+    assert json.loads((version_dirs[0] / "version.json").read_text()) == {
+        "adapter": "model-a",
+        "version": 7,
+    }
     assert "capture-a" not in backend._sampler_captures
 
 
@@ -786,16 +804,25 @@ def test_sampler_snapshots_persist_concurrently_without_crossing_adapters(
     tmp_path, monkeypatch
 ) -> None:
     backend = _backend(tmp_path, FakeMilesRuntime())
-    root = tmp_path / "bulletin"
-    monkeypatch.setenv("SPINDLE_BULLETIN_ROOT", str(root))
-    monkeypatch.setenv("SPINDLE_BULLETIN_VOLUME", "test-volume")
-    committing = threading.Barrier(2, timeout=5)
-    monkeypatch.setattr(miles_lora, "_commit_volume", lambda name: committing.wait())
-    for model in ["model-a", "model-b"]:
+    root = tmp_path / "stitch_adapters"
+    monkeypatch.setenv("SPINDLE_STITCH_ADAPTERS_ROOT", str(root))
+    monkeypatch.setenv("SPINDLE_STITCH_ADAPTERS_VOLUME", "test-volume")
+    monkeypatch.delenv("SPINDLE_LORA_POOL_APP_NAME", raising=False)
+    monkeypatch.delenv("SPINDLE_STITCH_CONTROL_URL", raising=False)
+    commits = []
+    monkeypatch.setattr(miles_lora, "_commit_volume", lambda name: commits.append(name))
+    for idx, model in enumerate(["model-a", "model-b"], start=1):
         backend.accept_model(model, _spec())
         backend.capture_sampler_snapshot(model, model, 1)
         capture = backend._sampler_captures[model]
-        (capture["path"] / "adapter_model.safetensors").write_bytes(model.encode())
+        save_file(
+            {
+                "base_model.model.q_proj.lora_A.weight": torch.full(
+                    (2, 4), float(idx), dtype=torch.bfloat16
+                )
+            },
+            str(capture["path"] / "adapter_model.safetensors"),
+        )
 
     with ThreadPoolExecutor(max_workers=2) as workers:
         futures = [
@@ -805,13 +832,18 @@ def test_sampler_snapshots_persist_concurrently_without_crossing_adapters(
         for future in futures:
             future.result(timeout=10)
 
-    bulletin = SnapshotBulletin(root)
-    for model in ["model-a", "model-b"]:
-        ref = VersionRef(model, 1)
-        assert bulletin.read_latest(model) == ref
-        assert (
-            bulletin.resolve(ref) / "adapter_model.safetensors"
-        ).read_bytes() == model.encode()
+    assert len(commits) >= 1
+    for idx, model in enumerate(["model-a", "model-b"], start=1):
+        sw_dir = root / model / "sampler_weights"
+        version_dirs = [
+            p for p in sw_dir.iterdir() if p.is_dir() and p.name.startswith(".v000001-")
+        ]
+        assert len(version_dirs) == 1
+        loaded = load_file(version_dirs[0] / "adapter_model.safetensors")
+        assert torch.equal(
+            loaded["base_model.model.q_proj.lora_A.weight"],
+            torch.full((2, 4), float(idx), dtype=torch.bfloat16),
+        )
     assert not backend._sampler_captures
 
 

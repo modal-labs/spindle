@@ -20,8 +20,6 @@ from tinker.types.forward_backward_input import ForwardBackwardInput
 
 from spindle.control_plane import ControlPlane, create_control_plane_app
 from spindle.engine.api import Command
-from spindle.inference.bulletin import SnapshotBulletin
-from spindle.inference.lora_sidecar import create_app as create_sidecar_app
 from spindle.inference.sampling import sample_task
 from spindle.providers import SamplingTask
 from spindle.providers.local import (
@@ -168,35 +166,22 @@ def test_full_sdk_to_sidecar_to_capture_store_to_engine_roundtrip(
             ]
         return httpx.Response(200, json={"meta_info": meta})
 
-    sidecar_app = create_sidecar_app(
-        SnapshotBulletin(tmp_path / "bulletin"),
-        "http://sglang",
-        transport=httpx.MockTransport(fake_sglang),
-        capture_store=store,
-        capture_num_layers=2,
-        capture_experts_per_token=4,
-    )
-
     class _SidecarSampler:
         async def __call__(self, task: SamplingTask) -> dict:
-            async with (
-                sidecar_app.router.lifespan_context(sidecar_app),
-                httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=sidecar_app),
-                    base_url="http://sidecar",
-                ) as client,
-            ):
-                result = await sample_task(
-                    {
-                        "request_id": task.request_id,
-                        "session_id": task.session_id,
-                        "sampling_session_id": task.sampling_session_id,
-                        "payload": task.payload,
-                        "capture_plan": task.capture_plan,
-                    },
-                    "http://sidecar",
-                    client=client,
-                )
+            result = await sample_task(
+                {
+                    "request_id": task.request_id,
+                    "session_id": task.session_id,
+                    "sampling_session_id": task.sampling_session_id,
+                    "payload": task.payload,
+                    "capture_plan": task.capture_plan,
+                },
+                "http://sglang",
+                transport=httpx.MockTransport(fake_sglang),
+                capture_store=store,
+                capture_num_layers=2,
+                capture_experts_per_token=4,
+            )
             for seq in result["sequences"]:
                 assert "replay" not in seq
             return result
@@ -687,35 +672,22 @@ def test_multiturn_incremental_routed_experts_start_len_end_to_end(
             },
         )
 
-    sidecar_app = create_sidecar_app(
-        SnapshotBulletin(tmp_path / "bulletin"),
-        "http://sglang",
-        transport=httpx.MockTransport(fake_sglang),
-        capture_store=store,
-        capture_num_layers=2,
-        capture_experts_per_token=4,
-    )
-
     class _SidecarSampler:
         async def __call__(self, task: SamplingTask) -> dict:
-            async with (
-                sidecar_app.router.lifespan_context(sidecar_app),
-                httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=sidecar_app),
-                    base_url="http://sidecar",
-                ) as client,
-            ):
-                return await sample_task(
-                    {
-                        "request_id": task.request_id,
-                        "session_id": task.session_id,
-                        "sampling_session_id": task.sampling_session_id,
-                        "payload": task.payload,
-                        "capture_plan": task.capture_plan,
-                    },
-                    "http://sidecar",
-                    client=client,
-                )
+            return await sample_task(
+                {
+                    "request_id": task.request_id,
+                    "session_id": task.session_id,
+                    "sampling_session_id": task.sampling_session_id,
+                    "payload": task.payload,
+                    "capture_plan": task.capture_plan,
+                },
+                "http://sglang",
+                transport=httpx.MockTransport(fake_sglang),
+                capture_store=store,
+                capture_num_layers=2,
+                capture_experts_per_token=4,
+            )
 
     engines = LocalEnginePlatform(
         "moe-lora",

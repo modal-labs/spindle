@@ -2,9 +2,7 @@ import asyncio
 import threading
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
-import modal
 import pytest
 
 from spindle.providers.modal.scoped_pin_owner import reconcile_pins
@@ -12,43 +10,28 @@ from spindle.providers.modal.scoped_pin_owner import reconcile_pins
 
 @pytest.mark.parametrize("model_id", ["model-a", "session-a:train:1"])
 def test_pinned_app_preserves_complete_model_identity(monkeypatch, model_id):
-    from spindle.providers.modal import scoped
+    from spindle.providers.modal import scoped, scoped_pin_owner
     from spindle.providers.modal.scoped_pin_owner import open_pinned_app
 
-    lifecycle, registrations = [], []
+    deployments, stopped = [], []
 
-    @asynccontextmanager
-    async def run():
-        lifecycle.append("opened")
-        try:
-            yield
-        finally:
-            lifecycle.append("closed")
+    def fake_deploy(engine, **kwargs):
+        deployments.append(kwargs)
+        return {
+            "url": "https://sampler",
+            "control_url": "https://control",
+            "run_id": kwargs["run_id"],
+            "app_name": f"stitch-{kwargs['run_id']}",
+            "start_id": "sid-pin",
+            "start_version": kwargs["version"],
+        }
 
-    child = SimpleNamespace(app_id="ap-child", run=SimpleNamespace(aio=run))
-    image = SimpleNamespace(add_local_python_source=lambda _: "image-with-source")
-    server = SimpleNamespace(
-        object_id="fu-sampler",
-        get_url=SimpleNamespace(aio=AsyncMock(return_value="https://sampler")),
+    monkeypatch.setattr(scoped, "deploy_scoped_stitch_pool", fake_deploy)
+    monkeypatch.setattr(
+        scoped_pin_owner,
+        "stop_run",
+        lambda run_id, *, clear_state=True: stopped.append((run_id, clear_state)),
     )
-
-    def register(app, **kwargs):
-        assert app is child
-        registrations.append(kwargs)
-        return server
-
-    def create_app(name, *, tags):
-        assert tags["_modal_source"] == "spindle"
-        assert tags["spindle_role"] == "inference"
-        assert tags["_modal_job_type"] == "serving"
-        assert tags["_modal_framework"] == "sglang"
-        assert tags["_modal_model_name"] == "qwen3.6-35b-a3b"
-        return child
-
-    monkeypatch.setattr(modal, "App", create_app)
-    monkeypatch.setattr(modal.Image, "from_id", lambda _: image)
-    monkeypatch.setattr(modal.Volume, "from_name", lambda *a, **k: object())
-    monkeypatch.setattr(scoped, "register_sampler", register)
 
     async def check():
         async with open_pinned_app(
@@ -60,16 +43,14 @@ def test_pinned_app_preserves_complete_model_identity(monkeypatch, model_id):
             pool=object(),
             proxy_secret=None,
         ) as route:
-            assert route == {
-                "url": "https://sampler",
-                "function_id": "fu-sampler",
-                "app_id": "ap-child",
-            }
+            assert route["url"] == "https://sampler"
+            assert route["start_version"] == 7
 
     asyncio.run(check())
-    assert registrations[0]["model_id"] == model_id
-    assert registrations[0]["version"] == 7
-    assert lifecycle == ["opened", "closed"]
+    assert deployments[0]["model_id"] == model_id
+    assert deployments[0]["version"] == 7
+    assert deployments[0]["latest"] is False
+    assert stopped == [(deployments[0]["run_id"], True)]
 
 
 async def until(predicate):

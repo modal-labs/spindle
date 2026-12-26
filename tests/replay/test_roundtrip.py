@@ -15,8 +15,6 @@ from spindle.backends.miles_runtime.data import _datum_row, pad_slot_rows
 from spindle.backends.miles_runtime.replay_data import add_replay_to_train_data
 from spindle.engine.ingress import decode_forward_backward
 from spindle.engine.operations import serialize_operation_payload
-from spindle.inference.bulletin import SnapshotBulletin
-from spindle.inference.lora_sidecar import create_app as create_sidecar_app
 from spindle.inference.sampling import sample_task
 from spindle.stability import (
     CapturePlan,
@@ -65,46 +63,34 @@ def test_sampler_sidecar_to_miles_training_roundtrip(tmp_path, encoding):
         sent.append(json.loads(req.content))
         return httpx.Response(200, json={"meta_info": captured()})
 
-    sidecar = create_sidecar_app(
-        SnapshotBulletin(tmp_path / "bulletin"),
-        "http://sglang",
-        transport=httpx.MockTransport(sglang),
-        capture_store=store,
-        capture_num_layers=2,
-        capture_experts_per_token=1,
-    )
-
     async def sample_and_assemble():
-        async with (
-            sidecar.router.lifespan_context(sidecar),
-            httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=sidecar), base_url="http://sidecar"
-            ) as client,
-        ):
-            result = await sample_task(
-                {
-                    "request_id": "r",
-                    "session_id": "sess-1",
-                    "capture_plan": {
-                        "routed_experts": True,
-                        "sampling_mask": True,
-                        "sampling_probabilities": False,
-                    },
-                    "payload": {
-                        "prompt": {
-                            "chunks": [{"type": "encoded_text", "tokens": [1, 2, 3]}]
-                        },
-                        "sampling_params": {
-                            "max_tokens": 2,
-                            "temperature": 0.7,
-                            "top_p": 0.9,
-                        },
-                        "num_samples": 2,
-                    },
+        result = await sample_task(
+            {
+                "request_id": "r",
+                "session_id": "sess-1",
+                "capture_plan": {
+                    "routed_experts": True,
+                    "sampling_mask": True,
+                    "sampling_probabilities": False,
                 },
-                "http://sidecar",
-                client=client,
-            )
+                "payload": {
+                    "prompt": {
+                        "chunks": [{"type": "encoded_text", "tokens": [1, 2, 3]}]
+                    },
+                    "sampling_params": {
+                        "max_tokens": 2,
+                        "temperature": 0.7,
+                        "top_p": 0.9,
+                    },
+                    "num_samples": 2,
+                },
+            },
+            "http://sglang",
+            transport=httpx.MockTransport(sglang),
+            capture_store=store,
+            capture_num_layers=2,
+            capture_experts_per_token=1,
+        )
         assert len(sent) == 2
         assert all(
             r["return_routed_experts"]
@@ -311,47 +297,33 @@ def test_sampling_probabilities_roundtrip(tmp_path: Path, unfiltered: bool) -> N
             200, json={"meta_info": meta, "text": "", "output_ids": [5, 6]}
         )
 
-    sidecar = create_sidecar_app(
-        SnapshotBulletin(tmp_path / "bulletin"),
-        "http://sglang",
-        transport=httpx.MockTransport(sglang),
-        capture_store=store,
-    )
-
     async def run() -> types.ForwardBackwardInput:
-        async with (
-            sidecar.router.lifespan_context(sidecar),
-            httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=sidecar), base_url="http://sidecar"
-            ) as client,
-        ):
-            await sample_task(
-                {
-                    "request_id": "r",
-                    "session_id": "s",
-                    "capture_plan": {
-                        "routed_experts": False,
-                        "sampling_mask": True,
-                        "sampling_probabilities": True,
-                        "sampling_probabilities_mode": "top_k"
-                        if unfiltered
-                        else "support",
-                        "use_output_top_logprobs": unfiltered,
-                    },
-                    "payload": {
-                        "prompt": {
-                            "chunks": [{"type": "encoded_text", "tokens": [1, 2, 3]}]
-                        },
-                        "sampling_params": {
-                            "max_tokens": 2,
-                            "temperature": 1.0 if unfiltered else 0.7,
-                        },
-                        "num_samples": 1,
-                    },
+        await sample_task(
+            {
+                "request_id": "r",
+                "session_id": "s",
+                "capture_plan": {
+                    "routed_experts": False,
+                    "sampling_mask": True,
+                    "sampling_probabilities": True,
+                    "sampling_probabilities_mode": "top_k" if unfiltered else "support",
+                    "use_output_top_logprobs": unfiltered,
                 },
-                "http://sidecar",
-                client=client,
-            )
+                "payload": {
+                    "prompt": {
+                        "chunks": [{"type": "encoded_text", "tokens": [1, 2, 3]}]
+                    },
+                    "sampling_params": {
+                        "max_tokens": 2,
+                        "temperature": 1.0 if unfiltered else 0.7,
+                    },
+                    "num_samples": 1,
+                },
+            },
+            "http://sglang",
+            transport=httpx.MockTransport(sglang),
+            capture_store=store,
+        )
         return await fetch_and_assemble_payload(
             types.ForwardBackwardInput(
                 data=[_provenance_datum("r:0")], loss_fn="score_centered_mis"

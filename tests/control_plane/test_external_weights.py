@@ -7,11 +7,9 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
-from stitch.types import VersionRef
 
 from spindle.control_plane import ControlPlane, create_control_plane_app
 from spindle.control_plane import http as control_http
-from spindle.inference.bulletin import SnapshotBulletin
 from spindle.providers.local import InMemoryKeyValueStore, LocalEnginePlatform
 from spindle.providers.modal.sampler_storage import ModalSamplerStorage
 from tests.control_plane.test_http import DEFINITIONS
@@ -75,11 +73,17 @@ def test_external_weights_download_through_signed_urls(
         client, model_id = await serve(
             tmp_path, {"base_model": BASE_MODEL, "lora_config": {"rank": 8}}
         )
-        source = tmp_path / "source"
-        source.mkdir()
+        adapter_dir = (
+            tmp_path
+            / "stitch_adapters"
+            / "spindle-lora-test"
+            / model_id
+            / "sampler_weights"
+            / ".v000007-abcd1234"
+        )
+        adapter_dir.mkdir(parents=True)
         for name, data in ADAPTER.items():
-            (source / name).write_bytes(data)
-        SnapshotBulletin(tmp_path).publish(VersionRef(model_id, 7), source)
+            (adapter_dir / name).write_bytes(data)
 
         saved = await client.post(
             "/api/v1/save_weights_external",

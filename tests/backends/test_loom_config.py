@@ -91,7 +91,7 @@ def test_loom_allows_parallel_sampler_persistence_and_sampling_stability() -> No
         ({"model": "example:custom_model"}, "Unsupported Loom checkpoint"),
         ({"weights_revision": "main"}, "weights_revision"),
         ({"trainer_nodes": 2}, "single-node"),
-        ({"parameterization": "full"}, "lora parameterization"),
+        ({"parameterization": "full"}, "FFT trainers admit one client per instance"),
         (
             {"checkpoint_persistence_concurrency": 2},
             "checkpoint_persistence_concurrency",
