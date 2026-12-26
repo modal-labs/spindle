@@ -14,7 +14,7 @@ from typing import Any
 import httpx
 import modal
 from huggingface_hub import snapshot_download
-from stitch.pools.modal_flash import ModalFlashPool
+from stitch import StitchClient, StitchError
 
 from spindle.control_plane import ControlPlane, create_control_plane_app
 from spindle.control_plane.usage import SessionUsageWriter
@@ -49,6 +49,7 @@ from .deployment_configs import (
 from .engines import EngineInstanceRecord, ModalEnginePlatform
 from .fft_pool import (
     FFTPoolSpec,
+    FFTPoolState,
     deploy_pool,
     pool_gateway,
     proxy_auth_headers,
@@ -70,6 +71,8 @@ from .kv import (
 from .capacity import gpu_label, gpu_wait
 from .lora_pool import (
     LoraPoolSpec,
+    LoraPoolState,
+    keepalive_stitch_pool,
 )
 from .lora_pool import (
     deploy_pool as deploy_lora_pool,
@@ -289,30 +292,51 @@ async def _last_touched(registry, spec: FFTPoolSpec, record: dict) -> float:
     )
 
 
-@app.function(image=image, max_containers=1, timeout=20 * 60, retries=2)
+@app.function(
+    image=image,
+    max_containers=1,
+    timeout=20 * 60,
+    retries=2,
+    secrets=[proxy_secret],
+)
 async def ensure_fft_pool(spec: dict) -> str:
     pool = FFTPoolSpec.from_dict(spec)
-    gateway = await asyncio.to_thread(deploy_pool, pool)
-    await fft_pool_kv().put(
-        f"fft_pool:{pool.app_name}",
-        {**pool.as_dict(), "touched_at": time.time()},
-    )
+    deployed = await asyncio.to_thread(deploy_pool, pool)
+    if isinstance(deployed, FFTPoolState):
+        record = {**deployed.as_dict(), "touched_at": time.time()}
+        gateway = deployed.inference_url
+    elif isinstance(deployed, dict):
+        state = FFTPoolState.from_dict(deployed)
+        record = {**state.as_dict(), "touched_at": time.time()}
+        gateway = state.inference_url
+    else:
+        record = {**pool.as_dict(), "touched_at": time.time()}
+        gateway = str(deployed)
+    await fft_pool_kv().put(f"fft_pool:{pool.app_name}", record)
     return gateway
 
 
-@app.function(image=image, max_containers=1, timeout=20 * 60, retries=2)
+@app.function(
+    image=image,
+    max_containers=1,
+    timeout=20 * 60,
+    retries=2,
+    secrets=[proxy_secret],
+)
 async def ensure_lora_pool(spec: dict) -> str:
-    try:
-        frontend_app_id = current_app_id()
-    except RuntimeError:
-        frontend_app_id = None
     pool = LoraPoolSpec.from_dict(spec)
-    deploy_kwargs = {"frontend_app_id": frontend_app_id} if frontend_app_id else {}
-    gateway = await asyncio.to_thread(deploy_lora_pool, pool, **deploy_kwargs)
-    await shared_kv().put(
-        f"lora_pool:{pool.app_name}",
-        {**pool.as_dict(), "touched_at": time.time()},
-    )
+    deployed = await asyncio.to_thread(deploy_lora_pool, pool)
+    if isinstance(deployed, LoraPoolState):
+        record = {**deployed.as_dict(), "touched_at": time.time()}
+        gateway = deployed.inference_url
+    elif isinstance(deployed, dict):
+        state = LoraPoolState.from_dict(deployed)
+        record = {**state.as_dict(), "touched_at": time.time()}
+        gateway = state.inference_url
+    else:
+        record = {**pool.as_dict(), "touched_at": time.time()}
+        gateway = str(deployed)
+    await shared_kv().put(f"lora_pool:{pool.app_name}", record)
     return gateway
 
 
@@ -480,10 +504,32 @@ async def _ready_lora_pool(spec: LoraPoolSpec) -> str:
             # rechecks existence before deploying to avoid competing deploys.
             gateway = await ensure_lora_pool.remote.aio(spec.as_dict())
         else:
+            existing = await shared_kv().get(f"lora_pool:{key}")
+            preserved = dict(existing) if isinstance(existing, dict) else {}
             await shared_kv().put(
                 f"lora_pool:{key}",
-                {**spec.as_dict(), "touched_at": time.time()},
+                {
+                    **preserved,
+                    **spec.as_dict(),
+                    "touched_at": time.time(),
+                },
             )
+            if (
+                isinstance(preserved.get("control_url"), str)
+                and isinstance(preserved.get("start_id"), str)
+                and os.environ.get("MODAL_PROXY_TOKEN_ID")
+                and os.environ.get("MODAL_PROXY_TOKEN_SECRET")
+            ):
+                try:
+                    await keepalive_stitch_pool(
+                        preserved["control_url"], start_id=preserved["start_id"]
+                    )
+                except Exception:  # noqa: BLE001 - keepalive must not fail sampling
+                    logging.getLogger(__name__).debug(
+                        "Stitch control keepalive failed for %s",
+                        key,
+                        exc_info=True,
+                    )
         _lora_pool_gateways[key] = (
             time.monotonic() + LORA_POOL_CHECK_INTERVAL,
             gateway,
@@ -519,6 +565,9 @@ async def execute_sample(task: dict) -> dict:
                 router=pool.router,
                 on_wait=pool.on_wait,
                 stats=stats,
+                lora_sync_mode=pool.lora_sync_mode,
+                lora_adapters_root=pool.lora_adapters_root,
+                capture_store=_capture_store(),
             )
     except RequestRejected as error:
         return rejected_sample(error)
@@ -550,6 +599,8 @@ async def execute_openai(task: dict):
             accepts_images=pool.definition.image_token_id is not None,
             on_wait=pool.on_wait,
             stats=stats,
+            lora_sync_mode=pool.lora_sync_mode,
+            lora_adapters_root=pool.lora_adapters_root,
         ):
             yield chunk
     _meter_sample(task, stats)
@@ -600,6 +651,8 @@ class SamplerPool:
     stop_token_ids_only: bool
     on_wait: Callable[[], Awaitable[None]]
     router: Any = None
+    lora_sync_mode: str | None = None
+    lora_adapters_root: str | None = None
 
 
 async def _sampler_pool(task: dict, stats: dict) -> SamplerPool:
@@ -620,24 +673,6 @@ async def _sampler_pool(task: dict, stats: dict) -> SamplerPool:
         spec = LoraPoolSpec(definition_id, APP_NAME)
         stats["pool_app_name"] = spec.app_name
         gateway = await _ready_lora_pool(spec)
-        router = None
-        if definition.recipe.inference_lora_routing == "cache_wait":
-            if spec.app_name not in _routers:
-                # The Rust extension exists only in the Modal image; `modal
-                # deploy` imports this module locally.
-                from .router import create_router
-
-                settings = definition.inference_settings
-                _routers[spec.app_name] = create_router(
-                    spec.app_name,
-                    gateway,
-                    capacity=settings["max_running_requests"],
-                    prefill_tokens_per_second=definition.recipe.inference_routing_prefill_tokens_per_second,
-                    balance_absolute=definition.recipe.inference_routing_balance_absolute,
-                    balance_relative=definition.recipe.inference_routing_balance_relative,
-                    cache_threshold=definition.recipe.inference_routing_cache_threshold,
-                )
-            router = _routers[spec.app_name]
 
         async def keep_pool_ready() -> None:
             # Retries can outlive the cached readiness check. The pool's URL
@@ -650,7 +685,9 @@ async def _sampler_pool(task: dict, stats: dict) -> SamplerPool:
             data_parallel_size,
             stop_token_ids_only,
             keep_pool_ready,
-            router,
+            router=None,
+            lora_sync_mode=definition.recipe.inference_lora_sync_mode,
+            lora_adapters_root=spec.adapters_root,
         )
     spec = (
         FFTPoolSpec.base(definition_id, APP_NAME)
@@ -1083,14 +1120,14 @@ async def _stop_pools(definition_id: str) -> None:
     async def stop_lora() -> None:
         lora = LoraPoolSpec(definition_id, APP_NAME)
         if await _app_exists(lora.app_name) is not False:
-            await asyncio.to_thread(_stop_app, lora.app_name)
+            await asyncio.to_thread(stop_lora_pool, lora)
         await shared_kv().delete(f"lora_pool:{lora.app_name}")
         _lora_pool_gateways.pop(lora.app_name, None)
 
     registry = fft_pool_kv()
 
     async def stop_fft(key: str, spec: FFTPoolSpec) -> None:
-        await asyncio.to_thread(_stop_app, spec.app_name)
+        await asyncio.to_thread(stop_pool, spec)
         await registry.delete(key)
         await registry.delete(_touch_key(spec))
 
@@ -1204,17 +1241,21 @@ async def _cleanup_fft_pools() -> tuple[str, ...]:
                     time.time() - FFT_POOL_IDLE_TIMEOUT
                 ):
                     continue
-                try:
-                    replicas = await ModalFlashPool(
-                        spec.app_name,
-                        "Server",
-                    ).discover_replicas_async()
-                except modal.exception.NotFoundError:
+                if await _app_exists(spec.app_name) is False:
                     await registry.delete(key)
                     await registry.delete(_touch_key(spec))
                     continue
-                if replicas:
-                    continue
+                if isinstance(value, dict) and value.get("control_url"):
+                    try:
+                        status = await asyncio.to_thread(
+                            StitchClient(str(value["control_url"]), timeout=10.0).status
+                        )
+                    except StitchError:
+                        status = None
+                    if isinstance(status, dict) and (
+                        status.get("engines") or status.get("serving")
+                    ):
+                        continue
                 await registry.delete(_touch_key(spec))
             await asyncio.to_thread(stop_pool, spec)
             await registry.delete(key)
