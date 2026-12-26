@@ -14,12 +14,10 @@ from pathlib import Path
 from typing import Any
 
 import modal
-from stitch.types import VersionRef
 from tinker import AdamParams, ForwardBackwardOutput, OptimStepResponse
 
 from spindle.engine.spmd import DistributedExecutor
 from spindle.errors import BackendFailed, RequestRejected
-from spindle.inference.bulletin import SnapshotBulletin
 from spindle.providers.modal.checkpoint_storage import RETIRING_PREFIX, STAGING_PREFIX
 from spindle.startup_timing import BACKEND_COMPONENT, timeline
 
@@ -41,6 +39,14 @@ from .miles_runtime.native_checkpoint import validate_adapter
 from .miles_runtime.profiling import StepPhaseTimer, TorchProfileConfig
 from .miles_runtime.runtime import MilesRuntime
 from .miles_runtime.volumes import checkpoint_volume_path
+from .stitch_adapters import (
+    CoalescedCommitter,
+    StitchAdapterPublisher,
+    adapters_root_from_env,
+    adapters_volume_from_env,
+    lora_sync_mode_from_env,
+    resolve_stitch_control_from_env,
+)
 
 
 @dataclass(slots=True)
@@ -85,6 +91,8 @@ class MilesCommandBackend(Backend):
         self._remote_sampler_publish = self._async_checkpoint
         self._checkpoint_captures: dict[str, dict[str, Any]] = {}
         self._sampler_captures: dict[str, dict[str, Any]] = {}
+        self._stitch_publisher: StitchAdapterPublisher | None = None
+        self._stitch_publisher_lock = threading.Lock()
         self._timer = StepPhaseTimer()
         self._profile = TorchProfileConfig.from_env()
         self._profiling_active = False
@@ -602,6 +610,26 @@ class MilesCommandBackend(Backend):
             optimizer_step=state.optimizer_step,
         )
 
+    def _get_stitch_publisher(self) -> StitchAdapterPublisher:
+        with self._stitch_publisher_lock:
+            if self._stitch_publisher is None:
+                mode = lora_sync_mode_from_env()
+                adapters_root = adapters_root_from_env()
+                volume_name = adapters_volume_from_env()
+                committer = (
+                    CoalescedCommitter(lambda: _commit_volume(volume_name))
+                    if volume_name is not None
+                    else None
+                )
+                self._stitch_publisher = StitchAdapterPublisher(
+                    adapters_root,
+                    mode=mode,
+                    commit=committer.commit if committer is not None else None,
+                    resolve_control=lambda: resolve_stitch_control_from_env(mode),
+                    codec="auto",
+                )
+            return self._stitch_publisher
+
     def publish_sampler_snapshot(self, capture_id: str) -> None:
         if self._remote_sampler_publish:
             capture = self._sampler_captures.pop(capture_id, None)
@@ -616,8 +644,8 @@ class MilesCommandBackend(Backend):
                     capture_id=capture_id,
                     model_id=capture["model_id"],
                     publish_version=int(capture["publish_version"]),
-                    bulletin_root=os.environ["SPINDLE_BULLETIN_ROOT"],
-                    bulletin_volume=os.environ.get("SPINDLE_BULLETIN_VOLUME"),
+                    bulletin_root=str(adapters_root_from_env()),
+                    bulletin_volume=adapters_volume_from_env(),
                 )
             if (
                 self._profiling_active
@@ -628,15 +656,7 @@ class MilesCommandBackend(Backend):
             return
         try:
             capture = self._sampler_captures[capture_id]
-            volume_name = os.environ.get("SPINDLE_BULLETIN_VOLUME")
-            bulletin = SnapshotBulletin(
-                os.environ["SPINDLE_BULLETIN_ROOT"],
-                commit=(
-                    (lambda: _commit_volume(volume_name))
-                    if volume_name is not None
-                    else None
-                ),
-            )
+            publisher = self._get_stitch_publisher()
             job = self.jobs.get(capture["model_id"])
             publish_step = job.optimizer_step if job is not None else -1
             with (
@@ -645,12 +665,11 @@ class MilesCommandBackend(Backend):
                 ),
                 self._volume_capture_io(),
             ):
-                bulletin.publish(
-                    VersionRef(
-                        capture["model_id"],
-                        int(capture["publish_version"]),
-                    ),
+                publisher.publish_dir(
+                    capture["model_id"],
+                    int(capture["publish_version"]),
                     capture["path"],
+                    capture_id=capture_id,
                 )
             if (
                 self._profiling_active

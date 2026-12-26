@@ -2,24 +2,34 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import loom
 import torch
 import torch.distributed as dist
 from loom.adapters import set_adapter_layout
-from loom.cli import expert_formats
 from loom.layers.linear import attach_configured_lora
 from loom.models import Model, build_model
 from loom.models.deepseek_v41.checkpoint import PRESETS as DEEPSEEK_PRESETS
-from loom.models.deepseek_v41.loader import build_deepseek
 from loom.train import ActivationCheckpointing
 from tinker import AdamParams, ForwardBackwardOutput, LoraConfig, OptimStepResponse
+
+try:
+    from loom.models.deepseek_v41.loader import build_deepseek as _build_deepseek
+except ImportError:
+    _build_deepseek = None
+
+try:
+    from loom.cli import expert_formats as _expert_formats
+except ImportError:
+    _expert_formats = None
 
 from spindle.engine.spmd import DistributedExecutor, initialize_distributed_runtime
 from spindle.errors import BackendFailed, EngineSaturated
@@ -34,7 +44,7 @@ from .loom_config import (
     LoomBackendConfig,
     check_lora_request,
 )
-from .loom_publication import LoomSnapshots
+from .loom_publication import LoomSnapshots, has_loom_local_lora_export
 from .loom_qwen_text import build_qwen_text
 
 
@@ -56,6 +66,7 @@ class LoomBackend(Backend):
         checkpoint_dir: Path,
         revision: str | None = None,
         command_group: dist.ProcessGroup | None = None,
+        sampler_group: dist.ProcessGroup | None = None,
         max_context_length: int | None = None,
         preset: str | None = None,
         hf_checkpoint: str | None = None,
@@ -96,6 +107,7 @@ class LoomBackend(Backend):
                 base_model=base_model,
                 revision=revision,
                 command_group=command_group,
+                sampler_group=sampler_group,
                 preset=preset,
                 hf_checkpoint=hf_checkpoint,
                 uses_shared_outer_expert_loras=uses_shared_outer_expert_loras,
@@ -274,8 +286,9 @@ def _build_model(
     layout: loom.Parallelism,
     device: torch.device,
     *,
-    expert_weights: loom.DType | None,
+    expert_weights: object = None,
 ) -> Model:
+    assert spec.max_lora_rank is not None
     maximum = loom.LoRAConfig(
         rank=spec.max_lora_rank,
         train_mlp=spec.preset != INKLING,
@@ -288,25 +301,39 @@ def _build_model(
         model = build_qwen_text(directory, device, spec.max_context_length)
     elif spec.preset == DEEPSEEK:
         # The sampler supports shared experts only, so skip Loom's routed expert banks.
-        model = build_deepseek(
-            DEEPSEEK_PRESETS[spec.preset],
-            device,
-            torch.bfloat16,
-            "pretrained",
-            layout,
-            directory=directory,
-        )
+        if _build_deepseek is not None:
+            model = _build_deepseek(
+                DEEPSEEK_PRESETS[spec.preset],
+                device,
+                torch.bfloat16,
+                "pretrained",
+                layout,
+                directory=directory,
+            )
+        else:
+            from loom.models.base import BuildOptions
+
+            model = DEEPSEEK_PRESETS[spec.preset].build(
+                BuildOptions(
+                    device=device,
+                    dtype=torch.bfloat16,
+                    weights="pretrained",
+                    parallelism=layout,
+                    directory=directory,
+                )
+            )
     else:
-        preset = build_model(
-            spec.preset,
-            device=device,
-            weights="pretrained",
-            directory=directory,
-            max_lora_config=maximum,
-            num_adapters=spec.num_adapters,
-            parallelism=layout,
-            expert_weights=expert_weights,
-        )
+        build_kwargs: dict[str, Any] = {
+            "device": device,
+            "weights": "pretrained",
+            "directory": directory,
+            "max_lora_config": maximum,
+            "num_adapters": spec.num_adapters,
+            "parallelism": layout,
+        }
+        if "expert_weights" in inspect.signature(build_model).parameters:
+            build_kwargs["expert_weights"] = expert_weights
+        preset = build_model(spec.preset, **build_kwargs)
         if not isinstance(preset, Model):
             raise TypeError("Loom presets must return a Model")
         return preset
@@ -321,7 +348,10 @@ def _build_model(
 def build_executor() -> DistributedExecutor:
     settings = json.loads(os.environ["SPINDLE_BACKEND_CONFIG"])
     spec = LoomBackendConfig.model_validate(settings["loom"])
-    command, _, _ = initialize_distributed_runtime(distributed_persistence=False)
+    distributed_sampler = has_loom_local_lora_export()
+    command, _, sampler_group = initialize_distributed_runtime(
+        distributed_persistence=distributed_sampler
+    )
     sampler_concurrency = int(
         os.environ.get("SPINDLE_SAMPLER_PERSISTENCE_CONCURRENCY", "1")
     )
@@ -333,18 +363,22 @@ def build_executor() -> DistributedExecutor:
         )
         layout.validate_runtime(world_size)
         device = torch.device("cuda", torch.cuda.current_device())
-        expert_weights, expert_compute = expert_formats(
-            spec.preset, device, pretrained=True, lora_rank=spec.max_lora_rank
-        )
-        config = loom.TrainingConfig(
-            parallelism=layout,
-            expert_compute=expert_compute,
-            microbatch_tokens=spec.microbatch_tokens,
-            head_chunk_size=spec.head_chunk_size,
-            activation_checkpointing=ActivationCheckpointing(
+        config_kwargs: dict[str, Any] = {
+            "parallelism": layout,
+            "microbatch_tokens": spec.microbatch_tokens,
+            "head_chunk_size": spec.head_chunk_size,
+            "activation_checkpointing": ActivationCheckpointing(
                 spec.activation_checkpointing
             ),
-        )
+        }
+        expert_weights = None
+        if _expert_formats is not None:
+            expert_weights, expert_compute = _expert_formats(
+                spec.preset, device, pretrained=True, lora_rank=spec.max_lora_rank
+            )
+            if "expert_compute" in inspect.signature(loom.TrainingConfig).parameters:
+                config_kwargs["expert_compute"] = expert_compute
+        config = loom.TrainingConfig(**config_kwargs)
         model = _build_model(spec, layout, device, expert_weights=expert_weights)
         backend = LoomBackend(
             model,
@@ -353,6 +387,7 @@ def build_executor() -> DistributedExecutor:
             checkpoint_dir=Path(settings["checkpoint_dir"]),
             revision=spec.weights_revision,
             command_group=command,
+            sampler_group=sampler_group if distributed_sampler else None,
             max_context_length=spec.max_context_length,
             preset=spec.preset,
             hf_checkpoint=spec.hf_checkpoint,
@@ -361,4 +396,8 @@ def build_executor() -> DistributedExecutor:
         )
         resources.enter_context(backend.resources)
         backend.resources = resources.pop_all()
-    return DistributedExecutor(backend, command_group=command)
+    return DistributedExecutor(
+        backend,
+        command_group=command,
+        sampler_persistence_group=sampler_group if distributed_sampler else None,
+    )

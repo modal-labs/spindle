@@ -1,27 +1,26 @@
-"""Publish detached Loom weights in a subprocess and coalesce volume commits."""
+"""Publish detached Loom LoRA weights via Stitch v0.2.1 MultiLoraSync."""
 
 from __future__ import annotations
 
-import json
-import multiprocessing as mp
-import threading
 from collections.abc import Callable
-from concurrent.futures import Future, ProcessPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
+from typing import Any
 
 import torch
-from safetensors.torch import save
-from stitch.types import VersionRef
 
-from spindle.inference.bulletin import SnapshotBulletin
-
-from .loom_config import INKLING, inkling_sampler_target
-from .loom_hf_checkpoint import (
-    HF_CONFIG_FILENAME,
-    HF_WEIGHTS_FILENAME,
-    peft_config,
-    peft_tensors,
+from .stitch_adapters import (
+    CoalescedCommitter,
+    StitchAdapterPublisher,
+    StitchControlTarget,
+    lora_sync_mode_from_env,
+    resolve_stitch_control_from_env,
 )
+
+__all__ = [
+    "CapturedLoomSamplerSnapshot",
+    "CoalescedCommitter",
+    "StitchLoomSamplerPublisher",
+]
 
 
 @dataclass(frozen=True)
@@ -30,101 +29,50 @@ class CapturedLoomSamplerSnapshot:
     base_model: str
     rank: int
     publish_version: int
-    bulletin_root: str
+    adapters_root: str
+    adapter_config: dict[str, Any]
     weights: dict[str, torch.Tensor]
     preset: str | None = None
 
 
-def publish_sampler_snapshot(snapshot: CapturedLoomSamplerSnapshot) -> bool:
-    """Serialize PEFT payloads in memory and write once directly to SnapshotBulletin."""
-    weights = peft_tensors(snapshot.weights)
-    config = peft_config(
-        weights,
-        base_model=snapshot.base_model,
-        rank=snapshot.rank,
-        inference_mode=True,
-    )
-    if snapshot.preset == INKLING:
-        config["target_modules"] = [
-            inkling_sampler_target(name) for name in config["target_modules"]
-        ]
-    return SnapshotBulletin(snapshot.bulletin_root).publish_bytes(
-        VersionRef(snapshot.model_id, snapshot.publish_version),
-        {
-            HF_WEIGHTS_FILENAME: save(weights, metadata={"format": "pt"}),
-            HF_CONFIG_FILENAME: json.dumps(
-                config, sort_keys=True, separators=(",", ":")
-            ).encode(),
-        },
-    )
-
-
-class CoalescedCommitter:
-    """Writes that finish during a commit share the next commit and its outcome."""
-
-    def __init__(self, commit_fn: Callable[[], None]) -> None:
-        self._commit_fn = commit_fn
-        self._commit_lock = threading.Lock()
-        self._batch_lock = threading.Lock()
-        self._pending: Future[None] | None = None
-
-    def commit(self) -> None:
-        with self._batch_lock:
-            leader = self._pending is None
-            if self._pending is None:
-                self._pending = Future()
-            batch = self._pending
-
-        if leader:
-            with self._commit_lock:
-                with self._batch_lock:
-                    self._pending = None
-                try:
-                    self._commit_fn()
-                except BaseException as exc:
-                    batch.set_exception(exc)
-                else:
-                    batch.set_result(None)
-        batch.result()
-
-
-def _shared_weights(weights: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    # One shared storage keeps large adapters from using a file descriptor per tensor.
-    sizes = [tensor.numel() for tensor in weights.values()]
-    buffer = torch.empty(sum(sizes), device="cpu", dtype=torch.bfloat16).share_memory_()
-    return {
-        name: part.view_as(tensor).copy_(tensor)
-        for (name, tensor), part in zip(
-            weights.items(), buffer.split(sizes), strict=True
-        )
-    }
-
-
-class SubprocessSamplerPublisher:
-    """Publish Loom sampler snapshots off rank 0's GIL with coalesced volume commits."""
+class StitchLoomSamplerPublisher:
+    """Publishes Loom sampler snapshots via Stitch MultiLoraSync with coalesced commits."""
 
     def __init__(
         self,
+        adapters_root: str,
         *,
-        max_workers: int = 2,
+        mode: str | None = None,
         commit_fn: Callable[[], None] | None = None,
+        resolve_control: Callable[[], StitchControlTarget | None] | None = None,
+        sync_factory: Callable[..., Any] | None = None,
+        process_group: object = None,
     ) -> None:
+        resolved_mode = lora_sync_mode_from_env() if mode is None else mode
         self._committer = (
             CoalescedCommitter(commit_fn) if commit_fn is not None else None
         )
-        self._pool = ProcessPoolExecutor(
-            max_workers=max_workers, mp_context=mp.get_context("spawn")
+        self._publisher = StitchAdapterPublisher(
+            adapters_root,
+            mode=resolved_mode,
+            commit=self._committer.commit if self._committer is not None else None,
+            resolve_control=(
+                resolve_control
+                if resolve_control is not None
+                else (lambda: resolve_stitch_control_from_env(resolved_mode))
+            ),
+            sync_factory=sync_factory,
+            process_group=process_group,
+            codec="auto",
         )
 
-    def publish(self, snapshot: CapturedLoomSamplerSnapshot) -> bool:
-        changed = self._pool.submit(
-            publish_sampler_snapshot,
-            replace(snapshot, weights=_shared_weights(snapshot.weights)),
-        ).result()
-        # A retry can find the first attempt's local files after a failed volume commit.
-        if self._committer is not None:
-            self._committer.commit()
-        return changed
+    def publish(self, snapshot: CapturedLoomSamplerSnapshot) -> dict[str, Any]:
+        return self._publisher.publish_tensors(
+            snapshot.model_id,
+            snapshot.publish_version,
+            snapshot.weights,
+            adapter_config=snapshot.adapter_config,
+        )
 
     def close(self) -> None:
-        self._pool.shutdown(wait=True, cancel_futures=True)
+        return None

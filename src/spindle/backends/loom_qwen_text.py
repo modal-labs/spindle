@@ -8,20 +8,37 @@ from tempfile import TemporaryDirectory
 
 import torch
 from loom.models.qwen3_5.loader import load_weights
-from loom.models.qwen3_5.model import Decoder, Qwen3_5
+from loom.models.qwen3_5.model import Qwen3_5
 from safetensors import safe_open
 from transformers import Qwen3_5TextConfig
 
+try:
+    from loom.models.qwen3_5.model import Decoder as _Decoder
+except ImportError:
+    _Decoder = None
 
-class _TextModel(Qwen3_5):
-    def __init__(self, decoder: Decoder) -> None:
-        super().__init__(decoder)
-        # Keep the flat model.layers.* names for both checkpoint loading and PEFT export.
-        self.model = decoder
+if _Decoder is not None:
 
-    @property
-    def backbone(self) -> Decoder:
-        return self.model
+    class _TextModel(Qwen3_5):
+        def __init__(self, decoder: object) -> None:
+            super().__init__(decoder)  # type: ignore[arg-type]
+            # Keep the flat model.layers.* names for both checkpoint loading and PEFT export.
+            self.model = decoder  # type: ignore[assignment]
+
+        @property
+        def backbone(self) -> object:
+            return self.model
+else:
+
+    class _TextModel(Qwen3_5):  # type: ignore[no-redef]
+        def _init_backbone(self, backbone: object) -> None:
+            super()._init_backbone(backbone)  # type: ignore[arg-type]
+            # Keep the flat model.layers.* names for both checkpoint loading and PEFT export.
+            self.model = backbone  # type: ignore[assignment]
+
+        @property
+        def backbone(self) -> object:
+            return self.model
 
 
 def build_qwen_text(directory: Path, device: torch.device, context: int) -> Qwen3_5:
@@ -37,7 +54,10 @@ def build_qwen_text(directory: Path, device: torch.device, context: int) -> Qwen
             "max_context_length exceeds the checkpoint's max_position_embeddings"
         )
     with torch.device("meta"):
-        model = _TextModel.dense(config).bfloat16()
+        if _Decoder is not None and hasattr(_TextModel, "dense"):
+            model = _TextModel.dense(config).bfloat16()
+        else:
+            model = _TextModel(config).bfloat16()
     if (directory / "model.safetensors.index.json").is_file():
         load_weights(model, directory, device)
     else:
