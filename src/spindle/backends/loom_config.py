@@ -15,6 +15,7 @@ from spindle.configuration import BaseConfig, LoomActivationCheckpointing
 
 QWEN_TEXT = "qwen3.5-text"
 DEEPSEEK = "deepseek-v4.1-flash-1214"
+ERGO = "ergo"
 INKLING = "inkling-2-small"
 DEEPSEEK_ATTENTION = ("wq_a", "wkv", "wq_b", "wo_b")
 DEEPSEEK_SHARED = tuple(f"ffn.shared_experts.w{i}" for i in (1, 2, 3))
@@ -32,6 +33,8 @@ def check_lora_request(config: LoraConfig, max_rank: int, preset: str | None) ->
         raise ValueError("Inkling 2 Small requires train_mlp=False")
     if preset == DEEPSEEK and config.train_unembed:
         raise ValueError("DeepSeek V4.1 Flash requires train_unembed=False")
+    if preset == ERGO and config.train_unembed:
+        raise ValueError("Amazon Ergo requires train_unembed=False")
     if not (config.train_attn or config.train_mlp or config.train_unembed):
         raise ValueError(
             "Loom requires at least one of train_attn, train_mlp or train_unembed"
@@ -49,6 +52,9 @@ class _Preset(NamedTuple):
 
 # Loom's local snapshot loader relies on the selected preset matching the files.
 _MODELS = {
+    "Amazon-FMR/Ergo": _Preset(
+        "6c3135eb42c8ef2ae46eb693e1a503f57432ff26", 1048576, 256
+    ),
     "deepseek-ai/DeepSeek-V4.1-Flash-1214": _Preset(
         "1589ebaad349c28fa53ee02584ff0b48c1728522", 1048576, 384
     ),
@@ -210,12 +216,19 @@ class LoomBackendConfig(BaseModel):
 
     @property
     def uses_shared_outer_expert_loras(self) -> bool:
-        return self.has_experts and self.preset not in {DEEPSEEK, INKLING}
+        return self.has_experts and self.preset not in {DEEPSEEK, ERGO, INKLING}
 
     @property
     def peft_target_modules(self) -> tuple[str, ...]:
         if self.preset == DEEPSEEK:
             return (*(f"attn.{name}" for name in DEEPSEEK_ATTENTION), *DEEPSEEK_SHARED)
+        if self.preset == ERGO:
+            return (
+                "attention.wqkv",
+                "attention.wo",
+                "feed_forward.shared_up_proj",
+                "feed_forward.shared_down_proj",
+            )
         if self.preset == INKLING:
             return tuple(
                 inkling_sampler_target(name)

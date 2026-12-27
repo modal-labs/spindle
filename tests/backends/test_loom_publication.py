@@ -15,7 +15,11 @@ from safetensors.torch import load_file, save_file
 from stitch.types import VersionRef
 from tinker import LoraConfig
 
-from spindle.backends.loom_hf_checkpoint import peft_tensors, read_checkpoint
+from spindle.backends.loom_hf_checkpoint import (
+    peft_tensors,
+    read_checkpoint,
+    write_checkpoint,
+)
 from spindle.backends.loom_publication import (
     LoomSnapshots,
     _install_checkpoint,
@@ -27,6 +31,7 @@ from spindle.backends.loom_sampler_publisher import (
     CapturedLoomSamplerSnapshot,
     CoalescedCommitter,
     SubprocessSamplerPublisher,
+    publish_sampler_snapshot,
 )
 from spindle.inference.bulletin import SnapshotBulletin
 from spindle.providers.modal.checkpoint_storage import RETIRING_PREFIX
@@ -236,6 +241,77 @@ def test_inkling_sampler_preserves_model_alias_and_rewrites_targets(
     config = json.loads((path / "adapter_config.json").read_text())
     assert config["base_model_name_or_path"] == "my-inkling"
     assert config["target_modules"] == ["model.llm.layers.*.attn.gate_attn", "lm_head"]
+
+
+def test_ergo_checkpoint_does_not_target_the_frozen_dense_mlp(tmp_path: Path) -> None:
+    target = "model.layers.1.mlp.shared_experts.up_proj"
+    snapshot = Mock(
+        config={"r": 2, "target_modules": [target]},
+        weights={
+            f"{target}.lora_A.weight": torch.ones(2, 8),
+            f"{target}.lora_B.weight": torch.ones(8, 2),
+        },
+        optimizer_state=None,
+    )
+    write_checkpoint(
+        tmp_path,
+        snapshot,
+        {"base_model": "Amazon-FMR/Ergo", "preset": "ergo", "lora_config": {}},
+    )
+    config = json.loads((tmp_path / "adapter_config.json").read_text())
+    assert config["target_modules"] == [target]
+
+
+def test_ergo_sampler_preserves_independent_qkv_updates(tmp_path: Path) -> None:
+    layer = "model.layers.1"
+    weights = {}
+    for proj, width in (("q", 8), ("k", 2), ("v", 2), ("o", 8)):
+        key = f"{layer}.self_attn.{proj}_proj"
+        weights[f"{key}.lora_A.weight"] = torch.randn(2, 8)
+        weights[f"{key}.lora_B.weight"] = torch.randn(width, 2)
+    for proj in ("up", "down"):
+        key = f"{layer}.mlp.shared_experts.{proj}_proj"
+        weights[f"{key}.lora_A.weight"] = torch.randn(2, 8)
+        weights[f"{key}.lora_B.weight"] = torch.randn(8, 2)
+    publish_sampler_snapshot(
+        CapturedLoomSamplerSnapshot(
+            model_id="ergo",
+            base_model="Amazon-FMR/Ergo",
+            preset="ergo",
+            rank=2,
+            publish_version=1,
+            bulletin_root=str(tmp_path),
+            weights=weights,
+        )
+    )
+    path = SnapshotBulletin(tmp_path).resolve(VersionRef("ergo", 1))
+    config = json.loads((path / "adapter_config.json").read_text())
+    assert config["r"] == config["lora_alpha"] == 2
+    assert set(config["target_modules"]) == {
+        "wqkv",
+        "wo",
+        "shared_up_proj",
+        "shared_down_proj",
+    }
+    exported = load_file(path / "adapter_model.safetensors")
+    prefix = f"base_model.model.{layer}"
+    a = exported[f"{prefix}.attention.wqkv.lora_A.weight"].chunk(3)
+    b = exported[f"{prefix}.attention.wqkv.lora_B.weight"].split((8, 2, 2))
+    for proj, left, right in zip("qkv", a, b, strict=True):
+        key = f"{layer}.self_attn.{proj}_proj"
+        torch.testing.assert_close(
+            right @ left,
+            weights[f"{key}.lora_B.weight"] @ weights[f"{key}.lora_A.weight"],
+        )
+    for src, dst in (
+        ("self_attn.o_proj", "attention.wo"),
+        ("mlp.shared_experts.up_proj", "feed_forward.shared_up_proj"),
+        ("mlp.shared_experts.down_proj", "feed_forward.shared_down_proj"),
+    ):
+        for factor in ("lora_A.weight", "lora_B.weight"):
+            assert torch.equal(
+                exported[f"{prefix}.{dst}.{factor}"], weights[f"{layer}.{src}.{factor}"]
+            )
 
 
 def test_miles_dcp_restores_adam_and_resets_missing_linear_attention(

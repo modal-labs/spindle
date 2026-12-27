@@ -92,7 +92,7 @@ from .usage import USAGE_ROOT, sample_meter, start_usage_meter, usage_volume
 # Named images are frozen: add a new name instead of editing one. See docs/deployment-configs.md#images.
 # Each entry notes the fork PR that last changed its commit.
 TRAINER_IMAGES = {
-    "loom-v0.3.0": loom_image.image,
+    "loom-v0.4.1": loom_image.image,
     # https://github.com/modal-projects/miles/pull/69 Add Amazon Ergo LoRA support
     "miles-v0.2.0-fef0326-ergo": ergo_image.trainer_image,
     # https://github.com/modal-projects/miles/pull/61 Qwen4 text LoRA and matched K/V quantization.
@@ -149,6 +149,7 @@ SAMPLER_IMAGES = {
     "sglang-inkling2-mini-4625c44-admin": inkling2_mini_image.authenticated_sampler_image,
     "sglang-inkling2-a2e3c49-head": inkling2_head_lora_sampler_image,
     "sglang-ergo-497f5cb-admin": ergo_image.sampler_image,
+    "sglang-ergo-497f5cb-loom": ergo_image.loom_sampler_image,
     # https://github.com/modal-projects/sglang/pull/104 Exact speculative top-k replay in mixed scoring batches
     "sglang-v0.5.23-3db151a": rollout_image.image_04_3db151a,
     # https://github.com/modal-projects/sglang/pull/103 Build the DSPARK draft block metadata without host sequence lengths
@@ -168,7 +169,7 @@ SAMPLER_IMAGES = {
 }
 # Used only by configs that leave trainer_image or inference_image empty.
 DEFAULT_IMAGES = {
-    "loom": "loom-v0.3.0",
+    "loom": "loom-v0.4.1",
     "miles": "miles-v0.1.1-52a7a99",
     "megatron": "megatron-2d1fa8d",
     "sglang": "sglang-v0.5.23-c4182b2",

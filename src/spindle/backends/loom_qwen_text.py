@@ -8,19 +8,19 @@ from tempfile import TemporaryDirectory
 
 import torch
 from loom.models.qwen3_5.loader import load_weights
-from loom.models.qwen3_5.model import Decoder, Qwen3_5
+from loom.models.qwen3_5.model import Qwen3_5, QwenBackbone
 from safetensors import safe_open
 from transformers import Qwen3_5TextConfig
 
 
 class _TextModel(Qwen3_5):
-    def __init__(self, decoder: Decoder) -> None:
-        super().__init__(decoder)
+    def __init__(self, config: Qwen3_5TextConfig) -> None:
+        super().__init__(config)
         # Keep the flat model.layers.* names for both checkpoint loading and PEFT export.
-        self.model = decoder
+        self.model = super().backbone
 
     @property
-    def backbone(self) -> Decoder:
+    def backbone(self) -> QwenBackbone:
         return self.model
 
 
@@ -37,7 +37,7 @@ def build_qwen_text(directory: Path, device: torch.device, context: int) -> Qwen
             "max_context_length exceeds the checkpoint's max_position_embeddings"
         )
     with torch.device("meta"):
-        model = _TextModel.dense(config).bfloat16()
+        model = _TextModel(config).bfloat16()
     if (directory / "model.safetensors.index.json").is_file():
         load_weights(model, directory, device)
     else:

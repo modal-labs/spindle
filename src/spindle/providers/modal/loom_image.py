@@ -9,8 +9,8 @@ from .image_dependencies import (
     ignore_config_source,
 )
 
-# Loom v0.3.0
-LOOM_COMMIT = "2ba83c622ff4e2a974a3745da0e0c1d602040573"
+# Loom v0.4.1
+LOOM_COMMIT = "66185512cddf30d2e0ba17895482f8175afd7581"
 LOOM_PACKAGE = f"loom @ git+https://github.com/modal-labs/loom.git@{LOOM_COMMIT}"
 base_image = (
     modal.Image.from_registry("nvidia/cuda:13.2.0-base-ubuntu24.04", add_python="3.13")

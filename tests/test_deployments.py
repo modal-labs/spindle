@@ -708,6 +708,12 @@ async def test_every_recipe_routes_by_name_and_plain_models_pick_the_longest():
             {"train_mlp": False},
         ),
         (
+            "ergo-lora-256k-loom",
+            ({"rank": 8, "train_unembed": True},),
+            "train_unembed=False",
+            {"train_unembed": False},
+        ),
+        (
             "deepseek-v41-flash-1214-lora-128k-loom",
             ({"rank": 8, "train_unembed": True},),
             "train_unembed=False",

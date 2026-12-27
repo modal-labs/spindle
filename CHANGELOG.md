@@ -10,14 +10,15 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 - Add `qwen38-27b-vision-lora-16k`, the same image support on Qwen3.8-27B.
 - Add `qwen4-35b-a3b-vision-lora-16k`, the same image support on Qwen4-35B-A3B.
 - `ergo-lora-256k`: experimental Amazon Ergo LoRA with 256K context on B300. Adapters train attention and the shared expert, and routed experts stay frozen. The BF16 trainer runs on four 8xB300 nodes, and each sampler replica runs on 8xB300 with routed experts quantized to MXFP8 at load. The recipe allows sampling mask and probability capture for [score centering](docs/sampler-replay.md).
+- Add [`ergo-lora-256k-loom`](docs/loom.md) for Amazon Ergo LoRA on a single 8× B300 trainer. The trainer and sampler use the MXFP4 checkpoint. Set `train_unembed=False` to train attention and shared experts.
 
 ### Changed
 
 - The OpenAI-compatible chat API takes images only as base64 data URLs, and only on configs that accept image inputs. Image links, file paths, video parts and audio parts now fail with a 400. Before, Qwen3.5 samplers fetched the link or opened the path.
-- The opt-in [Loom recipes](docs/loom.md) now use `loom-v0.3.0`. Custom recipes pinned to `loom-v0.2.0` should switch to the new trainer image. The Tinker client API is unchanged.
+- The opt-in [Loom recipes](docs/loom.md) now use `loom-v0.4.1`. Custom recipes pinned to `loom-v0.2.0` or `loom-v0.3.0` should switch to the new trainer image. The Tinker client API is unchanged.
 - Each Loom recipe now lists its parallelism and microbatch size in a typed `LoomConfig`. In custom recipes, remove `dp` and set `cp`, `ep` and `fsdp` only when greater than 1. Each GPU processes whole documents independently by default. To keep splitting documents across GPUs, set `cp` to the GPU count. Set `ep` explicitly to keep sharding experts.
 - For [custom Qwen3.5 text checkpoints](docs/deployment-configs.md#text-only-qwen35-checkpoints), remove `loom_cfg.preset` and keep the full commit SHA in `weights_revision`.
-- On B300, Loom now uses W4A4 kernels for GPT-OSS routed experts. This changes training numerics. Sampler settings are unchanged.
+- On B300, Loom now uses MXFP4 weights and MXFP8 activations (W4A8) for GPT-OSS routed experts. This changes training numerics. Sampler settings are unchanged.
 - Loom skips optimizer updates for adapters with no active targets. A fully masked batch leaves the weights, Adam moments and step counter unchanged.
 - Loom training checkpoints now save Adam state for each adapter parameter. Load weights from `hf_peft_lora_v1` checkpoints with `create_training_client_from_state` to start with a fresh optimizer. The earlier `loom.native.v1` format is no longer supported.
 

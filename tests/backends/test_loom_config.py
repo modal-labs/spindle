@@ -11,6 +11,7 @@ from spindle.deployments import DeploymentConfig, config_path, load
         ("qwen4-35b-a3b-lora-256k-loom", 262144, 2, 1, 64, "layer"),
         ("deepseek-v41-flash-1214-lora-128k-loom", 131072, 4, 4, 32, "layer"),
         ("deepseek-v41-flash-1214-lora-256k-loom", 262144, 8, 4, 32, "layer"),
+        ("ergo-lora-256k-loom", 262144, 8, 8, 32, "layer_offload"),
         ("inkling2-small-lora-128k-loom", 131072, 8, 4, 32, "preact_mxfp8"),
     ],
 )
@@ -21,7 +22,7 @@ def test_long_context_loom_deployments(
     trainer = deployment.trainer_settings["loom"]
     sampler = deployment.inference_settings
     assert trainer["cp"] == trainer["ep"] == cp
-    assert trainer["fsdp"] == 1
+    assert trainer["fsdp"] == (8 if name.startswith("ergo") else 1)
     assert trainer["max_context_length"] == sampler["context_length"] == context
     assert trainer["max_lora_rank"] == sampler["max_lora_rank"] == rank
     assert trainer["activation_checkpointing"] == checkpointing
@@ -34,6 +35,11 @@ def test_long_context_loom_deployments(
     if name.startswith("qwen4"):
         assert sampler["experts_shared_outer_loras"]
         assert "in_proj_qkvz" in sampler["lora_target_modules"]
+    elif name.startswith("ergo"):
+        assert trainer["microbatch_tokens"] == context
+        assert not sampler.get("experts_shared_outer_loras")
+        assert sampler["ep_size"] == tp
+        assert not sampler.get("quantization")
     else:
         assert not sampler.get("experts_shared_outer_loras")
         assert "moe_runner_backend" not in sampler

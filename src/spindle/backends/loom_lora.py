@@ -13,11 +13,8 @@ import loom
 import torch
 import torch.distributed as dist
 from loom.adapters import set_adapter_layout
-from loom.cli import expert_formats
 from loom.layers.linear import attach_configured_lora
-from loom.models import Model, build_model
-from loom.models.deepseek_v41.checkpoint import PRESETS as DEEPSEEK_PRESETS
-from loom.models.deepseek_v41.loader import build_deepseek
+from loom.models import PRESETS, BuildOptions, Model, build_model
 from loom.train import ActivationCheckpointing
 from tinker import AdamParams, ForwardBackwardOutput, LoraConfig, OptimStepResponse
 
@@ -29,6 +26,7 @@ from .contract import Backend, ForwardBatch, ModelSpec, SamplerPublication
 from .loom_config import (
     DEEPSEEK,
     DEEPSEEK_ATTENTION,
+    ERGO,
     INKLING,
     QWEN_TEXT,
     LoomBackendConfig,
@@ -273,29 +271,33 @@ def _build_model(
     spec: LoomBackendConfig,
     layout: loom.Parallelism,
     device: torch.device,
-    *,
-    expert_weights: loom.DType | None,
 ) -> Model:
     maximum = loom.LoRAConfig(
         rank=spec.max_lora_rank,
         train_mlp=spec.preset != INKLING,
-        train_unembed=spec.preset != DEEPSEEK,
+        train_unembed=spec.preset not in {DEEPSEEK, ERGO},
         attn_targets=DEEPSEEK_ATTENTION if spec.preset == DEEPSEEK else None,
     )
     directory = Path(spec.hf_checkpoint)
     model: Model
     if spec.preset == QWEN_TEXT:
         model = build_qwen_text(directory, device, spec.max_context_length)
-    elif spec.preset == DEEPSEEK:
-        # The sampler supports shared experts only, so skip Loom's routed expert banks.
-        model = build_deepseek(
-            DEEPSEEK_PRESETS[spec.preset],
-            device,
-            torch.bfloat16,
-            "pretrained",
-            layout,
-            directory=directory,
+    elif spec.preset in {DEEPSEEK, ERGO}:
+        # These samplers serve shared experts only, so skip Loom's routed expert banks.
+        model = PRESETS[spec.preset].build(
+            BuildOptions(
+                device=device,
+                weights="pretrained",
+                parallelism=layout,
+                directory=directory,
+            )
         )
+        if spec.preset == ERGO:
+            # Ergo's first layer has a dense MLP with no sampler adapter slots.
+            model.lora_mlp_targets = (
+                "shared_experts.up_proj",
+                "shared_experts.down_proj",
+            )
     else:
         preset = build_model(
             spec.preset,
@@ -305,7 +307,6 @@ def _build_model(
             max_lora_config=maximum,
             num_adapters=spec.num_adapters,
             parallelism=layout,
-            expert_weights=expert_weights,
         )
         if not isinstance(preset, Model):
             raise TypeError("Loom presets must return a Model")
@@ -333,19 +334,15 @@ def build_executor() -> DistributedExecutor:
         )
         layout.validate_runtime(world_size)
         device = torch.device("cuda", torch.cuda.current_device())
-        expert_weights, expert_compute = expert_formats(
-            spec.preset, device, pretrained=True, lora_rank=spec.max_lora_rank
-        )
         config = loom.TrainingConfig(
             parallelism=layout,
-            expert_compute=expert_compute,
             microbatch_tokens=spec.microbatch_tokens,
             head_chunk_size=spec.head_chunk_size,
             activation_checkpointing=ActivationCheckpointing(
                 spec.activation_checkpointing
             ),
         )
-        model = _build_model(spec, layout, device, expert_weights=expert_weights)
+        model = _build_model(spec, layout, device)
         backend = LoomBackend(
             model,
             config,

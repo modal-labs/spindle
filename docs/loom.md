@@ -1,6 +1,6 @@
 # LoRA training with Loom
 
-[Loom 0.3.0](https://github.com/modal-labs/loom/tree/v0.3.0) runs the trainer in its own Python 3.13 image. SGLang serves the adapters. Clients use the stock Tinker SDK and need no Loom installation.
+[Loom 0.4.1](https://github.com/modal-labs/loom/tree/v0.4.1) runs the trainer in its own Python 3.13 image. SGLang serves the adapters. Clients use the stock Tinker SDK and need no Loom installation.
 
 ## Choose a recipe
 
@@ -23,9 +23,9 @@ The 32K recipes support 32,768 tokens per document and LoRA ranks from 1 through
 | `qwen35-9b-instruct-lora-32k-loom` | Qwen/Qwen3.5-9B | 2 × B300 | 32K | B200 |
 | `qwen35-35b-a3b-lora-32k-loom` | Qwen/Qwen3.5-35B-A3B | 2 × B300 | 64K | 2 × B200 |
 
-On B300, GPT-OSS uses MXFP4 for both weights and activations (W4A4) in the routed expert forward pass. Loom uses MXFP8 to compute input gradients for those experts.
+On B300, GPT-OSS uses MXFP4 weights and MXFP8 activations (W4A8) in the routed expert forward pass. Loom uses MXFP8 to compute input gradients for those experts.
 
-The long-context recipes support four concurrent adapters per trainer and four parallel sampler exports. They allow sampling mask and probability capture for score centering. For unfiltered probability capture use `temperature=1`. The sampler returns the 32 most likely tokens and the sampled token without changing the distribution. For other temperatures use greedy sampling or set `top_k` between 1 and 4096.
+The long-context recipes support four concurrent adapters per trainer and four parallel sampler exports. They allow sampling mask and probability capture for score centering. For unfiltered probability capture on models other than Ergo, use `temperature=1`. The sampler returns the 32 most likely tokens and the sampled token without changing the distribution. For Ergo or other temperatures, use greedy sampling or set `top_k` between 1 and 4096.
 
 | Recipe | Trainer | Microbatch | Per sampler | Max rank | Tinker LoRA settings |
 | --- | --- | ---: | --- | --- | --- |
@@ -33,9 +33,12 @@ The long-context recipes support four concurrent adapters per trainer and four p
 | `qwen4-35b-a3b-lora-256k-loom` | 2 × B300 | 256K | B300 | 64 | Defaults |
 | `deepseek-v41-flash-1214-lora-128k-loom` | 4 × B300 | 128K | 4 × B300 | 32 | `train_unembed=False` |
 | `deepseek-v41-flash-1214-lora-256k-loom` | 8 × B300 | 256K | 4 × B300 | 32 | `train_unembed=False` |
+| `ergo-lora-256k-loom` | 8 × B300 | 256K | 8 × B300 | 32 | `train_unembed=False` |
 | `inkling2-small-lora-128k-loom` | 8 × B300 | 128K | 4 × B300 | 32 | `train_mlp=False` |
 
-Pass the settings in the last column to `service.create_lora_training_client`. DeepSeek trains attention and shared experts. Inkling trains attention and the output head. Both leave routed experts frozen.
+Pass the settings in the last column to `service.create_lora_training_client`. DeepSeek and Ergo train attention and shared experts. Inkling trains attention and the output head. All three leave routed experts frozen.
+
+The Ergo recipe uses `Amazon-FMR/Ergo` (MXFP4) for both training and sampling. It offloads layer inputs to host memory and keeps optimizer state on the GPUs. Use `ergo-lora-256k` for the Miles recipe with the BF16 checkpoint.
 
 If Loom is the only LoRA deployment for a model, you can keep using its Hugging Face ID as `base_model`. Adding a Loom recipe to an existing frontend leaves earlier recipes in place. In that case use the exact recipe name to select Loom. A Hugging Face ID selects the longest context for that training mode.
 

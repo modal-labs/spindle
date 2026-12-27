@@ -22,11 +22,29 @@ runtime_image = (
     .env({"SGLANG_RUST_BUILD_MODE": "auto"})
 )
 # This SGLang serves its adapter endpoints only to callers with the admin key.
-sampler_image = (
-    runtime_image.pip_install(*CORE_SAMPLER_PACKAGES, STITCH_PACKAGE, TINKER_PACKAGE)
-    .env({"SPINDLE_SGLANG_ADMIN_AUTH": "1"})
-    .add_local_python_source("spindle", ignore=ignore_config_source)
+sampler_runtime_image = runtime_image.pip_install(
+    *CORE_SAMPLER_PACKAGES, STITCH_PACKAGE, TINKER_PACKAGE
+).env({"SPINDLE_SGLANG_ADMIN_AUTH": "1"})
+sampler_image = sampler_runtime_image.add_local_python_source(
+    "spindle", ignore=ignore_config_source
 )
+# Loom stacks independent Q, K and V factors. Only a shared A needs repeating.
+loom_sampler_image = sampler_runtime_image.run_commands(
+    '''patch --fuzz=0 -d /sgl-workspace/sglang/python -p1 <<'PATCH'
+--- a/sglang/srt/lora/lora.py
++++ b/sglang/srt/lora/lora.py
+@@ -237,7 +237,4 @@
+-    @staticmethod
+-    def _normalize_packed_wqkv(weights: Dict[str, torch.Tensor]):
+-        """Ergo trains its packed [q|k|v] projection with one lora_A; the QKV
+-        kernel reads one A block per q/k/v slice."""
++    def _normalize_packed_wqkv(self, weights: Dict[str, torch.Tensor]):
+         for name, weight in weights.items():
+-            if ".wqkv.lora_A." in name:
++            if ".wqkv.lora_A." in name and weight.shape[0] == self.config.r:
+                 weights[name] = weight.repeat(3, 1)
+PATCH'''
+).add_local_python_source("spindle", ignore=ignore_config_source)
 trainer_image = (
     runtime_image.env(
         {
