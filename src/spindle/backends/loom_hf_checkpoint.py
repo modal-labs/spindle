@@ -13,6 +13,8 @@ from safetensors.torch import load_file, save_file
 from torch import Tensor
 from torch.distributed.checkpoint.metadata import TensorStorageMetadata
 
+from .loom_config import ERGO
+
 if TYPE_CHECKING:
     from loom import LoRASnapshot
 
@@ -77,6 +79,9 @@ def write_checkpoint(
         rank=snapshot.config["r"],
         inference_mode=False,
     )
+    if metadata.get("preset") == ERGO:
+        # Loom qualifies shared expert paths to exclude the frozen dense MLP in layer zero.
+        config["target_modules"] = snapshot.config["target_modules"]
     metadata["lora_config"]["target_modules"] = config["target_modules"]
     for name, payload in (("metadata.json", metadata), (HF_CONFIG_FILENAME, config)):
         (path / name).write_text(json.dumps(payload, sort_keys=True, indent=2) + "\n")

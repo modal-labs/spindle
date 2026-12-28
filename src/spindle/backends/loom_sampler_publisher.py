@@ -15,7 +15,7 @@ from stitch.types import VersionRef
 
 from spindle.inference.bulletin import SnapshotBulletin
 
-from .loom_config import INKLING, inkling_sampler_target
+from .loom_config import ERGO, INKLING, inkling_sampler_target
 from .loom_hf_checkpoint import (
     HF_CONFIG_FILENAME,
     HF_WEIGHTS_FILENAME,
@@ -35,9 +35,29 @@ class CapturedLoomSamplerSnapshot:
     preset: str | None = None
 
 
+def _ergo_sampler_weights(weights: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Pack both LoRA factors in the Q, K, V order used by SGLang's fused projection."""
+    packed = {}
+    for name, value in weights.items():
+        if ".self_attn.q_proj." in name:
+            value = torch.cat(
+                [weights[name.replace("q_proj", f"{p}_proj")] for p in "qkv"]
+            )
+            name = name.replace(".self_attn.q_proj.", ".attention.wqkv.")
+        elif ".self_attn.k_proj." in name or ".self_attn.v_proj." in name:
+            continue
+        else:
+            name = name.replace(".self_attn.o_proj.", ".attention.wo.")
+            name = name.replace(".mlp.shared_experts.", ".feed_forward.shared_")
+        packed[name] = value
+    return packed
+
+
 def publish_sampler_snapshot(snapshot: CapturedLoomSamplerSnapshot) -> bool:
     """Serialize PEFT payloads in memory and write once directly to SnapshotBulletin."""
     weights = peft_tensors(snapshot.weights)
+    if snapshot.preset == ERGO:
+        weights = _ergo_sampler_weights(weights)
     config = peft_config(
         weights,
         base_model=snapshot.base_model,

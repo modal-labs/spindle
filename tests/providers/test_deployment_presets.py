@@ -33,15 +33,12 @@ def test_all_packaged_recipes_validate_offline(path):
             assert (
                 trainer["max_lora_rank"] == resolved.inference_settings["max_lora_rank"]
             )
-            if spec.model in {
-                "deepseek-ai/DeepSeek-V4.1-Flash-1214",
-                "thinkingmachines/Inkling-2-Small",
-            }:
-                previous = (
-                    "inkling2-small-lora-64k"
-                    if spec.model == "thinkingmachines/Inkling-2-Small"
-                    else "deepseek-v41-flash-1214-lora-64k"
-                )
+            previous = {
+                "Amazon-FMR/Ergo": "ergo-lora-256k",
+                "deepseek-ai/DeepSeek-V4.1-Flash-1214": "deepseek-v41-flash-1214-lora-64k",
+                "thinkingmachines/Inkling-2-Small": "inkling2-small-lora-64k",
+            }.get(spec.model)
+            if previous:
                 existing = DeploymentConfig.create(load(config_path(previous)))
                 assert (
                     resolved.inference_settings["lora_target_modules"]

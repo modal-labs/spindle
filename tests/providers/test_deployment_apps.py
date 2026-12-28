@@ -896,7 +896,7 @@ def test_image_names_match_the_fork_commit_they_install(name):
     if image is ergo_image.trainer_image:
         assert ergo_image.MILES_COMMIT[:7] in name.split("-")
         return
-    if image is ergo_image.sampler_image:
+    if image is ergo_image.sampler_image or image is ergo_image.loom_sampler_image:
         digest = ergo_image.BASE_IMAGE.rsplit("sha256:", 1)[1]
         assert digest[:7] in name.split("-")
         return

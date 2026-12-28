@@ -35,6 +35,7 @@ ADAM = AdamParams(learning_rate=1e-3)
     "name,train_mlp,train_unembed",
     [
         ("deepseek-v41-flash-1214-lora-128k-loom", True, False),
+        ("ergo-lora-256k-loom", True, False),
         ("inkling2-small-lora-128k-loom", False, True),
         ("qwen4-35b-a3b-lora-64k-loom", True, True),
     ],
@@ -48,9 +49,7 @@ def test_long_context_adapter_layout(
     spec = LoomBackendConfig.from_recipe(deployment.recipe, str(tmp_path))
     assert presets[spec.preset].revision == spec.weights_revision
     with torch.device("meta"):
-        model = _build_model(
-            spec, loom.Parallelism(), torch.device("meta"), expert_weights=None
-        )
+        model = _build_model(spec, loom.Parallelism(), torch.device("meta"))
         adapter = loom.LoRAConfig(4, train_mlp=train_mlp, train_unembed=train_unembed)
         adapters.set_adapter_layout(
             model, (adapter,) + (None,) * (spec.num_adapters - 1)
@@ -61,7 +60,19 @@ def test_long_context_adapter_layout(
         if hasattr(module, "adapter_for_slot") and module.adapter_for_slot(0).rank
     }
     targets = {path.rsplit(".", 1)[-1] for path in active}
-    if not train_unembed:
+    if spec.preset == "ergo":
+        assert targets == {
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "o_proj",
+            "up_proj",
+            "down_proj",
+        }
+        assert all(
+            ".self_attn." in key or ".mlp.shared_experts." in key for key in active
+        )
+    elif not train_unembed:
         assert targets == {"wq_a", "wkv", "wq_b", "wo_b", "w1", "w2", "w3"}
         assert all(".attn." in key or ".ffn.shared_experts." in key for key in active)
     elif not train_mlp:
@@ -476,7 +487,7 @@ def test_custom_checkpoint_rejects_other_architectures(tmp_path: Path) -> None:
     spec = LoomBackendConfig.from_recipe(recipe, str(tmp_path))
     (tmp_path / "config.json").write_text('{"model_type": "qwen3"}')
     with pytest.raises(ValueError, match="qwen3_5_text"):
-        _build_model(spec, loom.Parallelism(), torch.device("cpu"), expert_weights=None)
+        _build_model(spec, loom.Parallelism(), torch.device("cpu"))
 
 
 @pytest.mark.parametrize("sharded", [False, True])
@@ -511,9 +522,7 @@ def test_flat_qwen35_expanded_vocab(tmp_path: Path, sharded: bool) -> None:
     recipe.loom_cfg["max_lora_rank"] = 4
     recipe.trainer_max_clients_per_instance = 1
     spec = LoomBackendConfig.from_recipe(recipe, str(tmp_path))
-    model = _build_model(
-        spec, loom.Parallelism(), torch.device("cpu"), expert_weights=None
-    )
+    model = _build_model(spec, loom.Parallelism(), torch.device("cpu"))
     assert model.vocab_size == 252416
     assert model.lm_head.weight is model.backbone.embed_tokens.weight
     torch.testing.assert_close(
