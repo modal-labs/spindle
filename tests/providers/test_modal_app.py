@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 
 import modal
 import pytest
+from huggingface_hub.errors import LocalEntryNotFoundError
 
 from spindle.control_plane.deployments import mark_registry_changed
 from spindle.control_plane.keys import model_key, placement_key, trainer_demand_key
@@ -502,6 +503,37 @@ def test_failed_weight_download_is_reported_and_restarted(monkeypatch) -> None:
 
     asyncio.run(run())
     assert spawned == [LORA_DEFINITION, LORA_DEFINITION]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        LocalEntryNotFoundError("Got: BadRequestError: Bad request"),
+        PermissionError("Permission denied: '/assets/Qwen'"),
+    ],
+)
+def test_download_that_fails_with_an_os_error_is_not_polled_as_running(
+    monkeypatch, error
+) -> None:
+    modal_app = importlib.import_module("spindle.providers.modal.app")
+
+    def download(**_) -> None:
+        raise error
+
+    monkeypatch.setattr("spindle.providers.modal.app.snapshot_download", download)
+    with pytest.raises(Exception) as raised:
+        asyncio.run(modal_app.prepare_model_assets.local(LORA_DEFINITION))
+
+    async def get(timeout: float) -> None:
+        raise raised.value
+
+    monkeypatch.setattr(
+        modal.FunctionCall,
+        "from_id",
+        lambda _: SimpleNamespace(get=SimpleNamespace(aio=get)),
+    )
+    with pytest.raises(modal_app.WeightsDownloadFailed, match=str(error)):
+        asyncio.run(modal_app._call_running("fc-1"))
 
 
 def test_download_started_by_another_server_is_joined(monkeypatch) -> None:
