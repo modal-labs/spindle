@@ -27,6 +27,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 - On Miles LoRA recipes, a training request the trainer rejects before running it, such as a datum over the context length or with mismatched target lengths, no longer fails other clients' requests that were batched with it.
 - Training usage now counts image positions for an `ImageChunk` sent without `expected_tokens`.
 - Loom now exports the correct sampler target names when an Inkling recipe uses a model alias.
+- A base-weight download that fails with a file or Hugging Face error, such as a bad token in the Hugging Face secret, now fails `create_model` with the download error, and the next request starts a fresh download. Before, the request and every later one waited on "downloading weights" with no error, for hours.
 
 ## 0.2.0 - 2026-12-18
 

@@ -230,12 +230,18 @@ async def prepare_model_assets(definition_id: str) -> None:
             or checkpoint == MODEL_ASSET_ROOT
         ):
             raise ValueError(f"invalid model asset path: {checkpoint}")
-        await asyncio.to_thread(
-            snapshot_download,
-            repo_id=repo_id,
-            revision=revision or None,
-            local_dir=checkpoint,
-        )
+        try:
+            await asyncio.to_thread(
+                snapshot_download,
+                repo_id=repo_id,
+                revision=revision or None,
+                local_dir=checkpoint,
+            )
+        except OSError as exc:
+            # Pollers treat OSError as a transient poll failure, so re-raise it as one they report.
+            raise WeightsDownloadFailed(
+                f"Downloading {repo_id} failed: {type(exc).__name__}: {exc}"
+            ) from exc
     await model_assets.commit.aio()
     StartupTimeline(
         "model-assets", origin=started, labels={"path": definition.asset_path}
