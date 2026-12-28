@@ -15,7 +15,7 @@ Notable changes to Spindle, following [Keep a Changelog](https://keepachangelog.
 ### Changed
 
 - The OpenAI-compatible chat API takes images only as base64 data URLs, and only on configs that accept image inputs. Image links, file paths, video parts and audio parts now fail with a 400. Before, Qwen3.5 samplers fetched the link or opened the path.
-- The opt-in [Loom recipes](docs/loom.md) now use `loom-v0.4.1`. Custom recipes pinned to `loom-v0.2.0` or `loom-v0.3.0` should switch to the new trainer image. The Tinker client API is unchanged.
+- The opt-in [Loom recipes](docs/loom.md) now use `loom-v0.4.2`. Custom recipes pinned to `loom-v0.2.0` or `loom-v0.3.0` should switch to the new trainer image. The Tinker client API is unchanged.
 - Each Loom recipe now lists its parallelism and microbatch size in a typed `LoomConfig`. In custom recipes, remove `dp` and set `cp`, `ep` and `fsdp` only when greater than 1. Each GPU processes whole documents independently by default. To keep splitting documents across GPUs, set `cp` to the GPU count. Set `ep` explicitly to keep sharding experts.
 - For [custom Qwen3.5 text checkpoints](docs/deployment-configs.md#text-only-qwen35-checkpoints), remove `loom_cfg.preset` and keep the full commit SHA in `weights_revision`.
 - On B300, Loom now uses MXFP4 weights and MXFP8 activations (W4A8) for GPT-OSS routed experts. This changes training numerics. Sampler settings are unchanged.
