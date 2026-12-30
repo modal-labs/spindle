@@ -61,6 +61,9 @@ class Config(BaseConfig):
     trainer_env = {
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         "TORCHINDUCTOR_COMPILE_THREADS": "1",
+        # Nodes that share the kernel cache volume can read each other's half-written modules.
+        "TORCHINDUCTOR_CACHE_DIR": "/tmp/spindle-kernel-cache/inductor",
+        "TRITON_CACHE_DIR": "/tmp/spindle-kernel-cache/triton",
         # Trainer nodes connect over RDMA, not multi-node NVLink.
         "NCCL_MNNVL_ENABLE": "0",
         "NCCL_NVLS_ENABLE": "0",
